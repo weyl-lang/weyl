@@ -17,6 +17,7 @@ pub mod model_data;
 pub mod pass;
 pub mod sched_eval;
 pub mod string_net_model;
+pub mod sw_exchange;
 pub mod sw_observables;
 pub mod sw_pass;
 pub mod tensor_model;

@@ -44,6 +44,21 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
+    /// A local binding takes precedence over the implicit library declaration.
+    pub fn reference_state(&self, name: &str) -> Option<weyl_types::prelude::ReferenceState> {
+        if self.get(name).is_some() {
+            return None;
+        }
+        weyl_types::prelude::reference_state(name)
+    }
+
+    pub fn band_charge(&self, name: &str) -> Option<weyl_types::prelude::BandCharge> {
+        if self.get(name).is_some() {
+            return None;
+        }
+        weyl_types::prelude::band_charge(name)
+    }
+
     pub fn insert(&mut self, info: SymbolInfo) {
         self.entries.insert(info.name.clone(), info);
     }
@@ -326,6 +341,7 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
+    pub double_boundary: Option<crate::elaborate::double::DoubleBoundary>,
     /// Unified Core Weyl module lowered from explicit `theory`/`rule`/`transform`/`derive`/`realize`
     /// items plus synthesized projections of declared surface models.
     pub core: weyl_core::CoreModule,
@@ -344,6 +360,9 @@ pub struct HirModule {
     pub morphisms: std::collections::BTreeMap<SmolStr, TheoryMorphism>,
     /// Quadratic momentum-space operators, keyed by the defined name.
     pub band_structures: std::collections::BTreeMap<SmolStr, BandStructure>,
+    /// Fourier images whose hopping coefficients are computed by a later
+    /// expansion pass. Store the producer and basis, not an empty Bloch matrix.
+    pub expansion_fourier: std::collections::BTreeMap<SmolStr, (SmolStr, FourierDirection)>,
     pub real_space_hoppings: std::collections::BTreeMap<SmolStr, RealSpaceHamiltonian>,
     pub items: Arena<Item>,
     pub exprs: Arena<Expr>,
@@ -377,18 +396,102 @@ pub struct HirModule {
     /// Finite-cluster SW expansions computed during elaboration for statements that read
     /// them as operators, stored alongside the exact producing model snapshot so the pass
     /// pipeline only reuses a cached result when the model matches.
-    pub expanded_sw: std::collections::BTreeMap<
-        SmolStr,
-        (crate::sir::FermiSwModel, crate::sir::EffectiveHamiltonian),
-    >,
+    pub expanded_sw:
+        std::collections::BTreeMap<SmolStr, (crate::sir::SwModel, crate::sir::SwEffective)>,
     /// Lattice geometry produced by structure expansion.
     pub lattice: crate::lattice::Lattice,
     /// Per-region templates of every indexed operator family.
     pub families: Vec<FamilyTemplates>,
     /// Anyon-labelled stabilizer catalog on the reference strip, with proven condensates.
     pub catalog: weyl_types::StabilizerCatalog,
-    /// Fermion cluster models built for `expand … ≔ SW of H around H₀`.
-    pub sw_models: Vec<crate::sir::FermiSwModel>,
+    /// The cluster models of the expansions whose effective Hamiltonian is an operator:
+    /// every Schrieffer–Wolff expansion, and a pCUT expansion small enough for it. The
+    /// method of each is its `kind`.
+    pub operator_models: Vec<crate::sir::SwModel>,
+    /// SW models with a complete local spin-doublet basis in field order.
+    /// This declares a basis only. A verified symmetry lives in `FermiSwModel::spin`.
+    pub local_spin_bases: std::collections::BTreeSet<SmolStr>,
+    /// Cascaded pCUTs must consume the polynomial operator, not microscopic templates.
+    pub operator_pcuts: std::collections::BTreeSet<SmolStr>,
+}
+
+impl HirModule {
+    /// The declared model omissions with their targets; none means the whole model.
+    pub fn omissions(
+        &self,
+    ) -> impl Iterator<Item = (ItemId, &[SmolStr], weyl_types::ModelOmission)> {
+        self.items.iter().flat_map(|(id, item)| {
+            let declared = match item {
+                Item::Given(GivenDecl {
+                    names,
+                    identity:
+                        GivenIdentity::ModelOmission {
+                            description,
+                            scale,
+                            targets,
+                        },
+                    ..
+                }) => Some((names, description, scale, targets)),
+                _ => None,
+            };
+            declared
+                .into_iter()
+                .flat_map(move |(names, description, scale, targets)| {
+                    names.iter().map(move |name| {
+                        let detail = description.as_ref().unwrap_or(name).to_string();
+                        let omission = weyl_types::ModelOmission {
+                            name: name.clone(),
+                            detail,
+                            scale: scale.clone(),
+                        };
+                        (id, targets.as_slice(), omission)
+                    })
+                })
+        })
+    }
+
+    /// The idealizations of the model the result `name` is subject to: those its error tag
+    /// carries, and the omissions declared for the whole model.
+    pub fn idealizations_of(&self, name: &str) -> Vec<weyl_types::EpiSource> {
+        let mut out: Vec<_> = self
+            .omissions()
+            .filter(|(_, targets, _)| targets.is_empty())
+            .map(|(_, _, omission)| weyl_types::EpiSource::ModelOmission(omission))
+            .collect();
+        if let Some(typed) = self.types.named_types.get(name) {
+            for source in &typed.err.epi.sources {
+                if source.idealizes_model() && !out.contains(source) {
+                    out.push(source.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The model of the expansion `name`, by either method.
+    pub fn operator_model(&self, name: &str) -> Option<&crate::sir::SwModel> {
+        self.operator_models.iter().find(|m| m.name() == name)
+    }
+
+    /// Expansions that use the operator solver at execution time.
+    pub fn operator_pass_models(&self) -> impl Iterator<Item = &crate::sir::SwModel> {
+        self.operator_models.iter().filter(|m| {
+            *m.kind() == crate::sir::SwExpansionKind::SchriefferWolff
+                || self.operator_pcuts.contains(m.name())
+        })
+    }
+
+    /// The models of the Schrieffer–Wolff expansions.
+    pub fn sw_models(&self) -> impl Iterator<Item = &crate::sir::SwModel> {
+        self.operator_models
+            .iter()
+            .filter(|m| *m.kind() == crate::sir::SwExpansionKind::SchriefferWolff)
+    }
+
+    /// The model of the Schrieffer–Wolff expansion `name`.
+    pub fn sw_model(&self, name: &str) -> Option<&crate::sir::SwModel> {
+        self.sw_models().find(|m| m.name() == name)
+    }
 }
 
 /// An indexed operator family (`A_v`, `B_p`, `P_i`) reduced to one template per region class.
@@ -575,12 +678,15 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
         }
         Item::Require(r) => format!("require {}", r.kind),
         Item::Expand(e) => format!(
-            "expand {} ≔ {} of {} around {} to {}",
+            "expand {} ≔ {} of {} around {} to {}{}",
             e.name,
             e.method,
             format_expr(e.target, hir),
             format_expr(e.around, hir),
-            e.primary_trunc
+            e.primary_trunc,
+            e.start_order
+                .map(|n| format!(" starting at order {n}"))
+                .unwrap_or_default()
         ),
         Item::Solve(s) => {
             let equations: Vec<&str> = s.equations.iter().map(|e| e.text.as_str()).collect();
@@ -608,7 +714,7 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
             e.var
         ),
         Item::Infer(i) => format!(
-            "estimate ({}) from {}{} with {} of {}{} within {}σ by least squares",
+            "estimate ({}) from {}{}{} with {} of {}{} within {}σ by least squares{}",
             i.targets
                 .iter()
                 .map(SmolStr::as_str)
@@ -618,6 +724,7 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
             i.order
                 .map(|n| format!(" through order {n}"))
                 .unwrap_or_default(),
+            if i.offset { " plus offset" } else { "" },
             i.column,
             i.dataset,
             if i.at.is_empty() {
@@ -625,14 +732,26 @@ fn format_item(item: &Item, hir: &HirModule) -> String {
             } else {
                 format!(" at {}", estimate_point_label(&i.at))
             },
-            i.sigmas
+            i.sigmas,
+            i.backend
+                .as_ref()
+                .map(|(b, s, n)| format!(" backend {b} seed {s} samples {n}"))
+                .unwrap_or_default()
         ),
         Item::Compare(c) => match &c.reference {
             Reference::Data {
-                rival: Some(rival), ..
+                rival: Some(rival),
+                extra,
+                ..
             } => format!(
                 "compare {} against {} with {}",
-                c.target, rival.target, c.reference
+                c.target,
+                std::iter::once(rival)
+                    .chain(extra)
+                    .map(|r| r.target.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" against "),
+                c.reference
             ),
             _ => format!("compare {} with {}", c.target, c.reference),
         },
@@ -772,16 +891,136 @@ pub fn format_expr(id: ExprId, hir: &HirModule) -> String {
     }
 }
 
-/// Whether `name` is a function that reads an exact coupling or ground-state observable
-/// off an SW result: `spin_exchange`, `spin_chirality`, `ring_exchange`,
-/// `sw_expectation`, or `sw_ground_energy`.
-pub fn is_spin_coefficient(name: &str) -> bool {
+/// Number of integer indices before the perturbation exponents.
+pub fn spin_block_indices(name: &str) -> Option<usize> {
+    match name {
+        "spin_dimension" | "spin_invariant_dimension" => Some(0),
+        "spin_multiplicity" | "spin_moment" | "spin_dot" => Some(1),
+        "spin_entry" | "spin_entry_im" => Some(3),
+        _ => None,
+    }
+}
+
+/// Spin-1 dimer coefficients take one exponent per small parameter.
+pub fn is_triplet_coefficient(name: &str) -> bool {
     matches!(
         name,
-        "spin_exchange"
-            | "spin_chirality"
-            | "ring_exchange"
-            | "sw_expectation"
-            | "sw_ground_energy"
+        "triplet_constant" | "triplet_bilinear" | "triplet_biquadratic"
     )
+}
+
+/// Site-resolved couplings take site labels followed by one exponent per parameter.
+pub fn is_projected_coefficient(name: &str) -> bool {
+    matches!(
+        name,
+        "spin_exchange" | "spin_chirality" | "ring_exchange" | "spin_orbital"
+    )
+}
+
+/// Whether `name` reads an exact coupling or ground-state observable from an SW result.
+pub fn is_spin_coefficient(name: &str) -> bool {
+    matches!(name, "spin_manifold" | "spin_wave_dispersion")
+        || spin_block_indices(name).is_some()
+        || is_triplet_coefficient(name)
+        || is_projected_coefficient(name)
+        || matches!(
+            name,
+            "sw_expectation" | "sw_ground_energy" | "static_structure_factor"
+        )
+}
+
+/// Contract of a finite-order readout. Exact coefficients do not certify a
+/// neglected tail or a thermodynamic extrapolation.
+pub struct MappingContract {
+    pub dimension: weyl_types::QuantityDim,
+    pub conditions: &'static str,
+    pub errors: &'static str,
+}
+pub fn mapping_contract(name: &str) -> Option<MappingContract> {
+    use weyl_types::QuantityDim::*;
+    let (dimension, conditions, errors) = match name {
+        "spin_wave_dispersion" => (
+            Energy,
+            "square bipartite Néel state, one spin-1/2 per site (single occupancy), leading large-S linear spin-wave theory and wavevector-independent Z_c",
+            "leading 1/S approximation and fixed Z_c are assumptions without certified bounds, SW truncation",
+        ),
+        "static_structure_factor" => (
+            Dimensionless,
+            "one dressed local probe per site in the same finite SW frame, single occupancy and unique ground state",
+            "finite cluster, SW dressing and ground-state series truncation",
+        ),
+        "sw_expectation" => (
+            Dimensionless,
+            "finite cluster, common SW frame and unique ground state",
+            "dressing and ground-state series truncation",
+        ),
+        "sw_ground_energy" => (
+            Energy,
+            "finite cluster, single occupancy and unique ground state",
+            "ground-state series truncation",
+        ),
+        "spin_orbital" => (
+            Energy,
+            "one fermion per site, spin and orbital doublets",
+            "finite support and SW truncation",
+        ),
+        "spin_exchange" | "ring_exchange" | "spin_chirality" => (
+            Energy,
+            "compatible cluster or unit cell, distinct sites, singly occupied or spin-1/2 sector and rotational invariance",
+            "finite support and SW truncation",
+        ),
+        _ => return None,
+    };
+    Some(MappingContract {
+        dimension,
+        conditions,
+        errors,
+    })
+}
+impl MappingContract {
+    pub fn source(&self, name: &str, order: u32) -> weyl_types::EpiSource {
+        weyl_types::EpiSource::ObservableMapping {
+            mapping: name.into(),
+            conditions: self.conditions.into(),
+            errors: format!("{} through order {order}", self.errors),
+        }
+    }
+}
+
+/// Natural energy scale actually referenced by this expansion's H₀.
+pub fn sw_energy_unit(hir: &HirModule, target: &str) -> Option<String> {
+    let root = hir.items.iter().find_map(|(_, item)| match item {
+        Item::Expand(e) if e.name == target => Some(e.around),
+        _ => None,
+    })?;
+    let mut refs = std::collections::BTreeSet::new();
+    crate::query::collect_refs(hir, root, &mut refs);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut units = std::collections::BTreeSet::new();
+    while let Some(n) = refs.pop_first() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        if let Some(body) = hir.define_body(&n) {
+            crate::query::collect_refs(hir, body, &mut refs);
+            continue;
+        }
+        let normalized = hir
+            .items
+            .iter()
+            .any(|(_, i)| matches!(i, Item::Units(u) if u.names.contains(&n)));
+        let declared = hir.items.iter().find_map(|(_, i)| match i {
+            Item::Given(g) if g.names.contains(&n) => Some(&g.identity),
+            _ => None,
+        });
+        let energy = weyl_types::DimVec::from_arr([1, 0, 0, 0]);
+        if normalized
+            && declared.is_none_or(
+                |id| matches!(id, GivenIdentity::Physical{strict,..} if strict.dim == energy),
+            )
+        {
+            units.insert(n.to_string());
+        }
+    }
+    (units.len() == 1).then(|| units.pop_first().unwrap())
 }

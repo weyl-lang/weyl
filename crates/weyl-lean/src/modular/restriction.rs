@@ -60,10 +60,10 @@ pub(super) fn append(
     names: &mut Vec<String>,
     facts: &mut Vec<(usize, Fact)>,
 ) -> Result<(), String> {
-    if !claims
-        .iter()
-        .any(|c| matches!(c, ModularClaim::NotSymmetry(_) | ModularClaim::NoExchange))
-    {
+    if !claims.iter().enumerate().any(|(i, c)| {
+        matches!(c, ModularClaim::NotSymmetry(_) | ModularClaim::NoExchange)
+            && !facts.contains(&(i, Fact::Restriction))
+    }) {
         return Ok(());
     }
     let rank = category.dims.len();
@@ -144,7 +144,9 @@ def labelModel := Input.flatten (r := side) W z presentation.data"#,
     for (i, claim) in claims.iter().enumerate() {
         let name = match claim {
             ModularClaim::NotSymmetry(map)
-                if map.len() == rank && map.iter().all(|&a| a < rank) =>
+                if !facts.contains(&(i, Fact::Restriction))
+                    && map.len() == rank
+                    && map.iter().all(|&a| a < rank) =>
             {
                 writeln!(
                     source,

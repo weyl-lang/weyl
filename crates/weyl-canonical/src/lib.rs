@@ -5,17 +5,19 @@ pub mod algebra;
 pub mod boson;
 pub mod fermion;
 pub mod finite;
+pub mod krylov;
 pub mod opalg;
 pub mod parafermion;
 pub mod pauli;
 pub mod scalar;
 pub mod spin;
+pub mod sym_rat;
 pub mod symplectic;
 
 pub use algebra::{Grade, GradedAlgebra, Phase, WordBuf};
 pub use boson::{BoseFactor, BosePoly, BoseWord};
 pub use fermion::{FermiPoly, FermiWord, MajoranaAlgebra, MajoranaPoly, MajoranaWord};
-pub use opalg::{Monomial, OperatorAlgebra, ParamWord, Poly, Tensor};
+pub use opalg::{Coefficient, Monomial, OperatorAlgebra, ParamWord, Poly, Tensor};
 pub use parafermion::{
     MAX_PARAFERMION_ORDER, ParaPoly, ParaWord, ParafermionPoly, ParafermionWord,
     gauss_to_cyclotomic, parafermion_field,
@@ -23,6 +25,7 @@ pub use parafermion::{
 pub use pauli::{PauliAlgebra, PauliAxis, PauliPoly, PauliWord};
 pub use scalar::CRational;
 pub use spin::{MAX_TWO_S, SpinComponent, SpinFactor, SpinPoly, SpinWord};
+pub use sym_rat::{LinearForm, MultiPoly, SymRatFunc};
 pub use symplectic::{
     GeneratorRelation, SymplecticElimination, SymplecticError, SymplecticVec,
     f2_gaussian_elimination,

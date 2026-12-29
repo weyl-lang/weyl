@@ -1,7 +1,7 @@
 import WeylLib.ChiralMonodromy
 
 /-! Regrade all multiplicity spaces along a bijection of the labels.
-A change of scalar on each pair is the tensorator. Its two coherence
+A change of scalar on each fusion channel is the tensorator. Its two coherence
 equations are checked on channels and extended to arbitrary objects. -/
 namespace WeylLib.Chiral.Symbols
 open CategoryTheory MonoidalCategory Module
@@ -12,16 +12,16 @@ variable {L : Type} [Zero L] [Fintype L] [DecidableEq L]
 simples is given by its inverse. -/
 structure Relabel (D : Symbols L) where
   e : L ≃ L
-  J : L → L → ℂ
+  J : L → L → L → ℂ
   vac : e 0 = 0
   perm : ∀ a b c, D.N (e a) (e b) (e c) = D.N a b c
-  ne : ∀ a b, J a b ≠ 0
-  left : ∀ a, J 0 a = 1
-  right : ∀ a, J a 0 = 1
-  assoc : ∀ a b c d i j, J a b * J i c * D.F (e a) (e b) (e c) (e d) (e i) (e j) =
-    D.F a b c d i j * (J b c * J a j)
+  ne : ∀ a b c, J a b c ≠ 0
+  left : ∀ a, J 0 a a = 1
+  right : ∀ a, J a 0 a = 1
+  assoc : ∀ a b c d i j, J a b i * J i c d * D.F (e a) (e b) (e c) (e d) (e i) (e j) =
+    D.F a b c d i j * (J b c j * J a j d)
   braid : ∀ a b c, D.N a b c = true →
-    J a b * D.R (e a) (e b) (e c) = D.R a b c * J b a
+    J a b c * D.R (e a) (e b) (e c) = D.R a b c * J b a c
 
 namespace Relabel
 variable {D : Symbols L} (T : D.Relabel)
@@ -93,11 +93,11 @@ def unit : one L ≅ T.functor.obj (one L) := by
 
 def tensorator (X Y : Family L) :
     D.pair (T.functor.obj X) (T.functor.obj Y) ⟶ T.functor.obj (D.pair X Y) :=
-  D.liftPair fun a b c => T.J a b • D.node X Y (T.e a) (T.e b) (T.e c)
+  D.liftPair fun a b c => T.J a b c • D.node X Y (T.e a) (T.e b) (T.e c)
 
 theorem tensorator_node (X Y : Family L) (a b c : L) (x : X (T.e a)) (y : Y (T.e b)) :
     app (T.tensorator X Y) c (D.node (T.functor.obj X) (T.functor.obj Y) a b c x y) =
-      T.J a b • D.node X Y (T.e a) (T.e b) (T.e c) x y := by
+      T.J a b c • D.node X Y (T.e a) (T.e b) (T.e c) x y := by
   cases hn : D.N a b c
   · simp [node_false _ _ _ _ _ _ hn,node_false _ _ _ _ _ _ ((T.perm a b c).trans hn)]
   · rw [tensorator,liftPair_node _ _ _ _ _ hn]
@@ -126,8 +126,8 @@ def comparison (X Y : Family L) :
     | pure a b _ x y =>
       obtain ⟨i,rfl⟩ := T.e.surjective a
       obtain ⟨j,rfl⟩ := T.e.surjective b
-      refine ⟨(T.J i j)⁻¹ • D.node (T.functor.obj X) (T.functor.obj Y) i j c x y,?_⟩
-      rw [map_smul,T.tensorator_node,inv_smul_smul₀ (T.ne i j)]
+      refine ⟨(T.J i j c)⁻¹ • D.node (T.functor.obj X) (T.functor.obj Y) i j c x y,?_⟩
+      rw [map_smul,T.tensorator_node,inv_smul_smul₀ (T.ne i j c)]
 
 theorem natural {X Y Z W : Family L} (f : X ⟶ Y) (g : Z ⟶ W) :
     D.tensor (T.functor.map f) (T.functor.map g) ≫ T.tensorator Y W =

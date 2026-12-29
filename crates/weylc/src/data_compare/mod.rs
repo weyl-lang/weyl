@@ -48,6 +48,10 @@ pub struct CorrelationSource {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Params {
     #[serde(default)]
+    pub backend: Option<(String, u64, u64)>,
+    #[serde(default)]
+    pub offset: bool,
+    #[serde(default)]
     pub units: Vec<String>,
     #[serde(default)]
     pub spreads: BTreeMap<String, String>,
@@ -88,6 +92,8 @@ pub struct Params {
     #[serde(default)]
     pub estimated: Vec<(String, String)>,
     #[serde(default)]
+    pub extra: Vec<(String, Option<u32>)>,
+    #[serde(default)]
     pub rival_order: Option<u32>,
 }
 
@@ -120,7 +126,7 @@ pub struct EstimatedInput {
     /// Transitive upstream data sources from earlier fits that produced this estimate.
     #[serde(skip)]
     pub upstream: Vec<InputData>,
-    /// The covariance of the estimate with the other estimates of the same fit that the
+    /// The covariance of the estimate with the other estimates across fits that the
     /// statement takes, by the names they are bound to.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub covariances: BTreeMap<String, f64>,
@@ -158,17 +164,11 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
                 ));
             }
             let q = &inference.parameters[at];
-            let covariances = inference
-                .parameters
+            let covariances = p
+                .estimated
                 .iter()
-                .enumerate()
-                .filter(|(other, with)| {
-                    *other != at && p.estimated.iter().any(|(_, taken)| *taken == with.name)
-                })
-                .filter_map(|(other, with)| {
-                    let value = *inference.covariance.get(at)?.get(other)?;
-                    Some((with.name.clone(), value))
-                })
+                .filter(|(_, other)| other != estimate)
+                .map(|(_, other)| (other.clone(), infer::joint(cx, estimate, other)))
                 .collect();
             let upstream: Vec<InputData> = inference
                 .inputs
@@ -195,6 +195,32 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
             })
         })
         .collect::<Result<Vec<_>, Undecided>>()?;
+    // The HIR recognizes normalized paths. Also catch filesystem aliases
+    // here, without treating identical samples in distinct files as shared.
+    if let Some(root) = cx.data_root.as_deref()
+        && !given.is_empty()
+    {
+        let mut files = BTreeMap::new();
+        for file in std::iter::once(&p.file).chain(
+            given
+                .iter()
+                .flat_map(|i| i.data.iter().chain(&i.upstream))
+                .map(|d| &d.file),
+        ) {
+            let normalized = normalize_data_path(file).map_err(missing)?;
+            if cx.data_files.contains_key(&normalized) {
+                continue;
+            }
+            let path = resolve(root, &normalized).map_err(missing)?;
+            if let Some(other) = files.insert(path, normalized.clone())
+                && other != normalized
+            {
+                return Err(unsupported(format!(
+                    "data files `{other}` and `{normalized}` are aliases and not independent"
+                )));
+            }
+        }
+    }
     for (name, written) in &p.at {
         let Some(spread) = p.spreads.get(name) else {
             continue;
@@ -288,9 +314,34 @@ impl Common {
     }
 }
 
+/// One declared model omission/idealization implicated when experimental or reference data
+/// exclude a prediction beyond data and theory-truncation uncertainties.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SuspectedAssumption {
+    pub name: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    pub priority: String,
+    pub rationale: String,
+}
+
+/// Observable and one-sigma uncertainties in the measured column unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredRow {
+    pub value: f64,
+    pub input_sigma: f64,
+    pub data_sigma: f64,
+    pub diagnostic: f64,
+    pub bound: Option<f64>,
+}
 /// The outcome of a comparison with data, with what identifies the data.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DataComparison {
+    pub measured_rows: Vec<MeasuredRow>,
+    pub columns: Vec<(String, Option<String>, Option<String>)>,
+    pub spread: f64,
+    pub widening: f64,
     pub target: String,
     pub dataset: String,
     pub column: String,
@@ -313,6 +364,8 @@ pub struct DataComparison {
     pub level: f64,
     pub largest_uncertainty: f64,
     pub largest_diagnostic: f64,
+    #[serde(default)]
+    pub largest_residual: f64,
     /// The parameters taken from estimates. Their standard errors enter both values of χ²
     /// as an uncertainty common to all rows, and the truncation shifts of the estimates
     /// enter the theory diagnostic.
@@ -335,17 +388,22 @@ pub struct DataComparison {
     pub worst_row: usize,
     pub worst_pull: f64,
     pub verdict: String,
+    /// Declared model assumptions/omitted interactions ranked by relevance when `verdict == "excluded"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suspected_assumptions: Vec<SuspectedAssumption>,
 }
 
+mod bloch;
 mod infer;
-mod model_compare;
+pub(crate) mod model_compare;
 mod predict;
+mod spin_wave;
 mod stats;
 
 pub use infer::{Inference, InferredParameter};
 use infer::{STARTS, infer};
 use model_compare::weigh;
-pub use model_compare::{ModelComparison, WeighedPrediction};
+pub use model_compare::{ModelComparison, Ranking, RunComparison, WeighedPrediction, compare_runs};
 pub(crate) use predict::normalize_data_path;
 use predict::*;
 use stats::*;
@@ -422,7 +480,13 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
     let level = tail(p.sigmas);
     let p_data = upper_gamma(half, found.chi2_data / 2.0);
     let p_total = upper_gamma(half, found.chi2_total / 2.0);
-    let extrapolated = matches!(prediction, Prediction::Number { .. });
+    let extrapolated = matches!(
+        prediction,
+        Prediction::Number {
+            extrapolated: true,
+            ..
+        }
+    );
     let certified_note = cx
         .estimates
         .iter()
@@ -433,6 +497,13 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
         format!("certified bound ({source})")
     } else if extrapolated {
         "spread of the approximants".to_string()
+    } else if matches!(prediction, Prediction::Number { .. }) {
+        "scalar observable".to_string()
+    } else if matches!(prediction, Prediction::SpinWave(_)) {
+        format!(
+            "absolute change in spin-wave energy after dropping order {} couplings",
+            prediction.top()
+        )
     } else {
         format!(
             "size of the terms of total order {}, the last retained",
@@ -440,8 +511,22 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
         )
     };
     let err = data_err(&theory_err, &table, &p.file, &inputs);
+    let verdict = judge(p_data, p_total, level).to_string();
+    let suspected_assumptions = if verdict == "excluded" {
+        rank_suspected_assumptions(cx, &p.target, &inputs, found.largest_residual)
+    } else {
+        Vec::new()
+    };
     Ok((
         DataComparison {
+            measured_rows: bound.measured_rows(p, &prediction, &[], None)?,
+            columns: p
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.unit.clone(), c.uncertainty.clone()))
+                .collect(),
+            spread: found.spread,
+            widening: found.widening,
             inputs,
             target: p.target.clone(),
             dataset: p.dataset.clone(),
@@ -458,6 +543,7 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
             level,
             largest_uncertainty: found.largest_uncertainty,
             largest_diagnostic: found.largest_diagnostic,
+            largest_residual: found.largest_residual,
             diagnostic,
             bound_backed,
             extrapolated,
@@ -465,10 +551,77 @@ fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> 
             available,
             worst_row: found.worst_row,
             worst_pull: found.worst_pull,
-            verdict: judge(p_data, p_total, level).to_string(),
+            verdict,
+            suspected_assumptions,
         },
         err,
     ))
+}
+
+pub(crate) fn rank_suspected_assumptions(
+    cx: &PassCx,
+    target: &str,
+    inputs: &[EstimatedInput],
+    largest_residual: f64,
+) -> Vec<SuspectedAssumption> {
+    let mut omissions = Vec::new();
+    for name in std::iter::once(target).chain(inputs.iter().map(|i| i.estimate.as_str())) {
+        for source in cx.hir.idealizations_of(name) {
+            let weyl_types::EpiSource::ModelOmission(omission) = source else {
+                continue;
+            };
+            if !omissions.contains(&omission) {
+                omissions.push(omission);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for omission in omissions {
+        let (name, detail) = (omission.name, omission.detail);
+        let parsed_scale = omission.scale.map(|s| s.to_f64());
+        let (priority, rationale) = match parsed_scale {
+            Some(s) if s.abs() >= 0.1 * largest_residual => (
+                "primary".to_string(),
+                format!(
+                    "nominal scale {s:.2e} of omitted `{name}` ({detail}) is comparable to the observed residual ({largest_residual:.2e})"
+                ),
+            ),
+            Some(s) => (
+                "secondary".to_string(),
+                format!(
+                    "nominal scale {s:.2e} of omitted `{name}` ({detail}) is smaller than the observed residual ({largest_residual:.2e})"
+                ),
+            ),
+            None => (
+                "unquantified".to_string(),
+                format!(
+                    "omitted `{name}` ({detail}) has no declared scale and may contribute to the residual ({largest_residual:.2e})"
+                ),
+            ),
+        };
+        out.push(SuspectedAssumption {
+            name: name.to_string(),
+            detail,
+            scale: parsed_scale,
+            priority,
+            rationale,
+        });
+    }
+    let rank_key = |a: &SuspectedAssumption| -> (u8, std::cmp::Reverse<u64>) {
+        let bucket = match a.priority.as_str() {
+            "primary" => 0,
+            "unquantified" => 1,
+            _ => 2,
+        };
+        let mag = a.scale.unwrap_or(0.0).abs().to_bits();
+        (bucket, std::cmp::Reverse(mag))
+    };
+    out.sort_by(|a, b| {
+        rank_key(a)
+            .cmp(&rank_key(b))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
 }
 
 impl DataComparison {
@@ -536,16 +689,34 @@ impl DataComparison {
                 expected_slope: None,
                 first_bad_order: None,
                 precision: weyl_tir::Precision::F64,
-                hints: vec![
-                    format!(
-                        "the theory diagnostic is the {}; it is not a bound on the error of the prediction",
-                        self.diagnostic
-                    ),
-                    format!(
-                        "largest residual: row {}, {:+.2} standard deviations of the data",
-                        self.worst_row, self.worst_pull
-                    ),
-                ],
+                hints: {
+                    let mut h = vec![
+                        format!(
+                            "the theory diagnostic is the {}; it is not a bound on the error of the prediction",
+                            self.diagnostic
+                        ),
+                        format!(
+                            "largest residual: row {}, {:+.2} standard deviations of the data",
+                            self.worst_row, self.worst_pull
+                        ),
+                    ];
+                    if self.suspected_assumptions.is_empty() {
+                        h.push(
+                            "no omitted physical interactions were declared; audit neglected model assumptions (e.g. interchain coupling, phonons, spin-orbit coupling)".to_string(),
+                        );
+                    } else {
+                        let summary: Vec<String> = self
+                            .suspected_assumptions
+                            .iter()
+                            .map(|a| format!("`{}` [{}]: {}", a.name, a.priority, a.rationale))
+                            .collect();
+                        h.push(format!(
+                            "suspected model assumptions: {}",
+                            summary.join("; ")
+                        ));
+                    }
+                    h
+                },
                 counterexample: None,
             }),
             _ => Verdict::Inconclusive {
@@ -670,12 +841,13 @@ impl Pass for ModelComparePass {
                     params.insert("sha256".into(), serde_json::json!(comparison.sha256));
                 }
                 let mut hints = vec![comparison.summary()];
-                let chosen = [&comparison.first, &comparison.second]
-                    .into_iter()
+                let chosen = comparison
+                    .candidates
+                    .iter()
                     .find(|w| Some(&w.name) == comparison.preferred.as_ref());
                 if let Some(chosen) = chosen.filter(|w| w.verdict == "excluded") {
                     hints.push(format!(
-                        "{} is preferred of the two and is itself excluded by the data at {}σ (p = {:.3e} with its theory diagnostic added)",
+                        "{} is preferred and is itself excluded by the data at {}σ (p = {:.3e} with its theory diagnostic added)",
                         chosen.name, comparison.sigmas, chosen.p_total
                     ));
                 }
@@ -747,6 +919,7 @@ mod tests {
     #[test]
     fn a_harmonic_pairs_each_component_of_the_momentum_with_its_translation() {
         let amplitude = |delta, imaginary| Harmonic {
+            basis: None,
             delta,
             imaginary,
             terms: vec![(vec![0], 1.0)],
@@ -759,6 +932,8 @@ mod tests {
             vars: vec!["J".into()],
             harmonics: vec![amplitude([0, 0], false), amplitude([0, 1], false)],
             planar: true,
+            dim: 1,
+            band: 0,
         };
         let (value, _) = surface.eval(&[0.5], k, 0);
         assert!((value - (1.0 + 2.0 * 1.1f64.cos())).abs() < 1e-15);
@@ -1036,5 +1211,46 @@ mod tests {
             "{first}"
         );
         assert!(parse_rows("# nothing\n", &names).is_err());
+    }
+
+    #[test]
+    fn suspected_assumptions_rank_negative_scales_by_magnitude() {
+        let mut hir = weyl_hir::HirModule::default();
+        let mut add_omission = |name: &str, scale: Option<(i64, i64)>| {
+            hir.items.alloc(weyl_hir::Item::Given(weyl_hir::GivenDecl {
+                names: vec![smol_str::SmolStr::new(name)],
+                kind: weyl_types::Kind::Real,
+                identity: weyl_hir::GivenIdentity::ModelOmission {
+                    description: Some(smol_str::SmolStr::new(name)),
+                    scale: scale.map(|(n, d)| weyl_num::Rational::new_i64(n, d).unwrap()),
+                    targets: Vec::new(),
+                },
+            }));
+        };
+        add_omission("neg_big", Some((-1, 2)));
+        add_omission("pos_mid", Some((1, 4)));
+        add_omission("neg_edge", Some((-1, 10)));
+        add_omission("unquantified_term", None);
+        add_omission("neg_small", Some((-1, 50)));
+        add_omission("pos_tiny", Some((1, 100)));
+
+        let (sir, _) = weyl_hir::lower_to_sir(&hir);
+        let cx = PassCx::new(hir, sir, Default::default());
+        let ranked = rank_suspected_assumptions(&cx, "Δ", &[], 1.0);
+        let order: Vec<(&str, &str)> = ranked
+            .iter()
+            .map(|a| (a.name.as_str(), a.priority.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("neg_big", "primary"),
+                ("pos_mid", "primary"),
+                ("neg_edge", "primary"),
+                ("unquantified_term", "unquantified"),
+                ("neg_small", "secondary"),
+                ("pos_tiny", "secondary"),
+            ]
+        );
     }
 }

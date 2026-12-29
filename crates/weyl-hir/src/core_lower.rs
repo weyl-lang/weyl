@@ -197,15 +197,43 @@ pub fn elaborate_core_items(
 
         let gen_names: BTreeSet<SmolStr> = theory.generators.keys().cloned().collect();
         for def in raw.defs {
-            let body = lower_term(&def.body, &gen_names, &BTreeSet::new());
-            theory.defs.insert(def.name, body);
+            if let Some(body) = checked_lowering(
+                lower_term(&def.body, &gen_names, &BTreeSet::new()),
+                def.span,
+                diagnostics,
+            ) {
+                theory.defs.insert(def.name, body);
+            }
         }
         for rel in raw.relations {
-            theory.relations.push(lower_rel_decl(&rel, &gen_names));
+            theory.relations.extend(checked_lowering(
+                lower_rel_decl(&rel, &gen_names),
+                rel.span,
+                diagnostics,
+            ));
         }
         for rule in raw.rules {
+            if let Some(target) = &rule.theory
+                && target != &theory.name
+            {
+                diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0201,
+                        format!(
+                            "rule `{}` in theory `{}` names a different theory `{target}`",
+                            rule.name, theory.name
+                        ),
+                    )
+                    .with_primary_label(rule.span, "conflicting rule scope"),
+                );
+                continue;
+            }
             item_spans.insert(rule.name.to_string(), rule.span);
-            theory.rules.push(lower_rule(&rule, &gen_names));
+            theory.rules.extend(checked_lowering(
+                lower_rule(&rule, &gen_names),
+                rule.span,
+                diagnostics,
+            ));
         }
         for tr in raw.transforms {
             item_spans.insert(tr.name.to_string(), tr.span);
@@ -215,7 +243,11 @@ pub fn elaborate_core_items(
         }
         for d in raw.derives {
             item_spans.insert(d.name.to_string(), d.span);
-            let mut lowered = lower_derive(&d, &gen_names);
+            let Some(mut lowered) =
+                checked_lowering(lower_derive(&d, &gen_names), d.span, diagnostics)
+            else {
+                continue;
+            };
             if lowered.theory.is_empty() {
                 lowered.theory = theory.name.clone();
             }
@@ -229,7 +261,11 @@ pub fn elaborate_core_items(
                 .get(&rz.target_theory)
                 .map(|t| t.generators.keys().cloned().collect::<BTreeSet<_>>())
                 .unwrap_or_default();
-            let lowered = lower_realize(&rz, &target_gens);
+            let Some(lowered) =
+                checked_lowering(lower_realize(&rz, &target_gens), rz.span, diagnostics)
+            else {
+                continue;
+            };
             theory.realizations.push(lowered.clone());
             core.global_realizations.push(lowered);
         }
@@ -242,7 +278,11 @@ pub fn elaborate_core_items(
         if let Some(tname) = &rule.theory {
             if let Some(theory) = core.theories.get_mut(tname) {
                 let gen_names: BTreeSet<SmolStr> = theory.generators.keys().cloned().collect();
-                theory.rules.push(lower_rule(&rule, &gen_names));
+                theory.rules.extend(checked_lowering(
+                    lower_rule(&rule, &gen_names),
+                    rule.span,
+                    diagnostics,
+                ));
             } else {
                 diagnostics.push(
                     Diagnostic::error(
@@ -253,7 +293,11 @@ pub fn elaborate_core_items(
                 );
             }
         } else {
-            core.global_rules.push(lower_rule(&rule, &BTreeSet::new()));
+            core.global_rules.extend(checked_lowering(
+                lower_rule(&rule, &BTreeSet::new()),
+                rule.span,
+                diagnostics,
+            ));
         }
     }
 
@@ -268,7 +312,11 @@ pub fn elaborate_core_items(
             .and_then(|tname| core.theories.get(tname))
             .map(|t| t.generators.keys().cloned().collect::<BTreeSet<_>>())
             .unwrap_or_default();
-        core.global_derives.push(lower_derive(&d, &gen_names));
+        core.global_derives.extend(checked_lowering(
+            lower_derive(&d, &gen_names),
+            d.span,
+            diagnostics,
+        ));
     }
 
     for rz in standalone_realizations {
@@ -277,8 +325,11 @@ pub fn elaborate_core_items(
             .get(&rz.target_theory)
             .map(|t| t.generators.keys().cloned().collect::<BTreeSet<_>>())
             .unwrap_or_default();
-        core.global_realizations
-            .push(lower_realize(&rz, &target_gens));
+        core.global_realizations.extend(checked_lowering(
+            lower_realize(&rz, &target_gens),
+            rz.span,
+            diagnostics,
+        ));
     }
 
     // Authoritative static checking of the entire Core module.
@@ -287,8 +338,13 @@ pub fn elaborate_core_items(
     {
         for err in errors {
             let span = item_spans
-                .iter()
-                .find_map(|(name, sp)| err.message.contains(name.as_str()).then_some(*sp))
+                .get(err.subject.as_str())
+                .copied()
+                .or_else(|| {
+                    item_spans
+                        .iter()
+                        .find_map(|(name, sp)| err.message.contains(name.as_str()).then_some(*sp))
+                })
                 .unwrap_or_else(|| root.span(file));
             diagnostics.push(
                 Diagnostic::error(DiagCode::E0201, format!("[{}] {}", err.code, err.message))
@@ -339,13 +395,10 @@ impl SurfaceLattice {
                     | ClusterShape::Dimer
                     | ClusterShape::Trimer
                     | ClusterShape::Tetramer => {
-                        let named = match shape {
-                            ClusterShape::Dimer => Some(2),
-                            ClusterShape::Trimer => Some(3),
-                            ClusterShape::Tetramer => Some(4),
-                            _ => None,
-                        };
-                        let n_sites = size.as_ref().and_then(|(n, _)| fixed(n)).or(named);
+                        let n_sites = size
+                            .as_ref()
+                            .and_then(|(n, _)| fixed(n))
+                            .or(shape.named_sites());
                         let mut bonds = Vec::new();
                         // Only materialize explicit bonds within the 64-bond lowering budget,
                         // and match `Cluster::make_bonds` (closing bond `(1, n)` only for n > 2).
@@ -396,19 +449,21 @@ struct SurfaceLowerCtx<'a> {
 }
 
 impl SurfaceLowerCtx<'_> {
-    fn lattice_for_domain(&self, domain: &DomainExpr) -> Option<&SurfaceLattice> {
-        let target = match domain {
-            DomainExpr::Vertices(h) | DomainExpr::Sites(h) | DomainExpr::Named(h) => {
-                if h.is_empty() { None } else { Some(h.as_str()) }
+    fn lattice_for_domain(&self, domain: &DomainExpr, binder: &str) -> Option<&SurfaceLattice> {
+        match domain {
+            // A bare Σ_i is represented by the binder itself. Other names
+            // may denote subsets, so only expand a known lattice by name.
+            DomainExpr::Named(name) if name != binder => {
+                self.lattices.iter().find(|l| l.host == *name)
             }
-            _ => None,
-        };
-        if let Some(name) = target
-            && let Some(lat) = self.lattices.iter().find(|l| l.host == name)
-        {
-            return Some(lat);
+            DomainExpr::Vertices(h) | DomainExpr::Sites(h) if !h.is_empty() => {
+                self.lattices.iter().find(|l| l.host == *h)
+            }
+            _ => match self.lattices {
+                [only] => Some(only),
+                _ => None,
+            },
         }
-        self.lattices.first()
     }
 
     fn lattice_for_field(&self, field: &str) -> Option<&SurfaceLattice> {
@@ -870,7 +925,24 @@ fn lower_surface_expr(
             body,
         } => {
             let is_prod = matches!(module.exprs[id], Expr::Prod { .. });
-            let lat = ctx.lattice_for_domain(domain);
+            let accumulate = |acc: &mut Option<CoreTerm>, term: CoreTerm| {
+                if !is_prod && matches!(term, CoreTerm::Zero { .. }) {
+                    return;
+                }
+                *acc = Some(match acc.take() {
+                    None => term,
+                    Some(prev) if is_prod => CoreTerm::comp(prev, term),
+                    Some(prev) => CoreTerm::plus(prev, term),
+                });
+            };
+            let empty = || {
+                if is_prod {
+                    CoreTerm::Id(ctx.hilbert.clone())
+                } else {
+                    zero_op()
+                }
+            };
+            let lat = ctx.lattice_for_domain(domain, binder);
             let inner_lat = lat.or(active_lattice);
             if let DomainExpr::Bonds { partner } = domain {
                 let lat = lat?;
@@ -883,23 +955,9 @@ fn lower_surface_expr(
                     env.push((partner.clone(), b));
                     let term = lower_surface_expr(module, ctx, *body, env, Some(lat), depth + 1);
                     env.truncate(env.len() - 2);
-                    let term = term?;
-                    if !is_prod && matches!(term, CoreTerm::Zero { .. }) {
-                        continue;
-                    }
-                    acc = Some(match acc {
-                        None => term,
-                        Some(prev) if is_prod => CoreTerm::comp(prev, term),
-                        Some(prev) => CoreTerm::plus(prev, term),
-                    });
+                    accumulate(&mut acc, term?);
                 }
-                return Some(acc.unwrap_or_else(|| {
-                    if is_prod {
-                        CoreTerm::Id(ctx.hilbert.clone())
-                    } else {
-                        zero_op()
-                    }
-                }));
+                return Some(acc.unwrap_or_else(empty));
             }
 
             let concrete_sites: Option<Vec<i64>> = match domain {
@@ -929,23 +987,9 @@ fn lower_surface_expr(
                     env.push((binder.clone(), site));
                     let term = lower_surface_expr(module, ctx, *body, env, inner_lat, depth + 1);
                     env.pop();
-                    let term = term?;
-                    if !is_prod && matches!(term, CoreTerm::Zero { .. }) {
-                        continue;
-                    }
-                    acc = Some(match acc {
-                        None => term,
-                        Some(prev) if is_prod => CoreTerm::comp(prev, term),
-                        Some(prev) => CoreTerm::plus(prev, term),
-                    });
+                    accumulate(&mut acc, term?);
                 }
-                Some(acc.unwrap_or_else(|| {
-                    if is_prod {
-                        CoreTerm::Id(ctx.hilbert.clone())
-                    } else {
-                        zero_op()
-                    }
-                }))
+                Some(acc.unwrap_or_else(empty))
             } else {
                 let lowered_body =
                     lower_surface_expr(module, ctx, *body, env, inner_lat, depth + 1)?;
@@ -1152,9 +1196,43 @@ fn synthesize_surface_theory(module: &HirModule, host: &Host) -> Option<CoreTheo
     }
 
     for (_, item) in module.items.iter() {
-        let Item::Define(d) = item else {
-            continue;
+        let d = match item {
+            Item::Expand(exp) => {
+                // Core can reason about a typed operator without assuming an
+                // exact equation between its truncation and the original H.
+                if let Some(op) = module
+                    .types
+                    .named_types
+                    .get(&exp.name)
+                    .and_then(|typed| typed.ty.op_in(&module.interner))
+                {
+                    active = true;
+                    theory.generators.insert(
+                        exp.name.clone(),
+                        GenDecl {
+                            name: exp.name.clone(),
+                            index_params: vec![],
+                            dom: hilbert_obj.clone(),
+                            cod: hilbert_obj.clone(),
+                            hermitian: op.herm == Herm::Herm,
+                            unitary: false,
+                            algebra: None,
+                        },
+                    );
+                }
+                continue;
+            }
+            Item::Define(d) => d,
+            _ => continue,
         };
+        // Numerical series and estimates have no Hilbert-space action.
+        // Keep their coefficients and their error contract in the series IR.
+        if module.types.named_types.get(&d.name).is_some_and(|typed| {
+            matches!(typed.ty, weyl_types::Ty::Series { .. })
+                || matches!(typed.ty, weyl_types::Ty::Scalar(_)) && !typed.err.is_exact()
+        }) {
+            continue;
+        }
         active = true;
         let lowered = if d.index_param.is_none() && d.fn_params.is_empty() && !d.is_function {
             let ctx = SurfaceLowerCtx {
@@ -1268,14 +1346,42 @@ fn lower_index_domain(ast: &CoreIndexDomainAst) -> IndexDomain {
     }
 }
 
+/// A Core variable has no index slots. Reject the whole declaration rather than
+/// erasing an index or resolving a shadowed generator of the same name.
+fn checked_lowering<T>(
+    result: Result<T, SmolStr>,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(name) => {
+            diagnostics.push(
+                Diagnostic::error(
+                    DiagCode::E0201,
+                    format!("cannot index bound variable `{name}`"),
+                )
+                .with_primary_label(span, "only generators take indices"),
+            );
+            None
+        }
+    }
+}
+
 fn lower_term(
     ast: &CoreTermAst,
     gen_names: &BTreeSet<SmolStr>,
     bound: &BTreeSet<SmolStr>,
-) -> CoreTerm {
-    match ast {
+) -> Result<CoreTerm, SmolStr> {
+    let sub = |term| lower_term(term, gen_names, bound);
+    Ok(match ast {
         CoreTermAst::Ident { name, indices } => {
-            if !bound.contains(name) && (gen_names.contains(name) || !indices.is_empty()) {
+            if bound.contains(name) {
+                if !indices.is_empty() {
+                    return Err(name.clone());
+                }
+                CoreTerm::Var(name.clone())
+            } else if gen_names.contains(name) || !indices.is_empty() {
                 CoreTerm::Gen {
                     name: name.clone(),
                     indices: indices.iter().map(lower_index_arg).collect(),
@@ -1294,41 +1400,27 @@ fn lower_term(
             CoreTerm::Lam {
                 param: param.clone(),
                 param_ty: lower_obj(param_ty),
-                body: Box::new(lower_term(body, gen_names, &next_bound)),
+                body: Box::new(lower_term(body, gen_names, &next_bound)?),
             }
         }
         CoreTermAst::App { func, arg } => CoreTerm::App {
-            func: Box::new(lower_term(func, gen_names, bound)),
-            arg: Box::new(lower_term(arg, gen_names, bound)),
+            func: Box::new(sub(func)?),
+            arg: Box::new(sub(arg)?),
         },
         CoreTermAst::Id(obj) => CoreTerm::Id(lower_obj(obj)),
         CoreTermAst::Zero { dom, cod } => CoreTerm::Zero {
             dom: lower_obj(dom),
             cod: lower_obj(cod),
         },
-        CoreTermAst::Comp(a, b) => CoreTerm::comp(
-            lower_term(a, gen_names, bound),
-            lower_term(b, gen_names, bound),
-        ),
-        CoreTermAst::Tensor(a, b) => CoreTerm::tensor(
-            lower_term(a, gen_names, bound),
-            lower_term(b, gen_names, bound),
-        ),
-        CoreTermAst::Scale { coeff, body } => {
-            CoreTerm::scale(lower_coeff(coeff), lower_term(body, gen_names, bound))
+        CoreTermAst::Comp(a, b) => CoreTerm::comp(sub(a)?, sub(b)?),
+        CoreTermAst::Tensor(a, b) => CoreTerm::tensor(sub(a)?, sub(b)?),
+        CoreTermAst::Scale { coeff, body } => CoreTerm::scale(lower_coeff(coeff), sub(body)?),
+        CoreTermAst::Add(a, b) => CoreTerm::plus(sub(a)?, sub(b)?),
+        CoreTermAst::Sub(a, b) => {
+            CoreTerm::plus(sub(a)?, CoreTerm::scale(Coeff::from_i64(-1), sub(b)?))
         }
-        CoreTermAst::Add(a, b) => CoreTerm::plus(
-            lower_term(a, gen_names, bound),
-            lower_term(b, gen_names, bound),
-        ),
-        CoreTermAst::Sub(a, b) => CoreTerm::plus(
-            lower_term(a, gen_names, bound),
-            CoreTerm::scale(Coeff::from_i64(-1), lower_term(b, gen_names, bound)),
-        ),
-        CoreTermAst::Neg(body) => {
-            CoreTerm::scale(Coeff::from_i64(-1), lower_term(body, gen_names, bound))
-        }
-        CoreTermAst::Adj(body) => CoreTerm::adj(lower_term(body, gen_names, bound)),
+        CoreTermAst::Neg(body) => CoreTerm::scale(Coeff::from_i64(-1), sub(body)?),
+        CoreTermAst::Adj(body) => CoreTerm::adj(sub(body)?),
         CoreTermAst::Braid {
             left,
             right,
@@ -1340,9 +1432,7 @@ fn lower_term(
         },
         CoreTermAst::Eval(obj) => CoreTerm::Eval(lower_obj(obj)),
         CoreTermAst::Coeval(obj) => CoreTerm::Coeval(lower_obj(obj)),
-        CoreTermAst::Trace { traced, body } => {
-            CoreTerm::trace(lower_obj(traced), lower_term(body, gen_names, bound))
-        }
+        CoreTermAst::Trace { traced, body } => CoreTerm::trace(lower_obj(traced), sub(body)?),
         CoreTermAst::Sum {
             binder,
             domain,
@@ -1353,7 +1443,7 @@ fn lower_term(
             CoreTerm::Sum {
                 binder: binder.clone(),
                 domain: lower_index_domain(domain),
-                body: Box::new(lower_term(body, gen_names, &next_bound)),
+                body: Box::new(lower_term(body, gen_names, &next_bound)?),
             }
         }
         CoreTermAst::Prod {
@@ -1366,10 +1456,10 @@ fn lower_term(
             CoreTerm::Prod {
                 binder: binder.clone(),
                 domain: lower_index_domain(domain),
-                body: Box::new(lower_term(body, gen_names, &next_bound)),
+                body: Box::new(lower_term(body, gen_names, &next_bound)?),
             }
         }
-    }
+    })
 }
 
 fn lower_gen_decl(g: &CoreGenDeclAst) -> GenDecl {
@@ -1411,17 +1501,20 @@ fn lower_gen_decl(g: &CoreGenDeclAst) -> GenDecl {
     }
 }
 
-fn lower_rel_decl(r: &CoreRelDeclAst, gen_names: &BTreeSet<SmolStr>) -> CoreRelation {
+fn lower_rel_decl(
+    r: &CoreRelDeclAst,
+    gen_names: &BTreeSet<SmolStr>,
+) -> Result<CoreRelation, SmolStr> {
     let empty = BTreeSet::new();
-    CoreRelation {
+    Ok(CoreRelation {
         name: r.name.clone(),
         params: Vec::new(),
-        lhs: lower_term(&r.lhs, gen_names, &empty),
-        rhs: lower_term(&r.rhs, gen_names, &empty),
-    }
+        lhs: lower_term(&r.lhs, gen_names, &empty)?,
+        rhs: lower_term(&r.rhs, gen_names, &empty)?,
+    })
 }
 
-fn lower_rule(r: &CoreRuleAst, gen_names: &BTreeSet<SmolStr>) -> CoreRule {
+fn lower_rule(r: &CoreRuleAst, gen_names: &BTreeSet<SmolStr>) -> Result<CoreRule, SmolStr> {
     let params: Vec<(SmolStr, Obj)> = r
         .params
         .iter()
@@ -1439,14 +1532,14 @@ fn lower_rule(r: &CoreRuleAst, gen_names: &BTreeSet<SmolStr>) -> CoreRule {
             ),
         }),
     };
-    CoreRule {
+    Ok(CoreRule {
         name: r.name.clone(),
         params,
-        lhs: lower_term(&r.lhs, gen_names, &bound),
-        rhs: lower_term(&r.rhs, gen_names, &bound),
+        lhs: lower_term(&r.lhs, gen_names, &bound)?,
+        rhs: lower_term(&r.rhs, gen_names, &bound)?,
         soundness,
         bidirectional: r.bidirectional,
-    }
+    })
 }
 
 fn lower_transform(tr: &CoreTransformAst) -> CoreTransform {
@@ -1483,7 +1576,7 @@ fn lower_transform(tr: &CoreTransformAst) -> CoreTransform {
     }
 }
 
-fn lower_derive(d: &CoreDeriveAst, gen_names: &BTreeSet<SmolStr>) -> CoreDerive {
+fn lower_derive(d: &CoreDeriveAst, gen_names: &BTreeSet<SmolStr>) -> Result<CoreDerive, SmolStr> {
     let empty = BTreeSet::new();
     let steps = d
         .steps
@@ -1524,17 +1617,20 @@ fn lower_derive(d: &CoreDeriveAst, gen_names: &BTreeSet<SmolStr>) -> CoreDerive 
             },
         })
         .collect();
-    CoreDerive {
+    Ok(CoreDerive {
         name: d.name.clone(),
         theory: d.theory.clone().unwrap_or_default(),
-        start: lower_term(&d.start, gen_names, &empty),
+        start: lower_term(&d.start, gen_names, &empty)?,
         steps,
-    }
+    })
 }
 
-fn lower_realize(rz: &CoreRealizeAst, target_gens: &BTreeSet<SmolStr>) -> CoreRealize {
+fn lower_realize(
+    rz: &CoreRealizeAst,
+    target_gens: &BTreeSet<SmolStr>,
+) -> Result<CoreRealize, SmolStr> {
     let empty = BTreeSet::new();
-    CoreRealize {
+    Ok(CoreRealize {
         name: rz.name.clone(),
         source_theory: rz.source_theory.clone(),
         target_theory: rz.target_theory.clone(),
@@ -1546,9 +1642,9 @@ fn lower_realize(rz: &CoreRealizeAst, target_gens: &BTreeSet<SmolStr>) -> CoreRe
         gen_map: rz
             .gen_map
             .iter()
-            .map(|(k, v)| (k.clone(), lower_term(v, target_gens, &empty)))
-            .collect(),
-    }
+            .map(|(k, v)| Ok((k.clone(), lower_term(v, target_gens, &empty)?)))
+            .collect::<Result<_, SmolStr>>()?,
+    })
 }
 
 #[cfg(test)]
@@ -1592,6 +1688,107 @@ realize R : Fib -> Lattice {
         assert!(elab.module.core.theories.contains_key("Lattice"));
         assert_eq!(elab.module.core.global_derives.len(), 1);
         assert_eq!(elab.module.core.global_realizations.len(), 1);
+    }
+
+    #[test]
+    fn indexing_bound_variables_never_erases_indices_or_selects_a_shadowed_generator() {
+        let src = "
+theory T {
+    obj Q
+    gen f[i] : Q -> Q
+    def bad := fn (f : End(Q)) => f[0] - f[1]
+    rule bad_rule(x : End(Q)) : x ~> x[1]
+    def bad_sum := sum(i in {0, 1}) i[0]
+    def good := fn (f : End(Q)) => f
+    def good_sum := sum(i in {0, 1}) f[i]
+}
+";
+        let parsed = parse(src, FileId(0));
+        assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+        let elab = elaborate(&parsed.syntax(), FileId(0));
+        for name in ["f", "x", "i"] {
+            assert!(
+                elab.diagnostics.iter().any(|d| d
+                    .message
+                    .contains(&format!("cannot index bound variable `{name}`"))),
+                "{:?}",
+                elab.diagnostics
+            );
+        }
+        assert_eq!(elab.diagnostics.len(), 3, "{:?}", elab.diagnostics);
+        let theory = &elab.module.core.theories["T"];
+        assert!(theory.rules.is_empty());
+        assert_eq!(theory.defs.len(), 2);
+        assert!(
+            matches!(&theory.defs["good"], CoreTerm::Lam {body, ..} if matches!(body.as_ref(), CoreTerm::Var(_)))
+        );
+        assert!(
+            matches!(&theory.defs["good_sum"], CoreTerm::Sum {body, ..} if matches!(body.as_ref(), CoreTerm::Gen { indices, .. } if indices.len() == 1))
+        );
+    }
+
+    #[test]
+    fn standalone_rules_require_a_theory_and_use_its_checker() {
+        let check = |src: &str| {
+            let parsed = parse(src, FileId(0));
+            assert!(parsed.is_ok(), "{:?}", parsed.diagnostics);
+            elaborate(&parsed.syntax(), FileId(0))
+        };
+        let missing = check(
+            "rule bad : id(A) ~> id(B) @ exact
+",
+        );
+        assert!(
+            missing
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("[C0208]")),
+            "{:?}",
+            missing.diagnostics
+        );
+        assert!(missing.module.core.has_declared_items());
+        assert!(weyl_core::check_module(&missing.module.core).is_err());
+
+        let scoped = check(
+            "theory T {
+    obj A, B
+}
+rule bad in T : id(A) ~> id(B) @ exact
+",
+        );
+        assert!(
+            scoped
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("[C0201]")),
+            "{:?}",
+            scoped.diagnostics
+        );
+        let conflict = check(
+            "theory T {
+    obj A
+    rule bad in U : id(A) ~> id(A)
+}
+",
+        );
+        assert!(
+            conflict
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("different theory")),
+            "{:?}",
+            conflict.diagnostics
+        );
+        let valid = check(
+            "theory T {
+    obj A
+    gen g : A -> A
+}
+rule unit in T : g ; id(A) ~> g @ exact
+",
+        );
+        assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+        assert_eq!(valid.module.core.theories["T"].rules.len(), 1);
     }
 
     #[test]

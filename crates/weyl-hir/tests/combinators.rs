@@ -569,14 +569,11 @@ fn finite_double_constructions_and_mode_elimination() {
     );
     let res = run(&source);
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
-    assert_eq!(res.module.sw_models.len(), 1);
+    assert_eq!(res.module.sw_models().count(), 1);
 
-    // The method follows the preconditions of pCUT, not the kind of field: the exchange
-    // within a dimer of spins has no equidistant spectrum, so the spins are integrated
-    // out by SW although the program declares no fermion or boson.
-    // One number operator with an integer coefficient does not square to 1, so its
-    // spectrum is not the ±1 pCUT counts: the mode is integrated out by SW, and asking
-    // for pCUT is refused.
+    // Automatic integration keeps the SW generator when pCUT transition
+    // templates are unavailable. Explicit operator pCUT can additionally
+    // certify the ladder H₀ = 3 n₂, whose number operator is not an involution.
     let single = "model single mode\ngiven Λ : open chain of 2 sites\n\
                   given c : fermion on vertices(Λ)\ngiven g : small parameter\n\
                   define H₀ ≔ 3 c†_2 c_2\ndefine V ≔ g (c†_1 c_2 + c†_2 c_1)\n\
@@ -585,15 +582,41 @@ fn finite_double_constructions_and_mode_elimination() {
         "{single}define K ≔ integrate out H₀ in H to O(g³)\n"
     ));
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
-    assert_eq!(res.module.sw_models.len(), 1);
+    assert_eq!(res.module.sw_models().count(), 1);
     let res = run(&format!(
         "{single}expand K ≔ pCUT of H around H₀ to O(g³)\n"
     ));
-    assert!(
-        res.diagnostics.iter().any(|d| d.code == DiagCode::E0412),
-        "{:?}",
-        res.diagnostics
-    );
+    assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+    assert!(res.module.operator_pcuts.contains("K"));
+
+    for (h0, accept) in [
+        ("c†_1 c_1 + 2 c†_2 c_2", true),
+        ("3 c†_1 c_1 c†_2 c_2", true),
+        ("c†_1 c_1 + 2 c†_1 c_1 c†_2 c_2", false),
+        ("c†_1 c_1 + 3 c†_2 c_2", false),
+        ("2 c†_1 c_1 + 3 c†_2 c_2", false),
+    ] {
+        let source = single.replace("3 c†_2 c_2", h0);
+        let res = run(&format!(
+            "{source}expand K ≔ pCUT of H around H₀ to O(g³)\n"
+        ));
+        assert_eq!(
+            res.module.operator_pcuts.contains("K"),
+            accept,
+            "{h0}: {:?}",
+            res.diagnostics
+        );
+        if accept {
+            assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        } else {
+            assert!(
+                res.diagnostics.iter().any(|d| d.code == DiagCode::E0412
+                    && d.help.as_deref().is_some_and(|help| help.contains("SW"))),
+                "{:?}",
+                res.diagnostics
+            );
+        }
+    }
 
     let source = include_str!("../../../examples/heisenberg_dimer_sw.weyl").replace(
         "expand H_eff ≔ SW of H around H₀ to total order 4 in (λ)",
@@ -601,7 +624,7 @@ fn finite_double_constructions_and_mode_elimination() {
     );
     let res = run(&source);
     assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
-    assert_eq!(res.module.sw_models.len(), 1);
+    assert_eq!(res.module.sw_models().count(), 1);
     let expanded = res.module.expanded_source.as_deref().unwrap();
     assert!(
         expanded.contains("expand H_eff ≔ SW of H around H₀ to O(λ⁴)"),
@@ -716,4 +739,106 @@ define W ≔ x (condense {1, e} in B)
             assert_eq!(topo.fixed_point, conditions, "{source}");
         }
     }
+}
+
+#[test]
+fn direct_integration_checks_the_original_operand_nodes() {
+    let src = "given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given x : small parameter
+define Ref ≔ − Σ_i σᶻ_i
+define Full ≔ Ref − x Σ_i σˣ_i σˣ_{i+1}
+define Result ≔ integrate out Ref in Full to O(x³)
+";
+    let result = run(src);
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    let hir = &result.module;
+    let expansion = hir
+        .items
+        .iter()
+        .find_map(|(_, i)| match i {
+            weyl_hir::Item::Expand(e) => Some(e),
+            _ => None,
+        })
+        .unwrap();
+    for (id, text) in [(expansion.target, "Full"), (expansion.around, "Ref")] {
+        let span = hir.spans.exprs[&id];
+        assert_eq!(src[span.start as usize..span.end as usize].trim(), text);
+    }
+    assert!(
+        hir.expanded_source
+            .as_ref()
+            .unwrap()
+            .contains("pCUT of Full around Ref")
+    );
+}
+
+#[test]
+fn generated_families_and_couplings_keep_source_locations() {
+    let source = format!(
+        "{HEADER}given σ : qubit on edges(Λ)\ndefine C ≔ couple bulk by (σˣ_{{d_i}} σᶻ_{{d_i}})\n"
+    );
+    let checked = run(&source);
+    let hir = &checked.module;
+    let origin = |span: weyl_syntax::Span| source[span.range()].trim();
+    for name in ["A", "B"] {
+        let body = query::define_body(hir, name).unwrap();
+        assert!(matches!(hir.exprs[body], weyl_hir::Expr::Prod { .. }));
+        assert!(origin(hir.spans.exprs[&body]).starts_with("gauge ℤ₂"));
+    }
+    assert!(
+        checked
+            .diagnostics
+            .iter()
+            .flat_map(|d| &d.labels)
+            .any(|l| origin(l.span) == "(σˣ_{d_i} σᶻ_{d_i})"),
+        "{:#?}",
+        checked.diagnostics
+    );
+    assert!(
+        hir.spans
+            .items
+            .values()
+            .chain(hir.spans.exprs.values())
+            .all(|s| s.file == FileId(0) && s.end as usize <= source.len())
+    );
+}
+
+#[test]
+fn nested_integrations_use_distinct_original_operands() {
+    let src = "given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given x : small parameter
+define Ref ≔ − Σ_i σᶻ_i
+define Full ≔ Ref − x Σ_i σˣ_i σˣ_{i+1}
+define Heff ≔ Ref
+define K ≔ integrate out Ref in (integrate out Ref in Full to O(x³)) to O(x³)
+";
+    let result = run(src);
+    let hir = &result.module;
+    let expansions = hir
+        .items
+        .iter()
+        .filter_map(|(id, item)| match item {
+            weyl_hir::Item::Expand(e) => Some((id, e)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(expansions.len(), 2, "{:?}", result.diagnostics);
+    let [(inner_id, inner), (_, outer)] = expansions[..] else {
+        unreachable!()
+    };
+    assert_ne!(inner.name, "Heff");
+    assert_eq!(
+        src[hir.spans.items[&inner_id].range()].trim(),
+        "integrate out Ref in Full to O(x³)"
+    );
+    let text = |id| src[hir.spans.exprs[&id].range()].trim();
+    assert_eq!(text(inner.target), "Full");
+    assert_eq!(text(inner.around), "Ref");
+    assert_eq!(text(outer.around), "Ref");
+    assert!(hir.spans.exprs[&outer.around].start < hir.spans.exprs[&inner.around].start);
+    assert!(
+        matches!(&hir.exprs[outer.target],weyl_hir::Expr::Ref{item:Some(id),..} if *id==inner_id)
+    );
 }

@@ -12,7 +12,7 @@ pub fn ham_terms(hir: &HirModule, target: &str) -> Result<Vec<HamTerm>, String> 
 
 /// Most distinct additive terms one operator decomposes into, and most scalar factors
 /// one term collects from a product.
-const MAX_HAM_TERMS: usize = 1 << 14;
+pub(crate) const MAX_HAM_TERMS: usize = 1 << 14;
 const MAX_TERM_FACTORS: usize = 1 << 12;
 
 /// The additive terms of definitions met by [`additive_terms`], each relative to the
@@ -98,15 +98,8 @@ fn relative_terms(
         extra_domains: Vec::new(),
     }];
     let mut out = TermSet::default();
-    let is_scalar = |expr_id: ExprId| {
-        hir.types.get_expr(expr_id).is_some_and(|t| {
-            matches!(
-                t.ty,
-                weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
-            )
-        })
-    };
-    let is_op = |expr_id: ExprId| hir.types.get_expr(expr_id).is_some_and(|t| t.ty.is_op());
+    let is_scalar = |id| super::is_scalar(hir, id);
+    let is_op = |id| super::is_op(hir, id);
     while let Some(frame) = stack.pop() {
         let Frame {
             id,
@@ -289,15 +282,8 @@ fn collect_nested_mul_scalars(
         return Ok(());
     }
     let too_many = || format!("a term collects more than {MAX_TERM_FACTORS} scalar factors");
-    let is_scalar = |expr_id: ExprId| {
-        hir.types.get_expr(expr_id).is_some_and(|t| {
-            matches!(
-                t.ty,
-                weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
-            )
-        })
-    };
-    let is_op = |expr_id: ExprId| hir.types.get_expr(expr_id).is_some_and(|t| t.ty.is_op());
+    let is_scalar = |id| super::is_scalar(hir, id);
+    let is_op = |id| super::is_op(hir, id);
     match &hir.exprs[id] {
         Expr::Mul(a, b) if is_op(*a) && is_op(*b) => {
             collect_nested_mul_scalars(hir, *a, out, memo, depth + 1)?;
@@ -434,6 +420,70 @@ fn ranges_over_edges(domain: Option<&DomainExpr>, geom: &crate::lattice::Lattice
     match domain {
         Some(DomainExpr::Edges(host)) => host.is_empty() || *host == geom.name,
         _ => false,
+    }
+}
+
+/// Keep the summation variable and qualify the field by its vertex index.
+/// This also keeps the two ends of a zero-displacement bond distinct.
+pub(crate) fn vertex_placements(
+    grade: &weyl_types::PauliGrade,
+    domain: Option<&DomainExpr>,
+    cell: &crate::hir::LatticeCell,
+) -> Vec<weyl_types::PauliGrade> {
+    use crate::lattice::site_of_label;
+    let partner = match domain {
+        Some(DomainExpr::Bonds { partner }) => Some(partner.as_str()),
+        Some(DomainExpr::Vertices(_) | DomainExpr::Sites(_) | DomainExpr::Named(_)) => None,
+        _ => return vec![],
+    };
+    let Some(binder) = grade
+        .factors
+        .keys()
+        .map(|(_, s)| site_of_label(s))
+        .find(|s| Some(*s) != partner)
+    else {
+        return vec![];
+    };
+    if matches!(domain, Some(DomainExpr::Named(name)) if name != binder) {
+        return vec![];
+    }
+    // A free site variable cannot be identified with the summation variable.
+    if grade.factors.keys().any(|(_, s)| {
+        let site = site_of_label(s);
+        site != binder && Some(site) != partner
+    }) {
+        return vec![];
+    }
+    let place = |a: usize, b: usize, dx: i32, dy: i32| {
+        let mut out = weyl_types::PauliGrade::identity();
+        for ((p, label), &axis) in &grade.factors {
+            let (v, off) = if Some(site_of_label(label)) == partner {
+                (
+                    b,
+                    weyl_types::CellOffset::new(p.0[0].checked_add(dx)?, p.0[1].checked_add(dy)?),
+                )
+            } else {
+                (a, *p)
+            };
+            let field = label.split_once('·').map_or("", |(_, f)| f);
+            let key = (off, SmolStr::new(format!("{binder}·#{v}:{field}")));
+            if out.factors.insert(key, axis).is_some() {
+                return None;
+            }
+        }
+        Some(out)
+    };
+    if partner.is_some() {
+        cell.bonds
+            .iter()
+            .map(|b| place(b.source, b.target, b.shift[0], b.shift[1]))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    } else {
+        (0..cell.vertices)
+            .map(|v| place(v, v, 0, 0))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
     }
 }
 

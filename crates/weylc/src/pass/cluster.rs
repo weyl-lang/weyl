@@ -126,6 +126,135 @@ struct SampledSeries {
     reached: u32,
 }
 
+/// Emit all directed matrix entries and each rational point series.
+/// Preserve compact scalar and common-diagonal names for existing reports.
+fn dispersion_series(
+    hops: &weyl_series::cluster::HoppingSeries,
+    name: &str,
+    points: &[weyl_hir::query::DispersionPoint],
+    suffix: &str,
+    diagnostics: &mut Vec<String>,
+) -> Vec<SampledSeries> {
+    let mut out = Vec::new();
+    if let Some(matrix) = &hops.matrix {
+        let dim = matrix.len();
+        for (a, row) in matrix.iter().enumerate() {
+            for (b, entry) in row.iter().enumerate() {
+                for (imaginary, component, block) in
+                    [(false, "", &entry.real), (true, ".im", &entry.imaginary)]
+                {
+                    for (&delta, terms) in block {
+                        out.push(SampledSeries {
+                            name: format!(
+                                "{name}.t[{a},{b};{}]{component}{suffix}",
+                                shift_index(delta, true)
+                            ),
+                            kind: SeriesKind::MatrixHopping {
+                                dispersion: name.into(),
+                                delta,
+                                basis: [a, b],
+                                dim,
+                                imaginary,
+                            },
+                            terms: terms.clone(),
+                            reached: hops.reached,
+                        });
+                    }
+                }
+            }
+        }
+        for pt in points.iter().filter(|pt| pt.function == name) {
+            let pi = pt.momentum == weyl_hir::query::Momentum::Pi;
+            if hops.vars.len() != 1 {
+                diagnostics.push(format!("{}{}: multivariate eigenvalues require a coupling ray; evaluate the {dim}×{dim} Bloch matrix",pt.name,suffix));
+                continue;
+            }
+            let branches = match hops.branches(pi) {
+                Ok(v) => v,
+                Err(e) => {
+                    diagnostics.push(format!("{}{}: {e}", pt.name, suffix));
+                    continue;
+                }
+            };
+            for (i, band) in branches.into_iter().enumerate() {
+                let branch = if i == 0 {
+                    String::new()
+                } else if i + 1 == dim {
+                    ".upper".into()
+                } else {
+                    format!(".band{i}")
+                };
+                let label = format!("{}{branch}{suffix}", pt.name);
+                match band {
+                    Err(e) => diagnostics
+                        .push(format!("{label}: {e}; evaluate {name}_band{i} numerically")),
+                    Ok(v) => out.push(SampledSeries {
+                        name: label,
+                        kind: SeriesKind::DispersionPoint {
+                            dispersion: format!("{name}{branch}"),
+                            momentum: if pi { "π".into() } else { "0".into() },
+                        },
+                        terms: v
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, c)| !c.is_zero())
+                            .map(|(i, c)| (vec![i as u32], c))
+                            .collect(),
+                        reached: hops.reached,
+                    }),
+                }
+            }
+        }
+        return out;
+    }
+    let planar = hops.off_diagonal.is_some() || hops.terms.keys().any(|d| d[1] != 0);
+    for (&delta, terms) in hops.terms.iter().filter(|(d, _)| forward(d)) {
+        out.push(SampledSeries {
+            name: format!("{name}.t[{}]{suffix}", shift_index(delta, planar)),
+            kind: SeriesKind::Hopping {
+                dispersion: name.to_string(),
+                delta: delta[0],
+                row: delta[1],
+                imaginary: false,
+            },
+            terms: terms.clone(),
+            reached: hops.reached,
+        });
+    }
+    if let Some(block) = &hops.off_diagonal {
+        for (&delta, terms) in block {
+            out.push(SampledSeries {
+                name: format!("{name}.t01[{}]{suffix}", shift_index(delta, true)),
+                kind: SeriesKind::InterbandHopping {
+                    dispersion: name.to_string(),
+                    delta,
+                },
+                terms: terms.clone(),
+                reached: hops.reached,
+            });
+        }
+    }
+    for pt in points.iter().filter(|pt| pt.function == name) {
+        let pi = pt.momentum == weyl_hir::query::Momentum::Pi;
+        for upper in [false, true]
+            .into_iter()
+            .take(if hops.off_diagonal.is_some() { 2 } else { 1 })
+        {
+            let branch = if upper { ".upper" } else { "" };
+            out.push(SampledSeries {
+                name: format!("{}{branch}{suffix}", pt.name),
+                kind: SeriesKind::DispersionPoint {
+                    dispersion: format!("{name}{branch}"),
+                    momentum: if pi { "π".into() } else { "0".into() },
+                },
+                terms: hops.band_terms(pi, upper),
+                reached: hops.reached,
+            });
+        }
+    }
+    out
+}
+
 /// Runs beyond the minimum that every reconstructed coefficient is checked at.
 const LIMIT_CHECKS: u32 = 2;
 
@@ -171,12 +300,15 @@ fn limit_series(
         }
     }
     let dispersion_of = |kind: &SeriesKind| match kind {
-        SeriesKind::Hopping { dispersion, .. } | SeriesKind::DispersionPoint { dispersion, .. } => {
-            Some(dispersion.clone())
-        }
+        SeriesKind::Hopping { dispersion, .. }
+        | SeriesKind::InterbandHopping { dispersion, .. }
+        | SeriesKind::MatrixHopping { dispersion, .. }
+        | SeriesKind::DispersionPoint { dispersion, .. } => Some(dispersion.clone()),
         SeriesKind::VacuumDensity { .. }
         | SeriesKind::EndpointEnergy { .. }
         | SeriesKind::Weight { .. }
+        | SeriesKind::StaticStructureFactor { .. }
+        | SeriesKind::Combination { .. }
         | SeriesKind::WeightPoint { .. } => None,
     };
     'series: for head in heads {
@@ -188,12 +320,17 @@ fn limit_series(
             }
             // A hopping absent from a run whose one-particle block was computed vanished
             // there through the order that block reached; anything else was not computed.
-            let sibling = matches!(head.kind, SeriesKind::Hopping { .. })
-                .then(|| {
-                    run.iter()
-                        .find(|s| dispersion_of(&s.kind) == dispersion_of(&head.kind))
-                })
-                .flatten();
+            let sibling = matches!(
+                head.kind,
+                SeriesKind::Hopping { .. }
+                    | SeriesKind::InterbandHopping { .. }
+                    | SeriesKind::MatrixHopping { .. }
+            )
+            .then(|| {
+                run.iter()
+                    .find(|s| dispersion_of(&s.kind) == dispersion_of(&head.kind))
+            })
+            .flatten();
             let Some(sibling) = sibling else {
                 dropped.push(format!("`{}` is not computed at every run", head.name));
                 continue 'series;
@@ -452,19 +589,25 @@ pub(super) fn density_constant(
     result.ok_or_else(|| format!("missing vacuum reference for {}", density.name))
 }
 
-/// `cluster.eval`: the vacuum-energy series of the expansion named by the node, computed from
-/// the model's own SIR by linked-cluster evaluation on a periodic strip and reconstructed
-/// exactly from a-priori prime plans.
-pub(super) fn slice_errors(var: &str, at: &[(String, Rational)], first: u32) -> (Err, Vec<Err>) {
+/// Slicing changes the remainder of every coefficient but keeps the input uncertainty.
+pub(super) fn slice_errors(
+    var: &str,
+    at: &[(String, Rational)],
+    first: u32,
+    input: &EpiKind,
+) -> (Err, Vec<Err>) {
     let names: Vec<_> = at
         .iter()
         .filter(|(_, v)| !v.is_zero())
         .map(|(n, _)| n.as_str())
         .collect();
-    let errors = (0..first)
-        .map(|i| Err::sliced_total(None, &names, first - i))
-        .collect();
-    (Err::sliced_total(Some(var), &names, first), errors)
+    let sliced = |keep, degree| {
+        let mut err = Err::sliced_total(keep, &names, degree);
+        err.epi = err.epi.join(input);
+        err
+    };
+    let errors = (0..first).map(|i| sliced(None, first - i)).collect();
+    (sliced(Some(var), first), errors)
 }
 
 #[derive(Default)]
@@ -485,6 +628,24 @@ impl Pass for ClusterEvalPass {
                 DiagCode::E0412,
                 format!("no `expand {} ≔ …` declaration to evaluate", node.label),
             );
+        };
+        // A retry may extend a previous run. Inherit the operands' errors and
+        // scoped assumptions, never the previous run's remainder or slice.
+        let mut inherited = Err::exact();
+        for id in [exp.target, exp.around] {
+            if let Some(operand) = cx.hir.types.get_expr(id) {
+                inherited.trunc = inherited.trunc.join(&operand.err.trunc);
+                inherited.epi = inherited.epi.join(&operand.err.epi);
+            }
+        }
+        for source in cx.hir.idealizations_of(&exp.name) {
+            inherited.epi = inherited
+                .epi
+                .join(&EpiKind::from_source(source, EpiMethod::ConservativeBound));
+        }
+        let series_error = |trunc| Err {
+            trunc: inherited.trunc.join(&trunc),
+            epi: inherited.epi.clone(),
         };
         let primary = &exp.primary_trunc;
         let multi = primary.vars.len() > 1;
@@ -580,6 +741,7 @@ impl Pass for ClusterEvalPass {
             ));
         }
         let mut hopping_reached = None;
+        let mut band_diagnostics = Vec::new();
         let dispersions: Vec<_> = weyl_hir::query::dispersions(&cx.hir)
             .into_iter()
             .filter(|d| d.operator == exp.name)
@@ -660,7 +822,7 @@ impl Pass for ClusterEvalPass {
                 );
             }
 
-            let err = Err::perturbative(Trunc::box_trunc(&[(var.as_str(), series.reached + 1)]));
+            let err = series_error(Trunc::box_trunc(&[(var.as_str(), series.reached + 1)]));
             node.out_err = err.clone();
             if let Some(obj) = node.params.as_object_mut() {
                 obj.insert(
@@ -805,8 +967,7 @@ impl Pass for ClusterEvalPass {
                         );
                     }
                 };
-                let hop_err =
-                    Err::perturbative(Trunc::box_trunc(&[(var.as_str(), hops.reached + 1)]));
+                let hop_err = series_error(Trunc::box_trunc(&[(var.as_str(), hops.reached + 1)]));
                 let table = |coeffs: Vec<Rational>| TirKernel::SeriesTable {
                     var: var.to_string(),
                     coeffs,
@@ -814,43 +975,18 @@ impl Pass for ClusterEvalPass {
                 };
                 let points = weyl_hir::query::dispersion_points(&cx.hir);
                 for d in &dispersions {
-                    // t_δ = t_{−δ} was verified by the evaluator; one series per |δ|.
-                    let planar = hops.hops.keys().any(|d| d[1] != 0);
-                    for (&delta, coeffs) in hops.hops.iter().filter(|(d, _)| forward(d)) {
-                        let kernel = table(coeffs.clone());
+                    for sampled in
+                        dispersion_series(&hops, &d.name, &points, "", &mut band_diagnostics)
+                    {
+                        let kernel = table(hops.by_order(&sampled.terms));
                         cx.tir_kernels.push(kernel.clone());
                         cx.series.push(NamedSeries {
                             coefficient_coverage: Vec::new(),
                             slice: None,
-                            name: format!("{}.t[{}]", d.name, shift_index(delta, planar)),
+                            name: sampled.name,
                             source: exp.name.to_string(),
                             fixed: fixed.clone(),
-                            kind: SeriesKind::Hopping {
-                                dispersion: d.name.to_string(),
-                                delta: delta[0],
-                                row: delta[1],
-                                imaginary: false,
-                            },
-                            kernel,
-                        });
-                    }
-                    for pt in points.iter().filter(|pt| pt.function == d.name) {
-                        let (coeffs, momentum) = match pt.momentum {
-                            weyl_hir::query::Momentum::Zero => (hops.omega_zero(), "0"),
-                            weyl_hir::query::Momentum::Pi => (hops.omega_pi(), "π"),
-                        };
-                        let kernel = table(coeffs);
-                        cx.tir_kernels.push(kernel.clone());
-                        cx.series.push(NamedSeries {
-                            coefficient_coverage: Vec::new(),
-                            slice: None,
-                            name: pt.name.to_string(),
-                            source: exp.name.to_string(),
-                            fixed: fixed.clone(),
-                            kind: SeriesKind::DispersionPoint {
-                                dispersion: d.name.to_string(),
-                                momentum: momentum.to_string(),
-                            },
+                            kind: sampled.kind,
                             kernel,
                         });
                     }
@@ -862,12 +998,15 @@ impl Pass for ClusterEvalPass {
                         "band": hops.band.as_str(),
                         "band_row": hops.band_row,
                         "reached_order": hops.reached,
-                        "max_displacement": hops.hops.keys().map(|d| d[0].abs().max(d[1].abs())).max().unwrap_or(0),
+                        "max_displacement": hops.hops.keys().chain(hops.off_diagonal.iter().flat_map(|block| block.keys())).chain(hops.matrix.iter().flatten().flatten().flat_map(|e| e.real.keys().chain(e.imaginary.keys()))).map(|d| d[0].abs().max(d[1].abs())).max().unwrap_or(0),
                         "strip": { "cells": hops.strip.lc, "rows": hops.strip.wc + 1, "qubits": hops.n_qubits },
                         "primes_per_order": hops.primes_per_order,
                         "wall_ms_per_order": hops.stats.wall_ms_per_order,
                     }),
                 );
+                }
+                if hops.dimension() > 1 {
+                    node.params["one_particle"]["bands"] = serde_json::json!(hops.dimension());
                 }
                 // The effective operator as a whole is known only as far as its weakest block.
                 if hops.reached < series.reached {
@@ -957,7 +1096,7 @@ impl Pass for ClusterEvalPass {
             let var_names: Vec<String> = vars.iter().map(SmolStr::to_string).collect();
             let name_refs: Vec<&str> = var_names.iter().map(String::as_str).collect();
             let err_through =
-                |reached: u32| Err::perturbative(Trunc::total_trunc(&name_refs, reached + 1));
+                |reached: u32| series_error(Trunc::total_trunc(&name_refs, reached + 1));
             let points = if main || integers.is_empty() || (slice && !exp.integers.is_empty()) {
                 vec![IntegerPoint::Value(1)]
             } else {
@@ -1165,41 +1304,13 @@ impl Pass for ClusterEvalPass {
                         };
                         let points = weyl_hir::query::dispersion_points(&cx.hir);
                         for d in &dispersions {
-                            let planar = hops.terms.keys().any(|d| d[1] != 0);
-                            for (&delta, terms) in hops.terms.iter().filter(|(d, _)| forward(d)) {
-                                out.push(SampledSeries {
-                                    name: format!(
-                                        "{}.t[{}]{suffix}",
-                                        d.name,
-                                        shift_index(delta, planar)
-                                    ),
-                                    kind: SeriesKind::Hopping {
-                                        dispersion: d.name.to_string(),
-                                        delta: delta[0],
-                                        row: delta[1],
-                                        imaginary: false,
-                                    },
-                                    terms: terms.clone(),
-                                    reached: hops.reached,
-                                });
-                            }
-                            for pt in points.iter().filter(|pt| pt.function == d.name) {
-                                let (terms, momentum) = match pt.momentum {
-                                    weyl_hir::query::Momentum::Zero => {
-                                        (hops.omega_zero_terms(), "0")
-                                    }
-                                    weyl_hir::query::Momentum::Pi => (hops.omega_pi_terms(), "π"),
-                                };
-                                out.push(SampledSeries {
-                                    name: format!("{}{suffix}", pt.name),
-                                    kind: SeriesKind::DispersionPoint {
-                                        dispersion: d.name.to_string(),
-                                        momentum: momentum.to_string(),
-                                    },
-                                    terms,
-                                    reached: hops.reached,
-                                });
-                            }
+                            out.extend(dispersion_series(
+                                &hops,
+                                &d.name,
+                                &points,
+                                &suffix,
+                                &mut band_diagnostics,
+                            ));
                         }
                         hop_reached = Some(hops.reached);
                         if hops.reached < alt_order {
@@ -1278,7 +1389,11 @@ impl Pass for ClusterEvalPass {
                             Ok(c) => c,
                             Err(e) => return pcut_failure(node, DiagCode::E0412, e.to_string()),
                         };
-                        let (err, coefficient_errors) = slice_errors(&var, &at, first);
+                        let (mut err, mut coefficient_errors) =
+                            slice_errors(&var, &at, first, &inherited.epi);
+                        for error in std::iter::once(&mut err).chain(&mut coefficient_errors) {
+                            error.trunc = error.trunc.join(&inherited.trunc);
+                        }
                         let label = fixed
                             .iter()
                             .map(|(n, v)| format!("{n} = {v}"))
@@ -1340,6 +1455,8 @@ impl Pass for ClusterEvalPass {
         if shifted {
             let names: Vec<_> = exp.point.iter().map(|(n, _)| n.as_str()).collect();
             node.out_err = Err::sliced_total(Some(&var), &names, reached + 1);
+            node.out_err.trunc = node.out_err.trunc.join(&inherited.trunc);
+            node.out_err.epi = node.out_err.epi.join(&inherited.epi);
             node.params["requested_order"] = serde_json::json!(order);
             node.params["reached_order"] = serde_json::json!(reached);
             node.params["zeroed"] = serde_json::json!(exp.zeroed);
@@ -1379,6 +1496,13 @@ impl Pass for ClusterEvalPass {
             rec.status = "needs_more".into();
         }
         rec.hints.extend(alt_hints);
+        if let Some(params) = node.params.as_object_mut() {
+            params.remove("band_diagnostics");
+        }
+        if !band_diagnostics.is_empty() {
+            node.params["band_diagnostics"] = serde_json::json!(band_diagnostics);
+            rec.hints.extend(band_diagnostics);
+        }
         rec.err = weyl_mcp::err_value(&node.out_err);
         PassOutcome::Done {
             telemetry: Box::new(rec),

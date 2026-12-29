@@ -773,8 +773,10 @@ pub fn check_theory(theory: &CoreTheory) -> Result<BTreeMap<SmolStr, Judgment>, 
 }
 
 impl CoreRealize {
-    /// An omitted image is the generator itself only within one presentation.
-    /// A bare image forwards the full index tuple, just like an explicit map.
+    /// Within one presentation an omitted image is the generator itself. A bare image
+    /// forwards the full index tuple, just like an explicit map. Between two presentations
+    /// an omitted image is filled in only when the source relations determine it (see
+    /// [`Self::determined_image`]); any other generator stays without an image.
     pub fn completed<'a>(
         &'a self,
         src: &CoreTheory,
@@ -785,6 +787,9 @@ impl CoreRealize {
         }
         let mut result = std::borrow::Cow::Borrowed(self);
         if src.name != dst.name {
+            while let Some((name, image)) = result.determined_image(src, dst) {
+                result.to_mut().gen_map.insert(name, image);
+            }
             return Ok(result);
         }
         if !std::ptr::eq(src, dst) && src != dst {
@@ -810,6 +815,399 @@ impl CoreRealize {
                 .insert(name.clone(), CoreTerm::generator(name.clone(), vec![]));
         }
         Ok(result)
+    }
+
+    /// The image of a generator without one that exact source laws force:
+    /// 1. Single-law inversion around one unmapped unindexed generator: adjoints, nonzero
+    ///    rational scalars, additive shifts, and compositions with known invertible factors
+    ///    (unitaries, identities, involutions, or factors that a law in
+    ///    `src.closed_laws()` cancels on the side facing away from the unknown: a
+    ///    one-sided inverse suffices).
+    /// 2. Exact rational linear systems (Gaussian elimination / RREF over `ℚ(i)`) across
+    ///    multiple linear closed laws in `src`: any unmapped unindexed generator with a
+    ///    unique unit pivot row is uniquely determined; rank-deficient variables stay
+    ///    unmapped.
+    ///
+    /// Every dagger-linear functor extending the map must send each determined generator
+    /// there, and all other source laws still have to hold for it.
+    fn determined_image(&self, src: &CoreTheory, dst: &CoreTheory) -> Option<(SmolStr, CoreTerm)> {
+        let is_known = |term: &CoreTerm| {
+            let mut vars = BTreeSet::new();
+            free_vars(term, &mut vars);
+            vars.is_empty() && term.generator_names().all(|g| self.gen_map.contains_key(g))
+        };
+        let expand = |term: &CoreTerm| expand_defs_in_term(src, term, &BTreeSet::new(), 0);
+        let expanded_laws: Vec<(CoreTerm, CoreTerm)> = src
+            .closed_laws()
+            .map(|(_, _, lhs, rhs)| (expand(lhs), expand(rhs)))
+            .collect();
+
+        /// A term `v` with `v ; term = id` (`before`) or `term ; v = id`.
+        fn term_inverse(
+            src: &CoreTheory,
+            laws: &[(CoreTerm, CoreTerm)],
+            term: &CoreTerm,
+            before: bool,
+            is_known: &dyn Fn(&CoreTerm) -> bool,
+            depth: usize,
+        ) -> Option<CoreTerm> {
+            if depth > 8 {
+                return None;
+            }
+            if term_is_unitary(src, term) {
+                return Some(CoreTerm::adj(term.clone()));
+            }
+            let parts = match term {
+                CoreTerm::Id(_) => Some(term.clone()),
+                CoreTerm::Scale {
+                    coeff: Coeff::CRat(c),
+                    body,
+                } => c.inv().and_then(|inv_c| {
+                    let inv_body = term_inverse(src, laws, body, before, is_known, depth + 1)?;
+                    Some(CoreTerm::scale(Coeff::CRat(inv_c), inv_body))
+                }),
+                CoreTerm::Comp(a, b) => term_inverse(src, laws, a, before, is_known, depth + 1)
+                    .zip(term_inverse(src, laws, b, before, is_known, depth + 1))
+                    .map(|(ia, ib)| CoreTerm::comp(ib, ia)),
+                _ => None,
+            };
+            // A law may also cancel the factor as a whole.
+            parts.or_else(|| {
+                laws.iter().find_map(|(l, r)| {
+                    [(l, r), (r, l)].into_iter().find_map(|(prod, id_side)| {
+                        let (CoreTerm::Comp(a, b), CoreTerm::Id(_)) = (prod, id_side) else {
+                            return None;
+                        };
+                        let (other, this) = if before { (a, b) } else { (b, a) };
+                        (this.as_ref() == term && is_known(other)).then(|| (**other).clone())
+                    })
+                })
+            })
+        }
+
+        fn peel(
+            lhs: &CoreTerm,
+            rhs: CoreTerm,
+            src: &CoreTheory,
+            laws: &[(CoreTerm, CoreTerm)],
+            gen_map: &BTreeMap<SmolStr, CoreTerm>,
+            is_known: &dyn Fn(&CoreTerm) -> bool,
+            depth: usize,
+        ) -> Option<(SmolStr, CoreTerm)> {
+            if depth > 16 {
+                return None;
+            }
+            match lhs {
+                CoreTerm::Gen { name, indices }
+                    if indices.is_empty()
+                        && !gen_map.contains_key(name)
+                        && src
+                            .generators
+                            .get(name)
+                            .is_some_and(|g| g.index_params.is_empty()) =>
+                {
+                    Some((name.clone(), rhs))
+                }
+                CoreTerm::Adj(body) => peel(
+                    body,
+                    CoreTerm::adj(rhs),
+                    src,
+                    laws,
+                    gen_map,
+                    is_known,
+                    depth + 1,
+                ),
+                CoreTerm::Scale {
+                    coeff: Coeff::CRat(c),
+                    body,
+                } => {
+                    let inv = c.inv()?;
+                    peel(
+                        body,
+                        CoreTerm::scale(Coeff::CRat(inv), rhs),
+                        src,
+                        laws,
+                        gen_map,
+                        is_known,
+                        depth + 1,
+                    )
+                }
+                CoreTerm::Add(a, b) => {
+                    if is_known(a) {
+                        peel(
+                            b,
+                            CoreTerm::Add(
+                                Box::new(rhs),
+                                Box::new(CoreTerm::scale(Coeff::from_i64(-1), (**a).clone())),
+                            ),
+                            src,
+                            laws,
+                            gen_map,
+                            is_known,
+                            depth + 1,
+                        )
+                    } else if is_known(b) {
+                        peel(
+                            a,
+                            CoreTerm::Add(
+                                Box::new(rhs),
+                                Box::new(CoreTerm::scale(Coeff::from_i64(-1), (**b).clone())),
+                            ),
+                            src,
+                            laws,
+                            gen_map,
+                            is_known,
+                            depth + 1,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                CoreTerm::Comp(a, b) => {
+                    if is_known(a)
+                        && let Some(inv_a) = term_inverse(src, laws, a, true, is_known, 0)
+                        && is_known(&inv_a)
+                    {
+                        peel(
+                            b,
+                            CoreTerm::comp(inv_a, rhs),
+                            src,
+                            laws,
+                            gen_map,
+                            is_known,
+                            depth + 1,
+                        )
+                    } else if is_known(b)
+                        && let Some(inv_b) = term_inverse(src, laws, b, false, is_known, 0)
+                        && is_known(&inv_b)
+                    {
+                        peel(
+                            a,
+                            CoreTerm::comp(rhs, inv_b),
+                            src,
+                            laws,
+                            gen_map,
+                            is_known,
+                            depth + 1,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+
+        let finish = |name: SmolStr, solved: CoreTerm| -> (SmolStr, CoreTerm) {
+            let mut resolved = std::borrow::Cow::Borrowed(self);
+            for image in resolved.to_mut().gen_map.values_mut() {
+                *image = expand_defs_in_term(dst, image, &BTreeSet::new(), 0);
+            }
+            let image = apply_realization_in_theory(Some(dst), &resolved, &solved);
+            (name, image)
+        };
+
+        if let Some((name, solved)) = expanded_laws.iter().find_map(|(lhs, rhs)| {
+            let sides = [lhs, rhs];
+            [(0, 1), (1, 0)].into_iter().find_map(|(i, j)| {
+                if !is_known(sides[j]) {
+                    return None;
+                }
+                peel(
+                    sides[i],
+                    sides[j].clone(),
+                    src,
+                    &expanded_laws,
+                    &self.gen_map,
+                    &is_known,
+                    0,
+                )
+            })
+        }) {
+            return Some(finish(name, solved));
+        }
+
+        // Simultaneous linear system solver over ℚ(i) (`CRational`) across linear closed laws.
+        type LinearEq = (
+            BTreeMap<SmolStr, weyl_canonical::CRational>,
+            Vec<(CoreTerm, weyl_canonical::CRational)>,
+        );
+        struct LinearCollector<'a> {
+            src: &'a CoreTheory,
+            gen_map: &'a BTreeMap<SmolStr, CoreTerm>,
+            is_known: &'a dyn Fn(&CoreTerm) -> bool,
+            unknowns: BTreeMap<SmolStr, weyl_canonical::CRational>,
+            known_rhs: Vec<(CoreTerm, weyl_canonical::CRational)>,
+        }
+        impl LinearCollector<'_> {
+            fn collect(
+                &mut self,
+                term: &CoreTerm,
+                scale: weyl_canonical::CRational,
+                depth: usize,
+            ) -> bool {
+                if scale.is_zero() {
+                    return true;
+                }
+                if depth > 32 {
+                    return false;
+                }
+                match term {
+                    CoreTerm::Zero { .. } => true,
+                    CoreTerm::Add(a, b) => {
+                        self.collect(a, scale.clone(), depth + 1)
+                            && self.collect(b, scale, depth + 1)
+                    }
+                    CoreTerm::Scale {
+                        coeff: Coeff::CRat(c),
+                        body,
+                    } => self.collect(body, &scale * c, depth + 1),
+                    CoreTerm::Gen { name, indices }
+                        if indices.is_empty()
+                            && !self.gen_map.contains_key(name)
+                            && self
+                                .src
+                                .generators
+                                .get(name)
+                                .is_some_and(|g| g.index_params.is_empty()) =>
+                    {
+                        let entry = self
+                            .unknowns
+                            .entry(name.clone())
+                            .or_insert_with(weyl_canonical::CRational::zero);
+                        *entry = &*entry + &scale;
+                        true
+                    }
+                    other if (self.is_known)(other) => {
+                        let neg = -&scale;
+                        if let Some((_, c)) = self.known_rhs.iter_mut().find(|(t, _)| t == other) {
+                            *c = &*c + &neg;
+                        } else {
+                            self.known_rhs.push((other.clone(), neg));
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        }
+
+        let mut eqs: Vec<LinearEq> = Vec::new();
+        let mut var_names: BTreeSet<SmolStr> = BTreeSet::new();
+        for (lhs, rhs) in &expanded_laws {
+            let mut collector = LinearCollector {
+                src,
+                gen_map: &self.gen_map,
+                is_known: &is_known,
+                unknowns: BTreeMap::new(),
+                known_rhs: Vec::new(),
+            };
+            let ok = collector.collect(lhs, weyl_canonical::CRational::one(), 0)
+                && collector.collect(rhs, -&weyl_canonical::CRational::one(), 0);
+            collector.unknowns.retain(|_, v| !v.is_zero());
+            collector.known_rhs.retain(|(_, v)| !v.is_zero());
+            if ok && !collector.unknowns.is_empty() {
+                var_names.extend(collector.unknowns.keys().cloned());
+                eqs.push((collector.unknowns, collector.known_rhs));
+            }
+        }
+        if eqs.is_empty() || var_names.is_empty() {
+            return None;
+        }
+        let vars: Vec<SmolStr> = var_names.into_iter().collect();
+        let n_vars = vars.len();
+        let mut known_basis: Vec<CoreTerm> = Vec::new();
+        for (_, k) in &eqs {
+            for (t, _) in k {
+                if !known_basis.contains(t) {
+                    known_basis.push(t.clone());
+                }
+            }
+        }
+        let n_known = known_basis.len();
+        let mut mat: Vec<Vec<weyl_canonical::CRational>> = eqs
+            .into_iter()
+            .map(|(u, k)| {
+                let mut row = vec![weyl_canonical::CRational::zero(); n_vars + n_known];
+                for (name, c) in u {
+                    if let Ok(col) = vars.binary_search(&name) {
+                        row[col] = c;
+                    }
+                }
+                for (t, c) in k {
+                    if let Some(pos) = known_basis.iter().position(|b| b == &t) {
+                        row[n_vars + pos] = c;
+                    }
+                }
+                row
+            })
+            .collect();
+
+        // Reduced row echelon form over the first `n_vars` columns.
+        let mut pivot_row = 0usize;
+        for col in 0..n_vars {
+            let Some(found) = (pivot_row..mat.len()).find(|&r| !mat[r][col].is_zero()) else {
+                continue;
+            };
+            mat.swap(pivot_row, found);
+            let Some(inv) = mat[pivot_row][col].inv() else {
+                continue;
+            };
+            for x in &mut mat[pivot_row] {
+                *x = &*x * &inv;
+            }
+            let piv = mat[pivot_row].clone();
+            for (r, row) in mat.iter_mut().enumerate() {
+                if r == pivot_row || row[col].is_zero() {
+                    continue;
+                }
+                let factor = row[col].clone();
+                for (cell, p) in row.iter_mut().zip(&piv) {
+                    *cell = &*cell - &(&factor * p);
+                }
+            }
+            pivot_row += 1;
+            if pivot_row == mat.len() {
+                break;
+            }
+        }
+
+        for row in &mat {
+            let nonzeros: Vec<usize> = (0..n_vars).filter(|&c| !row[c].is_zero()).collect();
+            if nonzeros.len() == 1 {
+                let col = nonzeros[0];
+                if row[col] != weyl_canonical::CRational::one() {
+                    continue;
+                }
+                let name = vars[col].clone();
+                let mut terms: Vec<CoreTerm> = Vec::new();
+                for (j, base) in known_basis.iter().enumerate() {
+                    let c = &row[n_vars + j];
+                    if c.is_zero() {
+                        continue;
+                    }
+                    if *c == weyl_canonical::CRational::one() {
+                        terms.push(base.clone());
+                    } else {
+                        terms.push(CoreTerm::scale(Coeff::CRat(c.clone()), base.clone()));
+                    }
+                }
+                let solved = if let Some(first) = terms
+                    .into_iter()
+                    .reduce(|acc, t| CoreTerm::Add(Box::new(acc), Box::new(t)))
+                {
+                    first
+                } else {
+                    let decl = src.generators.get(&name)?;
+                    CoreTerm::Zero {
+                        dom: decl.dom.clone(),
+                        cod: decl.cod.clone(),
+                    }
+                };
+                return Some(finish(name, solved));
+            }
+        }
+        None
     }
 }
 
@@ -1406,6 +1804,16 @@ pub fn check_module_with_host(
     carriers: HostCarriers<'_>,
 ) -> Result<(), Vec<CheckError>> {
     let mut errors = Vec::new();
+    for rule in &module.global_rules {
+        errors.push(CheckError::new(
+            "C0208",
+            rule.name.clone(),
+            format!(
+                "standalone rule `{0}` requires a theory. Use `rule {0} in TheoryName`",
+                rule.name
+            ),
+        ));
+    }
     for theory in module.theories.values() {
         if let Err(es) = check_theory(theory) {
             errors.extend(es);

@@ -35,31 +35,71 @@ pub struct Target {
     pub size_l: u32,
 }
 
-/// The orders a plan asks `cluster.eval` for. They decide what a run publishes; nothing
-/// else in a plan does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+/// Actual orders of each expansion, keyed by its source label.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Orders {
+    pub expansions: BTreeMap<String, ExpansionOrders>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ExpansionOrders {
     pub order: Option<u32>,
     pub alt_order: Option<u32>,
 }
 
 impl Orders {
-    fn of(plan: &[PlannedStep]) -> Self {
-        let get = |key: &str| {
-            plan.iter()
-                .find(|s| s.node == "cluster.eval")
-                .and_then(|s| s.params.get(key))
-                .and_then(Value::as_u64)
-                .map(|v| v as u32)
+    fn of(graph: &weyl_hir::DeriveGraph) -> Self {
+        let order = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+        // Include every fixed-parameter run and both particle sectors.
+        let table_order = |table: &Value| {
+            table["runs"]
+                .as_array()?
+                .iter()
+                .flat_map(|run| {
+                    [
+                        order(&run["vacuum_reached_order"]),
+                        order(&run["one_particle_reached_order"]),
+                    ]
+                })
+                .flatten()
+                .min()
         };
-        Self {
-            order: get("order"),
-            alt_order: get("alt_order"),
+        let mut expansions = BTreeMap::new();
+        for (_, node) in graph.nodes.iter() {
+            let p = &node.params;
+            let orders = match node.pass.as_str() {
+                "cluster.eval" => ExpansionOrders {
+                    order: [
+                        order(&p["reached_order"]),
+                        order(&p["one_particle"]["reached_order"]),
+                        table_order(&p["primary_table"]),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min(),
+                    alt_order: if p["alt_trunc"].is_null() {
+                        None
+                    } else {
+                        Some(table_order(&p["multi_parameter"]).unwrap_or(0))
+                    },
+                },
+                "sw.expand" | "pcut.operator" => ExpansionOrders {
+                    order: order(&p["order"]),
+                    alt_order: None,
+                },
+                _ => continue,
+            };
+            expansions.insert(node.label.to_string(), orders);
         }
+        Self { expansions }
     }
 
     fn meets(&self, target: &Target) -> bool {
-        self.order == Some(target.order) && self.alt_order == Some(target.alt_order)
+        !self.expansions.is_empty()
+            && self.expansions.values().all(|e| {
+                e.order == Some(target.order)
+                    && e.alt_order.is_none_or(|alt| alt == target.alt_order)
+            })
     }
 }
 
@@ -254,15 +294,21 @@ pub struct PolicyReport {
     pub target_sha256: Option<String>,
 }
 
-/// What a run publishes: its series and the estimates derived from them. Verdict details
-/// (ring sizes, residuals) and node bookkeeping describe how it was checked and computed.
+/// Compare all published artifacts. Run identifiers, verification details and
+/// node bookkeeping describe the execution rather than its products.
 fn published_document(result: &Value) -> Option<Value> {
     let completed = result["status"] == "completed";
     let verdicts = result["verdicts"].as_array()?;
     let passed = !verdicts.is_empty() && verdicts.iter().all(|v| v["verdict"] == "pass");
     let pending = result["pending"].as_array().is_some_and(|p| !p.is_empty());
-    (completed && passed && !pending)
-        .then(|| json!({ "series": result["series"], "estimates": result["estimates"] }))
+    if !completed || !passed || pending {
+        return None;
+    }
+    let mut doc = result.as_object()?.clone();
+    for key in ["run_id", "status", "nodes", "verdicts", "pending"] {
+        doc.remove(key);
+    }
+    Some(Value::Object(doc))
 }
 
 /// Run one policy in a fresh session until it publishes the target or stops.
@@ -289,7 +335,6 @@ pub fn run_policy(
     };
     let mut published: BTreeMap<Orders, Value> = BTreeMap::new();
     while let Some(plan) = policy.next(target, &report.attempts) {
-        let orders = Orders::of(&plan);
         let action = ActionEnvelope {
             targets: Vec::new(),
             schema: ACTION_SCHEMA.to_string(),
@@ -302,7 +347,7 @@ pub fn run_policy(
         report.plans += 1;
         let started = Instant::now();
         let mut attempt = Attempt {
-            orders,
+            orders: Orders::default(),
             accepted: false,
             published: false,
             published_sha256: None,
@@ -312,6 +357,10 @@ pub fn run_policy(
             Err(_) => report.refused += 1,
             Ok(run) => {
                 attempt.accepted = true;
+                if let Some(graph) = &run.graph {
+                    attempt.orders = Orders::of(graph);
+                }
+                let orders = &attempt.orders;
                 match published_document(&run.result) {
                     Some(doc) => {
                         let hash = sha256_hex(doc.to_string().as_bytes());
@@ -319,7 +368,7 @@ pub fn run_policy(
                         attempt.published_sha256 = Some(hash.clone());
                         // A policy that publishes the same orders twice must publish the
                         // same thing; the cross-policy comparison sees the first.
-                        if let Some(earlier) = published.get(&orders)
+                        if let Some(earlier) = published.get(orders)
                             && *earlier != doc
                         {
                             return Err(format!(
@@ -327,7 +376,7 @@ pub fn run_policy(
                                 report.policy
                             ));
                         }
-                        published.entry(orders).or_insert(doc);
+                        published.entry(orders.clone()).or_insert(doc);
                         if orders.meets(target) {
                             report.reached = true;
                             report.target_sha256 = Some(hash);
@@ -358,9 +407,11 @@ pub struct Evaluation {
 }
 
 impl Evaluation {
-    /// Every policy that published anything published the same thing as the others.
+    /// A cross-policy comparison requires two policies and full target coverage.
     pub fn consistent(&self) -> bool {
-        self.conflicts.is_empty()
+        self.reports.len() >= 2
+            && self.reports.iter().all(|r| r.reached)
+            && self.conflicts.is_empty()
     }
 }
 
@@ -382,8 +433,8 @@ pub fn evaluate(
         for (orders, doc) in published {
             match reference.get(&orders) {
                 Some((first, expected)) if *expected != doc => conflicts.push(format!(
-                    "`{}` and `{first}` published different results at order {:?}, total order {:?}",
-                    report.policy, orders.order, orders.alt_order
+                    "`{}` and `{first}` published different results at {orders:?}",
+                    report.policy
                 )),
                 Some(_) => {}
                 None => {
@@ -431,9 +482,64 @@ pub fn render(eval: &Evaluation) -> String {
             "published results: identical wherever two policies published the same orders\n",
         );
     } else {
+        let reached = eval.reports.iter().filter(|r| r.reached).count();
+        if reached < 2 || reached != eval.reports.len() {
+            out.push_str(&format!("insufficient coverage: {reached}/{} policies reached the target (at least two required)\n", eval.reports.len()));
+        }
         for c in &eval.conflicts {
             out.push_str(&format!("CONFLICT: {c}\n"));
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_observable_changes_the_comparison_document() {
+        let mut run = json!({"status":"completed","verdicts":[{"verdict":"pass"}],
+            "series":[],"estimates":[],"observables":{"J": 2}});
+        let first = published_document(&run).unwrap();
+        run["observables"]["J"] = json!(4);
+        assert_ne!(first, published_document(&run).unwrap());
+        run["verdicts"] = json!([]);
+        assert!(published_document(&run).is_none());
+    }
+
+    #[test]
+    fn refusing_every_plan_cannot_prove_consistency() {
+        let source = include_str!("../../../examples/chained_operator.weyl");
+        let mut policies: Vec<Box<dyn Policy>> = vec![Box::<HeuristicPolicy>::default()];
+        let eval = evaluate(
+            "chained.weyl",
+            source,
+            Target {
+                order: 2,
+                alt_order: 2,
+                size_l: 4,
+            },
+            &mut policies,
+            &SessionBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(eval.reports[0].refused, eval.reports[0].plans);
+        assert!(!eval.consistent());
+        assert!(render(&eval).contains("insufficient coverage"));
+    }
+
+    #[test]
+    fn orders_record_each_branch_after_execution() {
+        let source = include_str!("../../../examples/combined_series.weyl")
+            .split_once("given D")
+            .unwrap()
+            .0;
+        let report = crate::CompileSession::from_source("combined.weyl", source)
+            .run_pipeline()
+            .unwrap();
+        let orders = Orders::of(&report.graph);
+        assert_eq!(orders.expansions["First"].order, Some(4));
+        assert_eq!(orders.expansions["Other"].order, Some(5));
+    }
 }

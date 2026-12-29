@@ -227,6 +227,8 @@ fn a_dispersion_is_compared_at_the_momenta_of_the_column_k() {
     let Verdict::Fail(diag) = verdict(&report) else {
         panic!("{:?}", report.verdicts)
     };
+    assert_eq!(report.status(), "failed");
+    assert_eq!(report.verification(), "failed");
     assert!(diag.message.contains("exclude"));
     assert!(diag.hints.iter().any(|h| h.contains("not a bound")));
 }
@@ -458,6 +460,41 @@ fn an_estimate_of_what_the_data_give_or_the_statement_fixes_is_rejected() {
         let rendered = session.render_diagnostics(&diagnostics);
         assert!(rendered.contains(expected), "{rendered}");
     }
+}
+
+#[test]
+fn an_omission_follows_what_is_estimated_or_weighed() {
+    let omission =
+        "given J_perp : omitted interaction \"interchain coupling\" at scale 1/5 on H_eff";
+    let carries = |case: &str, statement: &str, target: &str| {
+        let report = run(
+            case,
+            &[("omega.dat", dispersion_rows(&MOMENTA, 0.001))],
+            &format!("{DISPERSION}\n{omission}\n{statement}"),
+        );
+        let mut budgets = report
+            .budget
+            .iter()
+            .filter(|b| b.targets[0].contains(target));
+        let budgets: Vec<_> = budgets.by_ref().collect();
+        assert!(!budgets.is_empty(), "{:?}", report.budget);
+        for budget in budgets {
+            let named = |e: &&weyl_types::BudgetEntry| {
+                e.source == BudgetSource::ModelAssumption && e.detail.contains("J_perp")
+            };
+            assert_eq!(budget.entries.iter().filter(named).count(), 1, "{budget:?}");
+        }
+    };
+    carries(
+        "omission-infer",
+        "estimate J from ω with E of K by least squares",
+        "J @ E of K",
+    );
+    carries(
+        "omission-models",
+        "compare ω against ω through order 1 with E of K at J = 1/5",
+        "against E of K",
+    );
 }
 
 #[test]
@@ -1059,19 +1096,52 @@ compare ω with E2 of K2 at g = 0 using J estimated with E of K\n"
         "{errs:?}"
     );
 
-    // Reject joint use of sequentially dependent estimates (J from K, and g from M using J).
+    // Shared J enters twice, once directly and once through fitted g.
     let joint_dep = format!(
-        "{model}given G : data from \"gap.dat\" with columns k, E ± s\n\
-compare ω with E of G using J estimated with E of K, g estimated with E of M\n"
+        r#"{model}given G : data from "gap.dat" with columns k, E ± s
+compare ω with E of G using J estimated with E of K, g estimated with E of M
+"#
     );
-    let errs = CompileSession::from_source("seq-joint.weyl", joint_dep)
-        .check()
-        .diagnostics;
-    assert!(
-        errs.iter()
-            .any(|d| d.message.contains("cross-stage covariance")),
-        "{errs:?}"
-    );
+    let row = format!("0 {} 0.001\n", omega_at(0., 0.05, 0.03) + 0.001);
+    let joint = data_session(
+        "seq-joint.weyl",
+        joint_dep,
+        &[
+            ("omega_j.dat", &rows_j),
+            ("omega_g.dat", &rows_g),
+            ("gap.dat", &row),
+        ],
+    )
+    .run_pipeline()
+    .unwrap();
+    let deriv = |k: f64, j: bool| {
+        let h = 1e-6;
+        let at = |x| {
+            if j {
+                omega_at(k, 0.05 + x, 0.03)
+            } else {
+                omega_at(k, 0.05, 0.03 + x)
+            }
+        };
+        (at(h) - at(-h)) / (2. * h)
+    };
+    let dot = |i, j| {
+        MOMENTA
+            .iter()
+            .map(|&k| deriv(k, i) * deriv(k, j))
+            .sum::<f64>()
+    };
+    let v = first.covariance[0][0];
+    let noise = 0.002f64.powi(2);
+    // Sherman-Morrison inverse of σ²I + v G Gᵀ.
+    let denom = dot(false, false) - dot(true, false).powi(2) / (noise / v + dot(true, true));
+    let sensitivity = -dot(true, false) * noise / (noise + v * dot(true, true)) / denom;
+    assert!((second.sensitivities["J @ E of K"][0] - sensitivity).abs() < 1e-7);
+    let cov = sensitivity * v;
+    assert!((second.cross_covariance["J @ E of K"][0] - cov).abs() < 1e-12);
+    let (a, b) = (deriv(0., true), deriv(0., false));
+    let expected = 1e-6 / (1e-6 + a * a * v + 2. * a * b * cov + b * b * noise / denom);
+    assert!((joint.data_comparisons[0].chi2_data - expected).abs() < 1e-6);
 
     // A downstream comparison consuming g (fitted from M using J from K) inherits K's
     // data provenance in its runtime error tag as well.
@@ -1246,5 +1316,771 @@ compare ω against e₀ through order 1 with E of D\n"
         )),
         "{:?}",
         r5.verdicts
+    );
+}
+
+#[test]
+fn omitted_model_assumptions_propagate_into_epi_budget_and_exclusion_diagnosis() {
+    // Exact transverse-field Ising chain gap at J = 0.05 is ~ 1.90; shift data by 0.15
+    // so truncation (~1e-4) and data uncertainty (1e-3) are ruled out and data exclude Δ.
+    let files = [("shifted_gap.dat", "0.05 1.75 0.001\n")];
+
+    let with_omissions = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+given J_perp  : omitted interaction \"interchain coupling\" at scale 1/5
+given soc     : omitted interaction \"spin-orbit coupling\" at scale 1/1000
+given phonons : model assumption \"spin-phonon coupling\"
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J⁴)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+given D : data from \"shifted_gap.dat\" with columns J, Δ ± σ
+compare Δ with Δ of D
+";
+    let s = data_session("omissions.weyl", with_omissions, &files);
+    let checked = s.check();
+    assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+    let h_eff_err = &checked.hir.types.named_types["H_eff"].err;
+    assert!(
+        h_eff_err.epi.sources.iter().any(
+            |src| matches!(src, weyl_types::EpiSource::ModelOmission(o) if o.name == "J_perp")
+        ),
+        "expected ModelOmission in H_eff EpiKind: {:?}",
+        h_eff_err.epi
+    );
+
+    let report = s
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+    assert_eq!(report.data_comparisons.len(), 1);
+    let cmp = &report.data_comparisons[0];
+    assert_eq!(cmp.verdict, "excluded");
+    assert_eq!(cmp.suspected_assumptions.len(), 3);
+    assert_eq!(cmp.suspected_assumptions[0].name, "J_perp");
+    assert_eq!(cmp.suspected_assumptions[0].priority, "primary");
+    assert_eq!(cmp.suspected_assumptions[1].name, "phonons");
+    assert_eq!(cmp.suspected_assumptions[1].priority, "unquantified");
+    assert_eq!(cmp.suspected_assumptions[2].name, "soc");
+    assert_eq!(cmp.suspected_assumptions[2].priority, "secondary");
+
+    assert!(
+        report.budget.iter().any(|b| b
+            .entries
+            .iter()
+            .any(|e| e.source == weyl_types::BudgetSource::ModelAssumption
+                && e.detail.contains("J_perp"))),
+        "expected ModelAssumption entry in ErrorBudget: {:?}",
+        report.budget
+    );
+    assert!(
+        report.next_steps.iter().any(|step| {
+            step.dominant == weyl_types::BudgetSource::ModelAssumption
+                && matches!(
+                    &step.action,
+                    weylc::budget::Action::InspectModelAssumption { assumption, .. }
+                        if assumption == "J_perp"
+                )
+        }),
+        "expected InspectModelAssumption(J_perp) in next_steps: {:?}",
+        report.next_steps
+    );
+
+    let without_omissions = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J⁴)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+given D : data from \"shifted_gap.dat\" with columns J, Δ ± σ
+compare Δ with Δ of D
+";
+    let s_plain = data_session("no-omissions.weyl", without_omissions, &files);
+    let rep_plain = s_plain
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s_plain.render_diagnostics(&d)));
+    assert_eq!(rep_plain.data_comparisons[0].verdict, "excluded");
+    assert!(
+        rep_plain.next_steps.iter().any(|step| {
+            step.dominant == weyl_types::BudgetSource::ModelAssumption
+                && matches!(
+                    step.action,
+                    weylc::budget::Action::AuditUndeclaredModelAssumptions
+                )
+        }),
+        "expected AuditUndeclaredModelAssumptions when excluded with no declared omissions: {:?}",
+        rep_plain.next_steps
+    );
+
+    // Targeted omission `on H_eff` propagates transitively to `Δ`, ranks as primary suspect,
+    // and is NOT duplicated in ErrorBudget.
+    let targeted = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+given J_perp : omitted interaction \"interchain coupling\" at scale 1/5 on H_eff
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J⁴)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+given D : data from \"shifted_gap.dat\" with columns J, Δ ± σ
+compare Δ with Δ of D
+";
+    let s_tgt = data_session("targeted-omission.weyl", targeted, &files);
+    let rep_tgt = s_tgt
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s_tgt.render_diagnostics(&d)));
+    assert_eq!(rep_tgt.data_comparisons[0].suspected_assumptions.len(), 1);
+    assert_eq!(
+        rep_tgt.data_comparisons[0].suspected_assumptions[0].name,
+        "J_perp"
+    );
+    let j_perp_entries: usize = rep_tgt
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "Δ"))
+        .unwrap()
+        .entries
+        .iter()
+        .filter(|e| {
+            e.source == weyl_types::BudgetSource::ModelAssumption && e.detail.contains("J_perp")
+        })
+        .count();
+    assert_eq!(
+        j_perp_entries, 1,
+        "ModelAssumption for J_perp must not be duplicated in budget: {:?}",
+        rep_tgt.budget
+    );
+    // The comparison budget `Δ against Δ of D` must ALSO include the inherited omission `J_perp`.
+    let cmp_budget = rep_tgt
+        .budget
+        .iter()
+        .find(|b| b.targets == ["Δ against Δ of D"])
+        .expect("comparison budget");
+    assert!(
+        cmp_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::ModelAssumption && e.detail.contains("J_perp")
+        }),
+        "inherited omission J_perp must appear in comparison budget: {cmp_budget:?}"
+    );
+
+    // Unknown `on TARGET` must be rejected with E0101.
+    let unknown_target = "
+given J_perp : omitted interaction \"interchain coupling\" on MissingTarget
+";
+    let chk_bad = CompileSession::from_source("bad-target.weyl", unknown_target).check();
+    assert!(
+        chk_bad
+            .diagnostics
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0101),
+        "unknown omission target must trigger E0101: {:?}",
+        chk_bad.diagnostics
+    );
+
+    // Omission scoped `on H` propagates transitively to `H_eff` and MUST appear in `H_eff`'s
+    // ErrorBudget (not only in downstream comparison budgets).
+    let on_h_src = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+given J_perp : omitted interaction \"interchain coupling\" at scale 1/5 on H
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J⁴)
+";
+    let rep_on_h = CompileSession::from_source("on-h.weyl", on_h_src)
+        .run_pipeline()
+        .unwrap();
+    let heff_budget = rep_on_h
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "H_eff"))
+        .expect("H_eff budget");
+    assert!(
+        heff_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::ModelAssumption && e.detail.contains("J_perp")
+        }),
+        "omission scoped `on H` must appear in `H_eff` budget: {heff_budget:?}"
+    );
+}
+
+/// An omission travels with the error tag alone: every form of derivation passes it on, and
+/// nothing that does not depend on its target receives it.
+#[test]
+fn an_omission_must_bear_on_something_with_an_error_tag() {
+    for (target, reason) in [
+        ("σ", "carries no error tag"),
+        ("Λ", "carries no error tag"),
+        ("nowhere", "unknown symbol"),
+    ] {
+        let src = format!(
+            "
+given Λ : dimer
+given σ : qubit on vertices(Λ)
+given gap : omitted interaction \"interchain coupling\" on {target}
+define H ≔ − Σ_i σᶻ_i
+"
+        );
+        let checked = CompileSession::from_source("omission-target.weyl", &src).check();
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains(reason)),
+            "{target}: {:?}",
+            checked.diagnostics
+        );
+    }
+}
+
+#[test]
+fn omissions_reach_every_result_through_its_error_tag() {
+    let lattice = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+given gap : omitted interaction \"interchain coupling\" at scale 0.0025 on TARGET
+define H₀ ≔ − Σ_i σᶻ_i
+define V  ≔ − J Σ_i σˣ_i σˣ_{i+1}
+define H  ≔ H₀ + V
+define M ≔ Σ_i σˣ_i
+define free ≔ Σ_i σʸ_i
+expand H_eff ≔ SW of H around H₀ to O(J³)
+define ω(k) ≔ one-particle dispersion of H_eff
+define I(k) ≔ one-particle weight of M in H_eff
+define S(k) ≔ structure factor of M in H_eff
+define Δ    ≔ ω(0)
+estimate (x_c, zν) from Δ by dlog-Padé in J
+";
+    let dimer = "
+given Λ : dimer
+given σ : qubit on vertices(Λ)
+given g : small parameter
+given gap : omitted interaction \"interchain coupling\" at scale 0.0025 on TARGET
+define H₀ ≔ − Σ_i σᶻ_i
+define V  ≔ − g σˣ_1 σˣ_2
+define H  ≔ H₀ + V
+define M ≔ σᶻ_1 + σᶻ_2
+define free ≔ σʸ_1
+expand H_eff ≔ SW of H around H₀ to O(g³)
+define M_eff ≔ dress M in H_eff
+define twice ≔ 2 H_eff
+define c ≔ [M_eff, H_eff]
+";
+    let omitted = |source: &str, target: &str| -> Vec<String> {
+        let source = source.replace("TARGET", target);
+        let checked = CompileSession::from_source("omission.weyl", source).check();
+        assert!(!checked.has_errors(), "{target}: {:?}", checked.diagnostics);
+        let types = &checked.hir.types.named_types;
+        types
+            .iter()
+            .filter(|(_, typed)| {
+                typed.err.epi.sources.iter().any(|s| {
+                    matches!(s, weyl_types::EpiSource::ModelOmission(o)
+                        if o.scale.as_ref().is_some_and(|s| s.to_string() == "1/400"))
+                })
+            })
+            .map(|(name, _)| name.to_string())
+            .collect()
+    };
+    let derived = ["H_eff", "ω", "I", "S", "Δ", "x_c", "zν"];
+    let expect = |source, target, names: &[&str]| {
+        let found = omitted(source, target);
+        let mut missing: Vec<&str> = names.to_vec();
+        missing.retain(|n| !found.iter().any(|f| f == n));
+        let extra: Vec<&String> = found
+            .iter()
+            .filter(|f| !names.contains(&f.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "on {target}: missing {missing:?}, unexpected {extra:?}"
+        );
+    };
+    expect(lattice, "H_eff", &derived);
+    expect(lattice, "V", &[&["V", "H"][..], &derived].concat());
+    expect(lattice, "J", &[&["J", "V", "H"][..], &derived].concat());
+    expect(lattice, "H₀", &[&["H₀", "H"][..], &derived].concat());
+    expect(lattice, "M", &["M", "I", "S"]);
+    expect(lattice, "Δ", &["Δ", "x_c", "zν"]);
+    expect(lattice, "x_c", &["x_c"]);
+    let derived = ["H_eff", "M_eff", "twice", "c"];
+    expect(dimer, "H", &[&["H"][..], &derived].concat());
+    expect(dimer, "M", &["M", "M_eff", "c"]);
+    expect(dimer, "g", &[&["g", "V", "H"][..], &derived].concat());
+}
+
+#[test]
+fn pade_omissions_enter_budget_and_block_uncertainty_gate() {
+    let ising = include_str!("../../../examples/ising_chain_pcut.weyl");
+    let with_omission =
+        format!("{ising}\ngiven gap : omitted interaction \"chain\" at scale 1/5 on x_c\n");
+    let report = CompileSession::from_source("pade_omission.weyl", &with_omission)
+        .run_pipeline()
+        .unwrap();
+    let est = report
+        .estimates
+        .iter()
+        .find(|e| e.name == "x_c")
+        .expect("x_c estimate");
+    assert!(
+        est.err
+            .epi
+            .sources
+            .iter()
+            .any(|s| matches!(s, weyl_types::EpiSource::ModelOmission(o) if o.name == "gap")),
+        "expected ModelOmission on runtime Estimate.err: {:?}",
+        est.err
+    );
+    let xc_budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "x_c"))
+        .expect("x_c budget");
+    assert!(
+        xc_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::ModelAssumption && e.detail.contains("gap")
+        }),
+        "expected ModelAssumption entry in x_c budget: {xc_budget:?}"
+    );
+    assert!(
+        xc_budget.certified.is_none(),
+        "x_c total must not be certified under unbounded model omission: {xc_budget:?}"
+    );
+
+    let gated = format!("{with_omission}require uncertainty of x_c < 10⁻³\n");
+    let err = CompileSession::from_source("pade_omission_gate.weyl", &gated)
+        .run_pipeline()
+        .unwrap_err();
+    assert!(
+        err.iter()
+            .any(|d| d.message.contains("unbounded model idealization")),
+        "expected uncertainty gate rejection under unbounded omission: {err:?}"
+    );
+}
+
+#[test]
+fn targeted_omissions_propagate_to_generated_hopping_series_and_fitted_input_exclusions() {
+    let ising = include_str!("../../../examples/ising_chain_pcut.weyl");
+    // 1. Omission scoped to H_eff must propagate into generated hopping series such as ω.t[0].
+    let scoped = format!(
+        "{ising}\ngiven interchain : omitted interaction \"interchain\" at scale 1/5 on H_eff\n"
+    );
+    let report = CompileSession::from_source("hopping_omission.weyl", &scoped)
+        .run_pipeline()
+        .unwrap();
+    let hopping_budget = report
+        .budget
+        .iter()
+        .find(|b| b.targets.iter().any(|t| t == "ω.t[0]"))
+        .expect("ω.t[0] budget");
+    assert!(
+        hopping_budget.entries.iter().any(|e| {
+            e.source == weyl_types::BudgetSource::ModelAssumption && e.detail.contains("interchain")
+        }),
+        "expected H_eff omission on generated hopping series ω.t[0]: {hopping_budget:?}"
+    );
+
+    // 2. Omission scoped to Δ, inherited by fitted J, must appear in suspected_assumptions
+    // and next_steps when ω (using fitted J) is excluded by incompatible data.
+    let gap_data = "1.90 0.005\n1.90 0.005\n";
+    let bad_omega_data = "0.0 1.40 0.005\n1.57 1.40 0.005\n3.14 1.40 0.005\n";
+    let src = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+given gap_om : omitted interaction \"gap shift\" at scale 1/5 on Δ
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J⁴)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+given D_gap : data from \"gap.dat\" with columns Δ ± s
+estimate J from Δ with Δ of D_gap by least squares
+given D_w : data from \"omega.dat\" with columns k, E ± s
+compare ω with E of D_w using J estimated with Δ of D_gap
+";
+    let s = data_session(
+        "inherited_omission.weyl",
+        src,
+        &[("gap.dat", gap_data), ("omega.dat", bad_omega_data)],
+    );
+    let r = s
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+    assert_eq!(r.data_comparisons.len(), 1, "verdicts: {:?}", r.verdicts);
+    let cmp = &r.data_comparisons[0];
+    assert_eq!(cmp.verdict, "excluded");
+    assert!(
+        cmp.suspected_assumptions.iter().any(|a| a.name == "gap_om"),
+        "expected omission inherited via fitted J_fit in suspected_assumptions: {cmp:?}"
+    );
+    assert!(
+        r.next_steps.iter().any(|step| {
+            matches!(
+                &step.action,
+                weylc::budget::Action::InspectModelAssumption { assumption, .. }
+                    if assumption == "gap_om"
+            )
+        }),
+        "expected InspectModelAssumption(gap_om) in next_steps: {:?}",
+        r.next_steps
+    );
+}
+
+#[test]
+fn honeycomb_comparison_uses_the_modulus_of_the_complex_bloch_sum() {
+    let program = include_str!("../../../examples/ising_honeycomb_pcut.weyl")
+        .replace("to total order 4", "to total order 1");
+    let rows: String = [(0.0_f64, 0.0_f64), (0.4, 2.1), (2.9, 0.7), (1.3, 1.9)]
+        .into_iter()
+        .map(|(x, y)| {
+            let modulus = (3.0 + 2.0 * (x.cos() + y.cos() + (x - y).cos())).sqrt();
+            format!("{x} {y} {} 0.001\n", 2.0 - 0.1 * modulus)
+        })
+        .collect();
+    let session = data_session(
+        "honeycomb.weyl",
+        format!(
+            "{program}\ngiven S : data from \"surface.dat\" with columns kx, ky, E ± s\ncompare ω with E of S at J = 1/10\n"
+        ),
+        &[("surface.dat", rows)],
+    );
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    let comparison = &report.data_comparisons[0];
+    assert!(comparison.chi2_data < 1e-12, "{comparison:?}");
+    assert!(verdict(&report).is_pass());
+}
+
+/// XX+YY cancels the pair-creation channel. Build the microscopic Hamiltonian
+/// directly in the invariant one-flip sector of a periodic 4×4 lattice.
+/// Each bond exchanges the two possible flip locations with amplitude −2J.
+#[test]
+fn lieb_xy_all_branches_match_finite_volume_ed() {
+    let j = 0.1;
+    let site = |x: usize, y: usize, a: usize| 3 * (4 * (y % 4) + x % 4) + a;
+    let mut h = vec![vec![0.0; 48]; 48];
+    let mut expected = Vec::new();
+    let mut data = [String::new(), String::new(), String::new()];
+    for x in 0..4 {
+        for y in 0..4 {
+            let a = site(x, y, 0);
+            for b in [
+                site(x, y, 1),
+                site(x + 3, y, 1),
+                site(x, y, 2),
+                site(x, y + 3, 2),
+            ] {
+                h[a][b] = -2.0 * j;
+                h[b][a] = -2.0 * j;
+            }
+            let [kx, ky] = [x, y].map(|n| n as f64 * std::f64::consts::FRAC_PI_2);
+            let gap = 2.0 * j * (4.0 + 2.0 * (kx.cos() + ky.cos())).sqrt();
+            for (rows, energy) in data.iter_mut().zip([2.0 - gap, 2.0, 2.0 + gap]) {
+                expected.push(energy);
+                rows.push_str(&format!("{kx} {ky} {energy} 0.001\n"));
+            }
+        }
+    }
+    for (i, row) in h.iter_mut().enumerate() {
+        row[i] = 2.0;
+    }
+    let (eig, _, _) = weyl_oracle::ed::jacobi(h).unwrap();
+    expected.sort_by(f64::total_cmp);
+    for (a, b) in eig.iter().zip(expected) {
+        assert!((a - b).abs() < 1e-11);
+    }
+    for (branch, rows) in ["ω", "ω_band1", "ω_upper"].into_iter().zip(data) {
+        let program = include_str!("../../../examples/lieb_xy_pcut.weyl");
+        let session = data_session(
+            "lieb.weyl",
+            format!(
+                "{program}\ngiven S : data from \"bands.dat\" with columns kx, ky, E ± s\ncompare {branch} with E of S at J = 1/10\n"
+            ),
+            &[("bands.dat", rows)],
+        );
+        let report = session
+            .run_pipeline()
+            .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+        let cmp = &report.data_comparisons[0];
+        assert!(cmp.chi2_data < 1e-12, "{branch}: {cmp:?}");
+    }
+}
+
+#[test]
+fn six_harmonics_have_reproducible_gls_fit() {
+    let src = r#"
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given a, b, c, d, f, g : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H ≔ H₀ − a Σ_i σˣ_i σˣ_{i+1} − b Σ_i σˣ_i σˣ_{i+2} − c Σ_i σˣ_i σˣ_{i+3} − d Σ_i σˣ_i σˣ_{i+4} − f Σ_i σˣ_i σˣ_{i+5} − g Σ_i σˣ_i σˣ_{i+6}
+expand H_eff ≔ pCUT of H around H₀ to total order 1 in (a,b,c,d,f,g)
+define ω(k) ≔ one-particle dispersion of H_eff
+given D : data from "six.dat" with columns k, E ± s
+estimate (a,b,c,d,f,g) from ω with E of D by least squares
+"#;
+    let truth = [0.0001, -0.1, 0.02, 0.07, -0.05, 0.08];
+    let rows: String = (0..16)
+        .map(|i| {
+            let k = i as f64 * std::f64::consts::TAU / 16.;
+            let energy = 2.
+                - 2. * truth
+                    .iter()
+                    .enumerate()
+                    .map(|(j, x)| x * (k * (j + 1) as f64).cos())
+                    .sum::<f64>();
+            format!("{k} {energy} 0.01\n")
+        })
+        .collect();
+    let s = data_session("six.weyl", src, &[("six.dat", rows)]);
+    let r = s
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+    assert_eq!(r.inferences.len(), 1, "{:?}", r.verdicts);
+    for (q, x) in r.inferences[0].parameters.iter().zip(truth) {
+        assert!((q.value - x).abs() < 1e-8);
+        assert!((q.standard_error - 0.01 / 32f64.sqrt()).abs() < 1e-8);
+    }
+    assert_eq!(r.inferences, s.run_pipeline().unwrap().inferences);
+}
+
+#[test]
+fn distant_affine_fit_and_python_provenance() {
+    for suffix in ["", " backend python_gls seed 73 samples 1024"] {
+        let r = run(
+            "far",
+            &[("fit.dat", "-82 1\n-81 1\n-83 1\n".into())],
+            &format!(
+                "given D : data from \"fit.dat\" with columns E ± s\nestimate J from Δ through order 1 with E of D by least squares{suffix}"
+            ),
+        );
+        let fit = &r.inferences[0];
+        assert!((fit.parameters[0].value - 42.).abs() < 1e-8);
+        if !suffix.is_empty() {
+            assert!(
+                matches!(&fit.backend,Some(weyl_types::EpiSource::ExternalInference{backend,seed:73,samples:1024}) if backend=="python_gls")
+            );
+            assert!((fit.sampled_errors[0] - 1. / 12f64.sqrt()).abs() < 0.03);
+            assert!(
+                r.budget
+                    .iter()
+                    .flat_map(|b| &b.entries)
+                    .any(|e| e.detail.contains("python_gls seed=73 samples=1024"))
+            );
+        }
+    }
+}
+
+#[test]
+fn certified_offset_is_profiled_once() {
+    let r = run(
+        "offset",
+        &[("offset.dat", "1.2 0.1\n1.2 0.1\n".into())],
+        "given D : data from \"offset.dat\" with columns x ± s\nestimate a from x_c plus offset with x of D within 2σ by least squares",
+    );
+    let i = &r.inferences[0];
+    assert!(i.bound_backed);
+    let q = &i.parameters[0];
+    assert!(q.truncation_shift.is_none());
+    assert!((q.upper - 0.2 - 0.2 / 2f64.sqrt() - i.certified_radius.unwrap()).abs() < 1e-9);
+}
+
+#[test]
+fn three_predictions_need_unanimous_support() {
+    for (sigma, decisive) in [(0.00001, true), (1., false)] {
+        let rows: String = MOMENTA
+            .iter()
+            .map(|k| format!("{k} {} {sigma}\n", exact(0.2, *k)))
+            .collect();
+        for at in [" at J = 1/5", ""] {
+            let r = run(
+                "three",
+                &[("omega.dat", rows.clone())],
+                &format!(
+                    "{DISPERSION}\ncompare ω through order 1 against ω through order 2 against ω with E of K{at}"
+                ),
+            );
+            let m = &r.model_comparisons[0];
+            assert_eq!(m.candidates.len(), 3);
+            assert_eq!(m.candidates[2].free_params, usize::from(at.is_empty()));
+            assert_eq!(m.preferred.as_deref(), decisive.then_some("ω"), "{m:?}");
+            assert!((m.ranking.weights_total.iter().sum::<f64>() - 1.).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn scheduler_uses_the_declared_ceiling() {
+    for (limit, start, through, verdict) in [
+        (2, 1, "", "undecided"),
+        (6, 1, "", "consistent"),
+        (6, 5, " through order 1", "consistent"),
+    ] {
+        let src = ISING.split("estimate (").next().unwrap().replace(
+            "total order 8 in (J)",
+            &format!("total order {limit} in (J) starting at order {start}"),
+        );
+        let rows = format!("1.0 {} 0.001\n", exact(0.2, 1.));
+        let s = data_session(
+            "auto.weyl",
+            format!("{src}\n{DISPERSION}\ncompare ω{through} with E of K at J = 1/5\n"),
+            &[("omega.dat", rows)],
+        );
+        let r = s
+            .run_pipeline()
+            .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+        assert_eq!(r.data_comparisons.len(), 1);
+        let c = &r.data_comparisons[0];
+        assert_eq!(c.order, limit.min(3), "{c:?}");
+        assert_eq!(c.available, start.max(c.order));
+        assert_eq!(
+            r.telemetry
+                .iter()
+                .filter(|t| t.node == "scheduler.next_steps")
+                .count(),
+            (c.order - 1) as usize
+        );
+        assert_eq!(c.verdict, verdict, "{c:?}");
+        assert_eq!(r.next_steps.is_empty(), limit == 6);
+    }
+}
+
+#[test]
+fn energy_units_scale_predictions_uncertainties_and_gls() {
+    let model = ISING.replace("units  h = 1", "units ℏ = k_B = 1\nunits h = 1 eV");
+    for (unit, ev) in [
+        ("eV", 1.),
+        ("meV", 0.001),
+        ("μeV", 1e-6),
+        ("K", 8.617333262145179e-5),
+        ("THz", 0.004135667696923859),
+        ("GHz", 4.135667696923859e-6),
+        ("cm⁻¹", 1.2398419843320026e-4),
+    ] {
+        let src = format!(
+            "{model}\ngiven D : data from \"gap.dat\" with columns E ± s in {unit}\ncompare Δ with E of D at J = 1/5\nestimate J from Δ through order 1 with E of D by least squares\ncompare Δ against Δ through order 1 with E of D at J = 1/5\n"
+        );
+        let rows = format!("{} {}\n{} {}\n", 1.61 / ev, 0.01 / ev, 1.59 / ev, 0.01 / ev);
+        let s = data_session("units.weyl", src, &[("gap.dat", rows)]);
+        let r = s
+            .run_pipeline()
+            .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+        assert_eq!(r.data_comparisons.len(), 1, "{unit} {:?}", r.verdicts);
+        let c = &r.data_comparisons[0];
+        assert!((c.chi2_data - 2.).abs() < 1e-9);
+        let i = &r.inferences[0];
+        assert!((i.parameters[0].value - 0.2).abs() < 1e-10);
+        assert!((i.parameters[0].standard_error - 0.005 / 2f64.sqrt()).abs() < 1e-10);
+        for row in [
+            &c.measured_rows[0],
+            &i.measured_rows[0],
+            &r.model_comparisons[0].second.measured_rows[0],
+        ] {
+            assert!((row.value * ev - 1.6).abs() < 1e-10);
+            assert!((row.data_sigma * ev - 0.01).abs() < 1e-10);
+        }
+        assert!((i.measured_rows[0].diagnostic * ev - 0.4).abs() < 1e-10);
+    }
+}
+
+#[test]
+fn unitless_extrapolation_refuses_an_energy_column() {
+    let src = format!(
+        "{}\ngiven D : data from \"x.dat\" with columns x ± s in meV\ncompare x_c with x of D\n",
+        ISING.replace("units  h = 1", "units h = 1 meV")
+    );
+    let r = data_session("unitless.weyl", src, &[("x.dat", "1 0.01\n")])
+        .run_pipeline()
+        .unwrap();
+    assert!(matches!(verdict(&r),Verdict::Inconclusive{reason,..} if reason.contains("E0510")));
+}
+
+#[test]
+fn shared_nonzero_radius_does_not_shrink_with_sample_count() {
+    use weylc::{Pass, PassCx, data_compare::LeastSquaresPass};
+    let src = format!(
+        "{ISING}\ngiven D : data from \"x.dat\" with columns E ± s\nestimate a from x_c plus offset with E of D within 2σ by least squares\n"
+    );
+    let rows = "1.25 0.1\n".repeat(4);
+    let r = data_session("profile.weyl", src, &[("x.dat", &rows)])
+        .run_pipeline()
+        .unwrap();
+    let mut cx = PassCx::new(r.hir, r.sir, Default::default());
+    cx.data_files.insert("x.dat".into(), rows.into_bytes());
+    cx.estimates = r.estimates;
+    // Recenter the exact singleton {1} at 9/8. The triangle inequality
+    // independently certifies the enclosing radius 1/8.
+    let e = cx.estimates.iter_mut().find(|e| e.name == "x_c").unwrap();
+    assert_eq!(e.value, 1.);
+    e.value += 0.125;
+    let cert = e.certified_bound.as_mut().unwrap();
+    cert.bound += 0.125;
+    cert.source.push_str(", recentered at 9/8");
+    let mut node = r
+        .graph
+        .nodes
+        .iter()
+        .find(|(_, n)| n.pass == LeastSquaresPass::NAME)
+        .unwrap()
+        .1
+        .clone();
+    let params = serde_json::from_value(node.params.clone()).unwrap();
+    LeastSquaresPass.run(&mut node, &mut cx, &params);
+    let i = &cx.inferences[0];
+    let a = &i.parameters[0];
+    assert!(i.bound_backed && a.truncation_shift.is_none());
+    assert!((a.lower + 0.1).abs() < 1e-10 && (a.upper - 0.35).abs() < 1e-10);
+}
+
+#[test]
+fn sibling_fits_inherit_only_their_shared_parent_noise() {
+    let source = r#"
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given a, b, c : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H ≔ H₀ − a Σ_i σˣ_i σˣ_{i+1} − b Σ_i σˣ_i σˣ_{i+2} − c Σ_i σˣ_i σˣ_{i+3}
+expand H_eff ≔ pCUT of H around H₀ to total order 1 in (a,b,c)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ ≔ ω(0)
+given A : data from "a.dat" with columns E ± s
+given B : data from "b.dat" with columns E ± s
+given C : data from "c.dat" with columns E ± s
+given D : data from "d.dat" with columns E ± s
+estimate a from Δ with E of A at b = 0, c = 0 by least squares
+estimate b from Δ with E of B at c = 0 using a estimated with E of A by least squares
+estimate c from Δ with E of C at b = 0 using a estimated with E of A by least squares
+compare Δ with E of D at a = 0 using b estimated with E of B, c estimated with E of C
+"#;
+    let files = [
+        ("a.dat", "1.8 0.1\n1.8 0.1\n"),
+        ("b.dat", "1.6 0.1\n1.6 0.1\n"),
+        ("c.dat", "1.4 0.1\n1.4 0.1\n"),
+        ("d.dat", "1.5 0.1\n"),
+    ];
+    let s = data_session("siblings.weyl", source, &files);
+    let r = s
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+    // Var(a)=.01/8, Var(b)=Var(c)=2 Var(a), Cov(b,c)=Var(a).
+    let c = &r.data_comparisons[0];
+    assert!((c.inputs[0].covariances["c @ E of C"] - 0.00125).abs() < 1e-12);
+    assert!((c.chi2_data - 0.25).abs() < 1e-10);
+    let bad = data_session("reuse.weyl", source.replace("c.dat", "b.dat"), &files);
+    assert!(
+        bad.check()
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("independently twice"))
     );
 }

@@ -1,0 +1,30 @@
+model  La₂CuO₄ spin waves from the half-filled square Hubbard model
+
+units  U = 1 eV
+given  Λ : square lattice on a torus (L by M)
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+given  𝒮 : spin rotations of (c↑, c↓)
+
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_⟨i,j⟩ (c↑†_i c↑_j + c↑†_j c↑_i + c↓†_i c↓_j + c↓†_j c↓_i)
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+
+expand H_nn ≔ SW of H around H₀ to O(t³)
+compare H_eff with exact spectrum
+
+define ω ≔ spin_wave_dispersion(H_eff, 118/100)
+define ω_nn ≔ spin_wave_dispersion(H_nn, 118/100)
+
+given LCO_K10 : data from "la2cuo4_spin_wave_10k.dat" with columns kx in rlu, ky in rlu, E ± sigma in meV
+given LCO_K295 : data from "la2cuo4_spin_wave_295k.dat" with columns kx in rlu, ky in rlu, E ± sigma in meV
+
+estimate (t, U) from ω with E of LCO_K10 by least squares
+estimate (t, U) from ω with E of LCO_K295 by least squares
+compare ω against ω_nn with E of LCO_K10 at U = 22/10
+compare ω with E of LCO_K10 at t = 3/10, U = 22/10 within 2σ

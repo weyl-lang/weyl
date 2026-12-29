@@ -41,6 +41,14 @@ pub enum PassOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SeriesKind {
+    /// Equal-time response of a finite cluster at a specified multiple of π.
+    StaticStructureFactor { phase_pi: u8 },
+    /// Real scalar series combined in a definition. The coefficients and source
+    /// names identify the full input set even across multiple expansions.
+    Combination {
+        inputs: BTreeMap<String, Rational>,
+        dimension: SeriesDimension,
+    },
     /// A vacuum-energy density `(⟨vac|H_eff|vac⟩ − E_ref)/L`.
     VacuumDensity {
         density: Option<String>,
@@ -58,6 +66,18 @@ pub enum SeriesKind {
         #[serde(skip_serializing_if = "is_zero")]
         row: i32,
         #[serde(skip_serializing_if = "is_false")]
+        imaginary: bool,
+    },
+    /// Real hopping from basis vertex 0 to 1. Include both δ and −δ;
+    /// the reverse block is its Hermitian conjugate.
+    InterbandHopping { dispersion: String, delta: [i32; 2] },
+    /// Directed matrix element. Both directions are emitted, including
+    /// diagonal translations. An absent coefficient is exactly zero.
+    MatrixHopping {
+        dispersion: String,
+        delta: [i32; 2],
+        basis: [usize; 2],
+        dim: usize,
         imaginary: bool,
     },
     /// A one-particle dispersion at momentum `0` or `π`.
@@ -82,6 +102,24 @@ pub enum SeriesKind {
         #[serde(skip_serializing_if = "is_false")]
         imaginary: bool,
     },
+}
+
+pub use weyl_types::QuantityDim as SeriesDimension;
+impl SeriesKind {
+    pub(crate) fn dimension(&self) -> SeriesDimension {
+        match self {
+            Self::Combination { dimension, .. } => *dimension,
+            Self::VacuumDensity { .. } => SeriesDimension::EnergyPerCell,
+            Self::EndpointEnergy { .. }
+            | Self::DispersionPoint { .. }
+            | Self::InterbandHopping { .. }
+            | Self::MatrixHopping { .. }
+            | Self::Hopping { .. } => SeriesDimension::Energy,
+            Self::StaticStructureFactor { .. } | Self::Weight { .. } | Self::WeightPoint { .. } => {
+                SeriesDimension::Dimensionless
+            }
+        }
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -189,7 +227,7 @@ impl std::fmt::Display for IntegerPoint {
 pub struct NamedSeries {
     pub coefficient_coverage: Vec<weyl_oracle::protocol::OrderCoverage>,
     pub name: String,
-    /// The `expand` it derives from.
+    /// The expansion or linear definition that produced the series.
     pub source: String,
     /// The values the positive-integer parameters were fixed at; empty when the series
     /// holds for all of them.
@@ -227,6 +265,14 @@ pub struct Estimate {
     /// An error bound justified independently of the approximant family. Only this can
     /// satisfy `require uncertainty of T < ε`.
     pub certified_bound: Option<CertifiedBound>,
+}
+
+impl Estimate {
+    /// Even a single Padé approximant is an extrapolation. A scalar
+    /// evaluated directly has no approximants, regardless of its value.
+    pub fn extrapolated(&self) -> bool {
+        self.family_size != 0
+    }
 }
 
 /// One fixed-parameter critical analysis of Stage B: the series in the extrapolation
@@ -339,6 +385,8 @@ struct CachedControl {
 /// Shared execution context passed to compiler passes.
 #[derive(Debug)]
 pub struct PassCx {
+    pub(crate) publications: Publications,
+    derived_expansions: BTreeSet<SmolStr>,
     pub remarks: Vec<weyl_egraph::RewriteRemark>,
     tables: PcutTableCache,
     prefixes: ClusterPrefixes,
@@ -359,11 +407,16 @@ pub struct PassCx {
     pub budget: SessionBudget,
     pub(crate) deadline: Option<Instant>,
     /// Effective Hamiltonians produced by `sw.expand`.
-    pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
+    pub effective: Vec<weyl_hir::sir::SwEffective>,
+    pub spin_manifolds: BTreeMap<SmolStr, weyl_series::spin_manifold::Manifold>,
+    pub spin_exchange: BTreeMap<SmolStr, crate::sw_exchange::Exchange>,
     /// The finite clusters behind each lattice expansion of `sw.expand`, as model and
     /// expansion, keyed by the name of the effective Hamiltonian.
     pub sw_clusters:
         BTreeMap<SmolStr, Vec<(weyl_hir::FermiSwModel, weyl_hir::EffectiveHamiltonian)>>,
+    pub symbolic_observables: BTreeMap<String, weyl_hir::sir::Symbolic<weyl_canonical::SymRatFunc>>,
+    pub(crate) spin_waves: BTreeMap<String, crate::sw_observables::wave::Wave>,
+    pub mapping_errors: BTreeMap<String, weyl_types::Err>,
     pub observables: BTreeMap<String, Rational>,
     pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
     /// The directory data sets are read from: that of the source, when it is a file.
@@ -410,13 +463,14 @@ impl PassCx {
         let primary = expansions.next().map_or("model", |e| e.name.as_str());
         let sir = optimize(primary, sir);
         let expansion_models = expansions
-            .filter(|e| e.method == weyl_hir::hir::ExpansionMethod::Pcut)
             .map(|e| {
                 let model = weyl_hir::lower_sir_for_expand(&hir, &e.name);
                 (e.name.clone(), optimize(&e.name, model))
             })
             .collect();
         Self {
+            publications: Default::default(),
+            derived_expansions: Default::default(),
             tables: Default::default(),
             remarks,
             prefixes: Default::default(),
@@ -436,7 +490,12 @@ impl PassCx {
             deadline,
             budget,
             effective: Vec::new(),
+            spin_manifolds: BTreeMap::new(),
+            spin_exchange: BTreeMap::new(),
             sw_clusters: BTreeMap::new(),
+            symbolic_observables: BTreeMap::new(),
+            spin_waves: BTreeMap::new(),
+            mapping_errors: BTreeMap::new(),
             observables: BTreeMap::new(),
             spectral_errors: Vec::new(),
             data_root: None,
@@ -458,6 +517,8 @@ pub trait Pass {
 }
 
 mod cluster;
+mod combine;
+mod double;
 mod oracle;
 mod pade;
 mod pcut;
@@ -469,6 +530,7 @@ pub(crate) use oracle::comparison_verdict;
 pub use oracle::{EdOracleParams, EdOraclePass, FreeFermionOraclePass, OracleParams, named_loop};
 pub use pade::{DlogPadeParams, DlogPadePass};
 pub use pcut::{PcutCoeffsParams, PcutCoeffsPass, sir_delta_q};
+pub(crate) use scheduler::Publications;
 pub use scheduler::{
     DeclaredParams, FallbackParams, GATE_FALLBACK, GATE_UNCERTAINTY, HeuristicScheduler,
     ORACLE_CHECK, PassDescriptor, UncertaintyGateParams,

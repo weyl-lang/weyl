@@ -276,29 +276,13 @@ pub fn integrate_flow_ode(mu: u32, rhs: &FlowFunc) -> FlowFunc {
             }
         } else {
             let alpha = Rational::from_i64((q as i64) - (mu as i64));
-            let mut idx = group.len();
-            let p_max = group[idx - 1].p;
-            let mut c = Rational::zero();
-            for r in (0..=p_max).rev() {
-                let mut b = Rational::zero();
-                if idx > 0 && group[idx - 1].p == r {
-                    idx -= 1;
-                    b = group[idx].coeff.clone();
-                }
-                let numer = if c.is_zero() {
-                    b
-                } else {
-                    b + c * Rational::from_i64((r + 1) as i64)
-                };
-                c = numer / alpha.clone();
-                if !c.is_zero() {
-                    raw.push(FlowTerm {
-                        p: r,
-                        q,
-                        coeff: -c.clone(),
-                    });
-                }
-            }
+            let c = back_substitute(group, &alpha, |r, c| {
+                raw.push(FlowTerm {
+                    p: r,
+                    q,
+                    coeff: -c.clone(),
+                });
+            });
             if !c.is_zero() {
                 raw.push(FlowTerm {
                     p: 0,
@@ -309,6 +293,34 @@ pub fn integrate_flow_ode(mu: u32, rhs: &FlowFunc) -> FlowFunc {
         }
     }
     FlowFunc::from_terms(raw)
+}
+
+/// The downward recurrence `c_r = (b_r + (r + 1) c_{r+1}) / α` over the terms `b_r l^r` of
+/// one decay rate, ascending in `r`. `each` sees every nonzero `c_r`; returns `c_0`.
+fn back_substitute(
+    group: &[FlowTerm],
+    alpha: &Rational,
+    mut each: impl FnMut(u32, &Rational),
+) -> Rational {
+    let mut idx = group.len();
+    let mut c = Rational::zero();
+    for r in (0..=group[idx - 1].p).rev() {
+        let mut b = Rational::zero();
+        if idx > 0 && group[idx - 1].p == r {
+            idx -= 1;
+            b = group[idx].coeff.clone();
+        }
+        let numer = if c.is_zero() {
+            b
+        } else {
+            b + c * Rational::from_i64((r + 1) as i64)
+        };
+        c = numer / alpha.clone();
+        if !c.is_zero() {
+            each(r, &c);
+        }
+    }
+    c
 }
 
 /// Top-order ($M(m) = 0 \implies \mu = 0$) evaluation of $\lim_{l \to \infty} F(l; m)$ directly
@@ -341,23 +353,7 @@ pub fn integrate_zero_mode_limit(rhs: &FlowFunc) -> Result<Rational, FlowDiverge
             continue;
         }
         let q_rat = Rational::from_i64(q as i64);
-        let mut idx = group.len();
-        let p_max = group[idx - 1].p;
-        let mut c = Rational::zero();
-        for r in (0..=p_max).rev() {
-            let mut b = Rational::zero();
-            if idx > 0 && group[idx - 1].p == r {
-                idx -= 1;
-                b = group[idx].coeff.clone();
-            }
-            let numer = if c.is_zero() {
-                b
-            } else {
-                b + c * Rational::from_i64((r + 1) as i64)
-            };
-            c = numer / q_rat.clone();
-        }
-        total = total + c;
+        total = total + back_substitute(group, &q_rat, |_, _| {});
     }
     Ok(total)
 }

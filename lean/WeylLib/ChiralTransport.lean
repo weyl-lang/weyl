@@ -11,7 +11,7 @@ variable {L : Type} [Zero L] [Fintype L] [DecidableEq L]
 
 structure PreservesDiagonal : Prop where
   support : ∀ i, (T.e i).1 = (T.e i).2 ↔ i.1 = i.2
-  trivial : ∀ a b, T.J (a,a) (b,b) = 1
+  trivial : ∀ a b c, T.J (a,a) (b,b) (c,c) = 1
 
 def change : carrier L ⟶ T.functor.obj (carrier L) :=
   fun i => FGModuleCat.ofHom ((pick i).smulRight (basis (T.e i)))

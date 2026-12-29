@@ -50,6 +50,8 @@ pub struct SpectralError {
     pub order: u32,
     pub parameter: String,
     pub value: Rational,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub h0_at: Vec<(String, Rational)>,
     pub levels: usize,
     pub max_error: f64,
     pub solver_residual: f64,
@@ -67,8 +69,16 @@ pub fn diagonalize_sw(
 ) -> Result<SpectralError, String> {
     let modes = model.modes.len();
     let sites = modes / 2;
+    let geometry_mismatch = model.geometry.sites != 0
+        && (model.geometry.sites as usize != sites
+            || model.geometry.fermion_site.len() != modes
+            || !(0..sites).all(|s| {
+                model.geometry.fermion_site[2 * s] == s as u32
+                    && model.geometry.fermion_site[2 * s + 1] == s as u32
+            }));
     if model.perturbations.len() != 1
         || !modes.is_multiple_of(2)
+        || geometry_mismatch
         || model.spin.as_ref().is_none_or(|s| {
             s.doublets
                 != (0..sites as u32)
@@ -99,14 +109,14 @@ pub fn diagonalize_sw(
             for (col, state) in basis.iter().enumerate() {
                 let mut images = std::collections::BTreeMap::<u64, Rational>::new();
                 for term in terms {
-                    if !term.im.is_zero() {
+                    if !term.coeff.im.is_zero() {
                         return Err("real symmetric ED requires real operator coefficients".into());
                     }
                     if let Some((image, negative)) = act(term, *state) {
                         let c = if negative {
-                            -term.re.clone()
+                            -term.coeff.re.clone()
                         } else {
-                            term.re.clone()
+                            term.coeff.re.clone()
                         };
                         let v = images.entry(image).or_insert_with(Rational::zero);
                         *v = v.clone() + c;
@@ -266,6 +276,7 @@ pub fn diagonalize_sw(
         order: effective.order,
         parameter: model.perturbations[0].0.to_string(),
         value,
+        h0_at: Vec::new(),
         levels: spins.len(),
         max_error,
         solver_residual: exact_residual + approx_residual,
@@ -539,7 +550,8 @@ fn prime_divides_any_denom(model: &FermiSwModel, effective: &EffectiveHamiltonia
     use num_bigint::BigUint;
     let m = BigUint::from(p);
     let zero = BigUint::from(0u32);
-    let bad = |t: &FermiTerm| (t.re.denom() % &m) == zero || (t.im.denom() % &m) == zero;
+    let bad =
+        |t: &FermiTerm| (t.coeff.re.denom() % &m) == zero || (t.coeff.im.denom() % &m) == zero;
     model.h0.iter().any(bad)
         || perturbation_terms(model).any(|(_, terms)| terms.iter().any(bad))
         || effective
@@ -569,7 +581,7 @@ fn block_matrix(
     let mut outside: std::collections::BTreeMap<(u64, u64), u64> =
         std::collections::BTreeMap::new();
     for term in terms {
-        let (Some(re), Some(im)) = (residue(&term.re, p), residue(&term.im, p)) else {
+        let (Some(re), Some(im)) = (residue(&term.coeff.re, p), residue(&term.coeff.im, p)) else {
             return Err(BlockError::BadPrime);
         };
         let coeff = add(re, mul(im, i_unit, p), p);
@@ -619,8 +631,7 @@ fn apply_term(term: &FermiTerm, coeff: u64, v: &Sparse, p: u64) -> Sparse {
 
 fn single(create: Vec<u32>, annihilate: Vec<u32>) -> FermiTerm {
     FermiTerm {
-        re: Rational::one(),
-        im: Rational::zero(),
+        coeff: weyl_canonical::CRational::new(Rational::one(), Rational::zero()),
         create,
         annihilate,
         bose: Vec::new(),
@@ -649,7 +660,7 @@ impl FockAction {
                 if !t.create.is_empty() || t.annihilate.len() != 1 {
                     return None;
                 }
-                let (re, im) = (residue(&t.re, p)?, residue(&t.im, p)?);
+                let (re, im) = (residue(&t.coeff.re, p)?, residue(&t.coeff.im, p)?);
                 // The creator picks up the complex conjugate.
                 row.push((t.annihilate[0], add(re, (p - mul(im, i_unit, p)) % p, p)));
             }
@@ -1562,8 +1573,7 @@ mod tests {
 
     fn term(c: i64, create: &[u32], annihilate: &[u32]) -> FermiTerm {
         FermiTerm {
-            re: Rational::from_i64(c),
-            im: Rational::zero(),
+            coeff: weyl_canonical::CRational::new(Rational::from_i64(c), Rational::zero()),
             create: create.to_vec(),
             annihilate: annihilate.to_vec(),
             bose: Vec::new(),
@@ -1574,6 +1584,7 @@ mod tests {
     fn model(modes: usize, v: Vec<FermiTerm>) -> FermiSwModel {
         FermiSwModel {
             physical: Default::default(),
+            kind: Default::default(),
             higher: Vec::new(),
             name: "H_eff".into(),
             modes: (0..modes).map(|m| format!("c_{m}").into()).collect(),
@@ -1605,6 +1616,7 @@ mod tests {
             transfers: vec![],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
         }
     }
@@ -1652,7 +1664,7 @@ mod tests {
         // The term (create [a, b], annihilate [c, d]) is c†_a c†_b c_c c_d.
         let n = |a: u32, b: u32| term(1, &[a, b], &[b, a]);
         let quarter = |t: FermiTerm, q: i64| FermiTerm {
-            re: &t.re * &Rational::new_i64(q, 4).unwrap(),
+            coeff: &t.coeff * &weyl_canonical::CRational::ratio(q, 4),
             ..t
         };
         // S^z₁S^z₂ = ¼(n↑₁ − n↓₁)(n↑₂ − n↓₂), with n_a n_b = c†_a c†_b c_b c_a.
@@ -1664,7 +1676,7 @@ mod tests {
         ];
         // ½(S⁺₁S⁻₂ + S⁻₁S⁺₂): c†↑₁c↓₁ c†↓₂c↑₂ = c†↑₁c†↓₂ c↑₂c↓₁, and its adjoint.
         let flip = |a: u32, b: u32, c: u32, d: u32| FermiTerm {
-            re: Rational::new_i64(1, 2).unwrap(),
+            coeff: weyl_canonical::CRational::ratio(1, 2),
             ..term(0, &[a, b], &[c, d])
         };
         let mut heisenberg = szsz.clone();
@@ -1676,7 +1688,7 @@ mod tests {
         let nn = |modes: &[u32], c: i64| {
             let rev: Vec<u32> = modes.iter().rev().copied().collect();
             FermiTerm {
-                re: Rational::new_i64(c, 2).unwrap(),
+                coeff: weyl_canonical::CRational::ratio(c, 2),
                 ..term(0, modes, &rev)
             }
         };
@@ -1713,6 +1725,7 @@ mod tests {
         let diag = vec![term(1, &[0], &[0])];
         let m = FermiSwModel {
             physical: Default::default(),
+            kind: Default::default(),
             higher: Vec::new(),
             name: "H_eff".into(),
             modes: vec!["c_0".into(), "c_1".into()],
@@ -1746,6 +1759,7 @@ mod tests {
             terms: vec![(vec![0, 0, 0, 0, 1], diag)],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
             transfers: vec![],
         };
@@ -1758,6 +1772,7 @@ mod tests {
         let sites = modes / 2;
         let m = FermiSwModel {
             physical: Default::default(),
+            kind: Default::default(),
             higher: Vec::new(),
             name: "H_eff".into(),
             modes: (0..modes).map(|i| format!("c_{i}").into()).collect(),
@@ -1788,6 +1803,55 @@ mod tests {
             terms: vec![],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
+            cell: None,
+            transfers: vec![],
+        };
+        assert!(diagonalize_sw(&m, &eff, Rational::new_i64(1, 10).unwrap()).is_err());
+    }
+
+    #[test]
+    fn sw_diagonalize_rejects_multi_orbital_cluster() {
+        let m = FermiSwModel {
+            physical: Default::default(),
+            kind: Default::default(),
+            higher: Vec::new(),
+            name: "H_eff".into(),
+            modes: (0..8).map(|i| format!("c_{i}").into()).collect(),
+            h0: vec![],
+            perturbations: vec![("t".into(), vec![])],
+            order: 2,
+            symmetry: None,
+            spin: Some(SpinRotations {
+                group: "𝒮".into(),
+                doublets: (0..4).map(|i| (2 * i, 2 * i + 1)).collect(),
+            }),
+            bose_modes: Vec::new(),
+            bose_max_occ: Vec::new(),
+            host: None,
+            spins: Vec::new(),
+            geometry: weyl_sir::ClusterGeometry {
+                sites: 2,
+                bonds: vec![(0, 1)],
+                fermion_site: vec![0, 0, 0, 0, 1, 1, 1, 1],
+                boson_site: Vec::new(),
+                spin_site: Vec::new(),
+            },
+            lattice: None,
+            probes: Vec::new(),
+            dressed_probes: Vec::new(),
+        };
+        let eff = EffectiveHamiltonian {
+            name: "H_eff".into(),
+            modes: m.modes.clone(),
+            bose_modes: Vec::new(),
+            spins: Vec::new(),
+            vars: vec!["t".into()],
+            order: 2,
+            terms: vec![],
+            reduced: None,
+            dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
             transfers: vec![],
         };
@@ -1808,7 +1872,7 @@ mod tests {
 
     fn scaled(c: (i64, i64), t: FermiTerm) -> FermiTerm {
         FermiTerm {
-            re: Rational::new_i64(c.0, c.1).unwrap(),
+            coeff: weyl_canonical::CRational::ratio(c.0, c.1),
             ..t
         }
     }
@@ -1818,6 +1882,7 @@ mod tests {
     fn phonon_dimer(second: Vec<FermiTerm>) -> (FermiSwModel, EffectiveHamiltonian) {
         let model = FermiSwModel {
             physical: Default::default(),
+            kind: Default::default(),
             higher: Vec::new(),
             name: "H_eff".into(),
             modes: vec!["c_1".into(), "c_2".into()],
@@ -1855,6 +1920,7 @@ mod tests {
             transfers: vec![],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
         };
         (model, effective)
@@ -1915,6 +1981,7 @@ mod tests {
             transfers: vec![],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
         };
         let (verdict, report) = check_sw_spectrum(&m, &eff(1));
@@ -1945,6 +2012,7 @@ mod tests {
             transfers: vec![],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
         };
         // Two bonds sharing site 1 reach 0 and 2; the constant H₀ part is always allowed.
@@ -1995,6 +2063,7 @@ mod tests {
             transfers: vec![],
             reduced: None,
             dressed: Default::default(),
+            generator_poles: Vec::new(),
             cell: None,
         };
         assert_eq!(

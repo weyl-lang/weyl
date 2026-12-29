@@ -128,7 +128,7 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
             }
             Ok(if ok {
                 ExitCode::SUCCESS
-            } else if exact_ok {
+            } else if status != "failed" {
                 ExitCode::from(2)
             } else {
                 ExitCode::FAILURE
@@ -173,6 +173,15 @@ fn print_report(
         report.sir.terms.len(),
         report.graph.nodes.len()
     );
+    // Unresolved branches are absent from the rational series table, so
+    // their diagnostics must also be visible in the plain-text report.
+    for (_, node) in report.graph.nodes.iter() {
+        if let Some(messages) = node.params["band_diagnostics"].as_array() {
+            for message in messages.iter().filter_map(serde_json::Value::as_str) {
+                println!("dispersion: {message}");
+            }
+        }
+    }
     for s in &report.series {
         if let Some(text) = s.kernel.format_series() {
             if let Some(slice) = &s.slice {
@@ -207,20 +216,16 @@ fn print_report(
         }
     }
     for f in &report.sir.fermi {
-        if let Some(lattice) = f.lattice {
+        if let Some(lattice) = *f.lattice() {
             let sites = lattice.dims.0 * lattice.dims.1 * lattice.per_cell;
             let per_site = |n: usize| n as u32 / sites.max(1);
             println!(
                 "lattice [{}]: {} fermion mode(s), {} boson mode(s), {} spin(s) per site, perturbation in ({}); linked clusters on a periodic box of {}×{} cells",
-                f.name,
-                per_site(f.modes.len()),
-                per_site(f.bose_modes.len()),
-                per_site(f.spins.len()),
-                f.perturbations
-                    .iter()
-                    .map(|(v, _)| v.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                f.name(),
+                per_site(f.modes().len()),
+                per_site(f.bose_modes().len()),
+                per_site(f.spins().len()),
+                f.vars().join(", "),
                 lattice.dims.0,
                 lattice.dims.1
             );
@@ -228,28 +233,128 @@ fn print_report(
         }
         println!(
             "cluster [{}]: {} fermion mode(s), {} boson mode(s), {} spin(s), perturbation in ({})",
-            f.name,
-            f.modes.len(),
-            f.bose_modes.len(),
-            f.spins.len(),
-            f.perturbations
-                .iter()
-                .map(|(v, _)| v.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            f.name(),
+            f.modes().len(),
+            f.bose_modes().len(),
+            f.spins().len(),
+            f.vars().join(", ")
         );
     }
+    if !hide_observables {
+        for (name, model) in &report.spin_manifolds {
+            println!(
+                "{name} from {} at N={}, order {}: {} states, {} SU(2) matrix units",
+                model.source,
+                model.particles,
+                model.order,
+                model.dimension,
+                model.invariant_dimension
+            );
+            for (j, ladders) in &model.basis {
+                let norms = model.metric[j]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("  2S={j}: {} copies, metric diag({norms})", ladders.len());
+            }
+            if !model.parameters.is_empty() {
+                for (p, v) in model.parameters.iter().zip(&model.reference) {
+                    println!("  reference {p} = {v}");
+                }
+                for form in &model.nonzero {
+                    println!(
+                        "  requires {} ≠ 0",
+                        form.format_with_vars(&model.parameters)
+                    );
+                }
+                for gap in &model.gaps {
+                    println!("  requires {} > 0", gap.format_with_vars(&model.parameters));
+                }
+            }
+            println!("  powers in ({})", model.variables.join(", "));
+            for term in &model.terms {
+                if let Some(cs) = &term.dot_powers {
+                    let values = cs
+                        .iter()
+                        .map(|v| v.format_with_vars(&model.parameters))
+                        .collect::<Vec<_>>();
+                    println!(
+                        "  powers {:?}, coefficients of (S₁·S₂)^k: [{}]",
+                        term.exponent,
+                        values.join(", ")
+                    );
+                } else {
+                    for (j, block) in &term.blocks {
+                        for (row, coeffs) in block.iter().enumerate() {
+                            let values = coeffs
+                                .iter()
+                                .map(|v| v.format_with_vars(&model.parameters))
+                                .collect::<Vec<_>>();
+                            println!(
+                                "  powers {:?}, 2S={j}, row {row}: [{}]",
+                                term.exponent,
+                                values.join(", ")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for (name, value) in &report.symbolic_observables {
+            println!(
+                "{name} = {} (exact coefficient)",
+                value.data.format_with_vars(&value.h0_params)
+            );
+        }
+    }
     for eff in &report.effective {
+        if !hide_observables
+            && !report
+                .spin_manifolds
+                .values()
+                .any(|m| &m.source == eff.name())
+            && let Some(exchange) = report.spin_exchange.get(eff.name())
+        {
+            use weylc::sw_exchange::Exchange;
+            match exchange {
+                Exchange::Resolved { energy, terms } => {
+                    println!(
+                        "{} at N=4, spin 1 × 1 through order {}: C + J X + B X², X = S₁·S₂",
+                        eff.name(),
+                        eff.order()
+                    );
+                    println!("  1: C={energy}, J=0, B=0");
+                    for term in terms {
+                        println!(
+                            "  {}: C={}, J={}, B={}",
+                            eff.format_monomial(&term.exponent),
+                            term.constant,
+                            term.bilinear,
+                            term.biquadratic
+                        );
+                    }
+                }
+                Exchange::Unavailable { reason } => {
+                    println!("{}: spin-1 exchange unavailable: {reason}", eff.name())
+                }
+            }
+        }
         if hide_effective {
             continue;
         }
-        if eff.cell.is_some() {
+        if eff.cell().is_some() {
             println!(
                 "{} = H₀ + Σ over lattice translations of … through total order {}:",
-                eff.name, eff.order
+                eff.name(),
+                eff.order()
             );
         } else {
-            println!("{} = H₀ + … through total order {}:", eff.name, eff.order);
+            println!(
+                "{} = H₀ + … through total order {}:",
+                eff.name(),
+                eff.order()
+            );
         }
         print!("{}", weylc::sw_pass::format_effective(eff));
     }
@@ -327,6 +432,9 @@ fn print_report(
     }
     for comparison in &report.data_comparisons {
         println!("data: {}", comparison.summary());
+        for s in &comparison.suspected_assumptions {
+            println!("  suspect [{}] {}: {}", s.priority, s.name, s.rationale);
+        }
     }
     for comparison in &report.model_comparisons {
         println!("models: {}", comparison.summary());

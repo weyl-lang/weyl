@@ -576,6 +576,68 @@ pub fn average(group: &FinGroup, n: u32, over: &[u32], ops: impl Fn(u32) -> Qudi
     sum(group, n, over.iter().map(|g| ops(*g))).scale(&norm)
 }
 
+/// A [`QuditOp`] together with its group: the operator algebra of `Qudit<G>` behind the
+/// common [`OperatorAlgebra`](weyl_canonical::OperatorAlgebra) interface, so the type
+/// rules treat it like any other normal form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupQuditOp {
+    pub group: std::sync::Arc<FinGroup>,
+    pub op: QuditOp,
+}
+
+impl GroupQuditOp {
+    pub fn new(group: std::sync::Arc<FinGroup>, op: QuditOp) -> Self {
+        Self { group, op }
+    }
+
+    fn with(&self, op: QuditOp) -> Self {
+        Self {
+            group: self.group.clone(),
+            op,
+        }
+    }
+}
+
+impl weyl_canonical::OperatorAlgebra for GroupQuditOp {
+    type Scalar = Cyclotomic;
+
+    fn zero_like(&self) -> Self {
+        self.with(QuditOp::zero(self.op.order()))
+    }
+
+    fn identity_like(&self) -> Self {
+        self.with(QuditOp::identity(self.op.order()))
+    }
+
+    fn is_zero(&self) -> bool {
+        self.op.is_zero()
+    }
+
+    fn add(&self, rhs: &Self) -> Self {
+        self.with(self.op.add(&self.group, &rhs.op))
+    }
+
+    fn neg(&self) -> Self {
+        self.with(self.op.scale(&Cyclotomic::from_i64(self.op.order(), -1)))
+    }
+
+    fn scale(&self, by: &Cyclotomic) -> Self {
+        self.with(self.op.scale(by))
+    }
+
+    fn mul(&self, rhs: &Self) -> Self {
+        self.with(self.op.mul(&self.group, &rhs.op))
+    }
+
+    fn adjoint(&self) -> Self {
+        self.with(self.op.adjoint(&self.group))
+    }
+
+    fn n_terms(&self) -> usize {
+        self.op.n_terms()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,67 +794,5 @@ mod tests {
             let d = m.len();
             assert!((0..d).all(|i| (0..d).all(|j| m[i][j] == mt[j][i])));
         }
-    }
-}
-
-/// A [`QuditOp`] together with its group: the operator algebra of `Qudit<G>` behind the
-/// common [`OperatorAlgebra`](weyl_canonical::OperatorAlgebra) interface, so the type
-/// rules treat it like any other normal form.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupQuditOp {
-    pub group: std::sync::Arc<FinGroup>,
-    pub op: QuditOp,
-}
-
-impl GroupQuditOp {
-    pub fn new(group: std::sync::Arc<FinGroup>, op: QuditOp) -> Self {
-        Self { group, op }
-    }
-
-    fn with(&self, op: QuditOp) -> Self {
-        Self {
-            group: self.group.clone(),
-            op,
-        }
-    }
-}
-
-impl weyl_canonical::OperatorAlgebra for GroupQuditOp {
-    type Scalar = Cyclotomic;
-
-    fn zero_like(&self) -> Self {
-        self.with(QuditOp::zero(self.op.order()))
-    }
-
-    fn identity_like(&self) -> Self {
-        self.with(QuditOp::identity(self.op.order()))
-    }
-
-    fn is_zero(&self) -> bool {
-        self.op.is_zero()
-    }
-
-    fn add(&self, rhs: &Self) -> Self {
-        self.with(self.op.add(&self.group, &rhs.op))
-    }
-
-    fn neg(&self) -> Self {
-        self.with(self.op.scale(&Cyclotomic::from_i64(self.op.order(), -1)))
-    }
-
-    fn scale(&self, by: &Cyclotomic) -> Self {
-        self.with(self.op.scale(by))
-    }
-
-    fn mul(&self, rhs: &Self) -> Self {
-        self.with(self.op.mul(&self.group, &rhs.op))
-    }
-
-    fn adjoint(&self) -> Self {
-        self.with(self.op.adjoint(&self.group))
-    }
-
-    fn n_terms(&self) -> usize {
-        self.op.n_terms()
     }
 }

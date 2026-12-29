@@ -138,7 +138,11 @@ fn expansions_produce_results_or_obligations() {
                 continue;
             }
             assert_eq!(report["status"], "completed", "{source}{report}");
-            if method == "SW" {
+            if method == "SW"
+                || report["effective"]
+                    .as_array()
+                    .is_some_and(|ops| !ops.is_empty())
+            {
                 let [h]: [EffectiveHamiltonian; 1] =
                     serde_json::from_value(report["effective"].clone()).unwrap();
                 assert_eq!(h.name, "H_eff");
@@ -179,6 +183,20 @@ expand H_eff ≔ SW of H around H₀ to O(x³)
         weyl_hir::sir::format_fermi_terms(terms, &h.modes, &h.bose_modes, &h.spins),
         "c†_1 c_1 − c†_2 c_2"
     );
+    let source = dimer.replace("SW of", "pCUT of");
+    let source = format!("{source}claim H_eff : Hermitian\ncompare H_eff with exact spectrum\n");
+    let report = CompileSession::from_source("number-pcut.weyl", &source)
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(report.verification(), "pass");
+    assert!(
+        report
+            .graph
+            .nodes
+            .iter()
+            .any(|(_, node)| node.pass == "pcut.operator")
+    );
+    assert_eq!(report.effective[0].numeric().unwrap().terms, h.terms);
     let pcut = run(&format!(
         "{}claim H : Hermitian\nexpand H_eff ≔ pCUT of H around H₀ to O(x³)\n",
         boundary()
@@ -399,7 +417,7 @@ define H_eff ≔ integrate out H₀ in H to O(g³)
                     .iter()
                     .all(|s| s.shift == 0 && (state >> s.spin) & 1 == 1)
             })
-            .fold(weyl_num::Rational::zero(), |sum, t| &sum + &t.re);
+            .fold(weyl_num::Rational::zero(), |sum, t| &sum + &t.coeff.re);
         assert_eq!(diagonal, weyl_num::Rational::from_i64(shift), "{source}");
     }
 }
@@ -459,7 +477,7 @@ define H ≔ H₀ + g Σ_i σᶻ_i
             format!("{model}define K ≔ integrate out H₀ in H to O(g³)\n"),
         )
         .check();
-        assert_eq!(check.hir.sw_models.len(), 1, "{:?}", check.diagnostics);
+        assert_eq!(check.hir.sw_models().count(), 1, "{:?}", check.diagnostics);
     }
 }
 
@@ -537,25 +555,27 @@ compare H_eff with exact diagonalization at t = 1/20
     let h_eff = referenced
         .effective
         .iter()
-        .find(|e| e.name == "H_eff")
+        .find(|e| e.name() == "H_eff")
         .unwrap();
     assert_eq!(h_eff, &baseline.effective[0]);
-    assert!(h_eff.reduced.is_some());
+    assert!(h_eff.reduced().is_some());
     assert_eq!(
         referenced.observables["J2"],
         weyl_num::Rational::from_i64(4)
     );
     assert!(referenced.spectral_errors[0].certified_bound.is_some());
 
-    // Chained SW -> nested SW -> symmetry/Hermitian claims -> spectrum oracle.
+    // Chained SW -> dressed perturbation -> nested SW -> symmetry/Hermitian claims -> spectrum oracle.
     let nested_src = "
 given Λ : dimer
 given c : fermion on vertices(Λ)
 given x, y : small parameter
 define H₀ ≔ c†_1 c_1
-define H₁ ≔ H₀ + x (c†_1 c_2 + c†_2 c_1)
+define W  ≔ c†_1 c_2 + c†_2 c_1
+define H₁ ≔ H₀ + x W
 expand E₁ ≔ SW of H₁ around H₀ to O(x³)
-define H₂ ≔ E₁ + y (c†_1 c_2 + c†_2 c_1)
+define W_eff ≔ dress W in E₁
+define H₂ ≔ E₁ + y W_eff
 expand E₂ ≔ SW of H₂ around H₀ to total order 2 in (x, y)
 claim E₂ : Hermitian
 compare E₂ with exact spectrum
@@ -956,4 +976,353 @@ claim [a_1, a†_1] = 1
             c.diagnostics
         );
     }
+}
+
+#[test]
+fn lattice_sw_and_pcut_results_compose_as_operators() {
+    let lattice_sw_chain = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_eff ≔ SW of H around H₀ to O(J³)
+claim H_eff : Hermitian
+expand H_eff2 ≔ SW of H_eff around H₀ to O(J³)
+claim H_eff2 : Hermitian
+define ω₁(k) ≔ one-particle dispersion of H_eff
+define ω₂(k) ≔ one-particle dispersion of H_eff2
+";
+    let rep_sw = CompileSession::from_source("lat-sw-compose.weyl", lattice_sw_chain)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("lat-sw-compose.weyl", lattice_sw_chain);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep_sw.status(), "completed");
+    assert_eq!(rep_sw.effective.len(), 2);
+    assert_eq!(
+        rep_sw.effective[0].numeric().unwrap().terms,
+        rep_sw.effective[1].numeric().unwrap().terms
+    );
+
+    let pcut_to_sw = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand H_pcut ≔ pCUT of H around H₀ to O(J³)
+claim H_pcut : Hermitian
+expand H_next ≔ SW of H_pcut around H₀ to O(J³)
+claim H_next : Hermitian
+";
+    let rep_pcut = CompileSession::from_source("pcut-compose.weyl", pcut_to_sw)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("pcut-compose.weyl", pcut_to_sw);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep_pcut.status(), "completed");
+    assert_eq!(rep_pcut.effective.len(), 1);
+    assert_eq!(rep_pcut.effective[0].name(), "H_next");
+    assert_eq!(
+        rep_pcut.effective[0].numeric().unwrap().terms,
+        rep_sw.effective[0].numeric().unwrap().terms
+    );
+}
+
+/// A numeric mixed cluster with a finite space whose dimension is no power of two, so that
+/// the model records a physical subspace.
+fn rep_sw_numeric() -> weylc::PipelineReport {
+    let source = "
+given Λ : dimer
+given T : space basis (empty,up,down) roots 4 statistics 2 grades (0,1,1) generators (z ((2,2,1),(3,3,1)) adjoint z, x ((1,2,1)) adjoint y, y ((2,1,1)) adjoint x) on vertices(Λ)
+given g : small parameter
+define H₀ ≔ Σ_i Tᶻ_i
+define H ≔ H₀ + g Σ_⟨i,j⟩ (Tʸ_i Tˣ_j + Tʸ_j Tˣ_i)
+expand H_eff ≔ SW of H around H₀ to O(g³)
+";
+    CompileSession::from_source("numeric-round-trip.weyl", source)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("numeric-round-trip.weyl", source);
+            panic!("{}", s.render_diagnostics(&d))
+        })
+}
+
+fn symbolic(
+    effective: &weyl_hir::sir::SwEffective,
+) -> &weyl_hir::sir::Symbolic<weyl_hir::EffectiveHamiltonian<weyl_canonical::SymRatFunc>> {
+    match effective {
+        weyl_hir::sir::SwEffective::Symbolic(s) => s,
+        weyl_hir::sir::SwEffective::Numeric(n) => panic!("`{}` has numeric energy scales", n.name),
+    }
+}
+
+#[test]
+fn symbolic_energy_denominators_and_multiscale_nested_sw() {
+    let hubbard_sym = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given U : real
+given t : small parameter
+given 𝒮 : spin rotations of (c↑, c↓)
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+claim H_eff : Hermitian
+compare H_eff with exact spectrum
+compare H_eff with exact diagonalization at U = 5, t = 1/20
+";
+    let rep_u = CompileSession::from_source("hubbard-sym-u.weyl", hubbard_sym)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("hubbard-sym-u.weyl", hubbard_sym);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep_u.status(), "completed");
+    assert_eq!(rep_u.verification(), "pass");
+    assert_eq!(rep_u.effective.len(), 1);
+    let eff_u = symbolic(&rep_u.effective[0]);
+    assert_eq!(eff_u.h0_params, vec!["U"]);
+    assert!(!eff_u.data.terms.is_empty());
+    let order2_u = eff_u
+        .data
+        .terms
+        .iter()
+        .find(|(e, _)| *e == vec![2])
+        .expect("order t^2 terms");
+    assert!(
+        order2_u
+            .1
+            .iter()
+            .any(|t| t.coeff.format_with_vars(&eff_u.h0_params).contains("/U")),
+        "expected 1/U symbolic denominator at order t^2, got {:?}",
+        eff_u.data.terms
+    );
+
+    let two_scale = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given U, Δ : real
+given t : small parameter
+define H₀ ≔ U c↑†_1 c↑_1 c↓†_1 c↓_1 + Δ (c↑†_2 c↑_2 + c↓†_2 c↓_2)
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+claim H_eff : Hermitian
+compare H_eff with exact spectrum
+";
+    let rep_2 = CompileSession::from_source("two-scale-sw.weyl", two_scale)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("two-scale-sw.weyl", two_scale);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep_2.status(), "completed");
+    assert_eq!(rep_2.verification(), "pass");
+    let eff_2 = symbolic(&rep_2.effective[0]);
+    let order2_two = eff_2
+        .data
+        .terms
+        .iter()
+        .find(|(e, _)| *e == vec![2])
+        .expect("order t^2 terms");
+    let formatted: Vec<String> = order2_two
+        .1
+        .iter()
+        .map(|t| t.coeff.format_with_vars(&eff_2.h0_params))
+        .collect();
+    assert!(
+        formatted
+            .iter()
+            .any(|s| s.contains("U - Δ") || s.contains("U + -Δ")),
+        "expected 1/(U - Δ) symbolic denominator, got {formatted:?}"
+    );
+
+    let non_commuting = "
+given Λ : dimer
+given σ : qubit on vertices(Λ)
+given U, Δ : real
+given g : small parameter
+define H₀ ≔ U σᶻ_1 + Δ σˣ_1
+define H  ≔ H₀ + g σˣ_2
+expand H_eff ≔ SW of H around H₀ to O(g³)
+";
+    let nc = CompileSession::from_source("non-comm-sym-h0.weyl", non_commuting).check();
+    assert!(
+        nc.diagnostics
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0412 && d.message.contains("commute")),
+        "non-commuting symbolic H0 must be rejected with E0412: {:?}",
+        nc.diagnostics
+    );
+
+    let heisenberg_sym_j = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given J : real
+given h : small parameter
+define Sz₁ ≔ (c↑†_1 c↑_1 − c↓†_1 c↓_1) / 2
+define Sz₂ ≔ (c↑†_2 c↑_2 − c↓†_2 c↓_2) / 2
+define H₀ ≔ J (Sz₁ Sz₂ + (c↑†_1 c↓_1 c↓†_2 c↑_2 + c↓†_1 c↑_1 c↑†_2 c↓_2) / 2)
+define H  ≔ H₀ + h (Sz₁ − Sz₂)
+expand H_eff ≔ SW of H around H₀ to O(h³)
+claim H_eff : Hermitian
+compare H_eff with exact spectrum
+";
+    let rep_j = CompileSession::from_source("heisenberg-sym-j.weyl", heisenberg_sym_j)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("heisenberg-sym-j.weyl", heisenberg_sym_j);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep_j.status(), "completed");
+    assert_eq!(rep_j.verification(), "pass");
+    let eff_j = symbolic(&rep_j.effective[0]);
+    let order2_j = eff_j
+        .data
+        .terms
+        .iter()
+        .find(|(e, _)| *e == vec![2])
+        .expect("order h^2 terms");
+    assert!(
+        order2_j
+            .1
+            .iter()
+            .any(|t| t.coeff.format_with_vars(&eff_j.h0_params).contains("/J")),
+        "expected 1/J symbolic denominator, got {:?}",
+        order2_j.1
+    );
+
+    let nested_sym = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given U : real
+given t, h : small parameter
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H₁ ≔ H₀ + V
+expand E₁ ≔ SW of H₁ around H₀ to O(t³)
+define W  ≔ c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1
+define W_eff ≔ dress W in E₁
+define H₂ ≔ E₁ + h W_eff
+expand E₂ ≔ SW of H₂ around H₀ to total order 2 in (t, h)
+claim E₂ : Hermitian
+compare E₂ with exact spectrum
+";
+    let rep_ms = CompileSession::from_source("nested-sym-sw.weyl", nested_sym)
+        .run_pipeline()
+        .unwrap_or_else(|d| {
+            let s = CompileSession::from_source("nested-sym-sw.weyl", nested_sym);
+            panic!("{}", s.render_diagnostics(&d))
+        });
+    assert_eq!(rep_ms.status(), "completed");
+    assert_eq!(rep_ms.verification(), "pass");
+    let e2 = symbolic(rep_ms.effective.iter().find(|e| e.name() == "E₂").unwrap());
+    assert_eq!(e2.h0_params, vec!["U"]);
+    assert!(
+        e2.data
+            .terms
+            .iter()
+            .flat_map(|(_, ts)| ts.iter())
+            .any(|t| t.coeff.format_with_vars(&e2.h0_params).contains("/U")),
+        "expected nested symbolic SW to preserve 1/U denominators, got {:?}",
+        e2.data.terms
+    );
+
+    // Report containing symbolic SymRatFunc terms must serialize cleanly to JSON.
+    let rep_json = serde_json::to_value(&rep_u).expect("symbolic SW report serializes to JSON");
+    assert!(
+        !rep_json["effective"][0]["terms"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Models and results of either field survive a round trip through JSON.
+    assert!(
+        rep_sw_numeric().sir.fermi[0]
+            .numeric()
+            .is_ok_and(|m| !m.physical.is_empty())
+    );
+    for report in [&rep_u, &rep_sw_numeric()] {
+        for model in &report.sir.fermi {
+            let text = serde_json::to_string(model).unwrap();
+            let back: weyl_hir::sir::SwModel = serde_json::from_str(&text).unwrap();
+            assert_eq!(&back, model);
+        }
+        for effective in &report.effective {
+            let text = serde_json::to_string(effective).unwrap();
+            let back: weyl_hir::sir::SwEffective = serde_json::from_str(&text).unwrap();
+            assert_eq!(&back, effective);
+        }
+    }
+
+    // Two ED comparisons at DIFFERENT symbolic H0 scales (U = 5 vs U = 10) must NOT compute
+    // an observed remainder-order slope across different Hamiltonians.
+    let two_u_ed = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given U : real
+given t : small parameter
+given 𝒮 : spin rotations of (c↑, c↓)
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+compare H_eff with exact diagonalization at U = 5, t = 1/10
+compare H_eff with exact diagonalization at U = 10, t = 1/20
+";
+    let rep_two_u = CompileSession::from_source("two-u-ed.weyl", two_u_ed)
+        .run_pipeline()
+        .unwrap();
+    assert_eq!(rep_two_u.spectral_errors.len(), 2);
+    assert!(
+        rep_two_u.spectral_errors[1].observed_order.is_none(),
+        "ED comparisons at distinct U values must not compute a cross-U observed order: {:?}",
+        rep_two_u.spectral_errors
+    );
+
+    // Exact diagonalization against a symbolic-H0 SW expansion must require explicit H0 scales.
+    let missing_u_ed = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given U : real
+given t : small parameter
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+compare H_eff with exact diagonalization at t = 1/20
+";
+    let err_ed = CompileSession::from_source("missing-u-ed.weyl", missing_u_ed)
+        .run_pipeline()
+        .expect_err("ED without explicit U must fail");
+    assert!(
+        err_ed
+            .iter()
+            .any(|d| d.code == weyl_syntax::DiagCode::E0412),
+        "expected E0412 for missing symbolic H0 scale in ED: {err_ed:?}"
+    );
+
+    // Scalar SW observable `spin exchange` must reject symbolic-H0 expansions cleanly instead of returning 0.
+    let sym_spin_ex = "
+given Λ : open chain of 2 sites
+given c↑, c↓ : fermion on vertices(Λ)
+given U : real
+given t : small parameter
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t (c↑†_1 c↑_2 + c↑†_2 c↑_1 + c↓†_1 c↓_2 + c↓†_2 c↓_1)
+define H  ≔ H₀ + V
+expand H_eff ≔ SW of H around H₀ to O(t³)
+define J_ex ≔ spin exchange of H_eff on (1, 2)
+";
+    let chk_ex = CompileSession::from_source("sym-spin-ex.weyl", sym_spin_ex).check();
+    assert!(
+        chk_ex.has_errors(),
+        "spin exchange on symbolic-H0 SW must be rejected cleanly"
+    );
 }

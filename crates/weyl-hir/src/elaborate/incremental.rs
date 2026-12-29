@@ -17,6 +17,8 @@ pub(crate) struct ItemGraph {
     definitions: FxHashMap<ItemId, Definition>,
     /// The declarations of the previous revision: their symbols and statement spans.
     declared: Option<Declared>,
+    /// Ambient declarations in the source, before model expansion can reassign ids.
+    globals: BTreeSet<ItemId>,
     /// Whether the previous result kept the item ids of its declarations.
     direct: bool,
     dirty: BTreeSet<ItemId>,
@@ -163,7 +165,10 @@ impl ItemGraph {
                 }
             }
         }
-        environment |= !globals.is_disjoint(&dirty);
+        // A declaration can stop contributing ambient context without changing its
+        // name or id, e.g. an omitted interaction becomes an ordinary parameter.
+        environment |= self.globals != globals || !globals.is_disjoint(&dirty);
+        self.globals = globals;
         if environment {
             self.catalog_revision = self.revision;
             dirty.extend(self.keys.keys().copied());
@@ -365,7 +370,7 @@ impl Elaborator {
         self.define_exprs.insert(d.name.clone(), body);
         self.pauli_nf.borrow_mut().take();
         let typed = retype(old.types.item_types[&id].clone(), &mut self.module);
-        self.module.types.set_item(id, d.name.clone(), typed);
+        self.record_type(id, d.name.clone(), typed);
         let strict = self.strict_of(body);
         self.module
             .types

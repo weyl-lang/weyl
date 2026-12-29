@@ -1,0 +1,13 @@
+model  Three orbitals: a second expansion around an induced splitting
+
+given Λ : open chain of 3 sites
+given c : fermion on vertices(Λ)
+given t, h : small parameter
+define H₀ ≔ c†_1 c_1
+define H ≔ H₀ + t (c†_1 c_2 + c†_2 c_1)
+expand Fast ≔ SW of H around H₀ to O(t³)
+define W ≔ c†_2 c_3 + c†_3 c_2 − t (c†_1 c_3 + c†_3 c_1)
+define Dressed ≔ dress W in Fast
+define Low ≔ Fast + h Dressed
+expand Slow ≔ SW of Low around Fast to O(h³)
+claim Slow : Hermitian

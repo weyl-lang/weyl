@@ -1,5 +1,6 @@
 //! F/R coordinates for the chiral input of a doubled category.
 use super::phase::{Coordinates, Phases, Product};
+use super::residue::System;
 use super::{Certificate, Fact, ModularCategory, ModularClaim, array, entries, entry, fraction};
 use crate::fusion::complex_field;
 use std::collections::BTreeMap;
@@ -351,6 +352,427 @@ fn pointed_lift(data: &FusionData, image: &[usize]) -> Option<(Product, Vec<usiz
     Some((prod, preimage, table))
 }
 
+/// Exponents of a tensorator on fusion channels: `J(a, b; c) = ζ_n^{t[a][b][c]}`.
+type Channels = Vec<Vec<Vec<u64>>>;
+type Equation = (Vec<(usize, i64)>, u64);
+
+/// Multiplicity-free symbols on `size` labels, as the relabeling equations read them.
+struct Symbols<'a> {
+    n: u32,
+    size: usize,
+    fusion: &'a dyn Fn(usize, usize, usize) -> bool,
+    crossing: &'a dyn Fn(usize, usize, usize) -> Option<Cyclotomic>,
+    assoc: &'a dyn Fn(usize, usize, usize, usize, usize, usize) -> Cyclotomic,
+}
+
+impl Symbols<'_> {
+    fn var(&self, offset: usize, a: usize, b: usize, c: usize) -> usize {
+        offset + (a * self.size + b) * self.size + c
+    }
+
+    /// The equations of a braided monoidal structure on the relabeling with the given
+    /// preimage, in the exponents of a tensorator on channels: unit normalization,
+    /// compatibility with the braiding, and with the associator on every admissible
+    /// tree. `None` if the fusion rules are not preserved or a ratio of symbols is not
+    /// an `n`-th root of unity.
+    fn equations(&self, pre: &[usize], offset: usize) -> Option<Vec<Equation>> {
+        let size = self.size;
+        let fusion = self.fusion;
+        for a in 0..size {
+            for b in 0..size {
+                for c in 0..size {
+                    if fusion(pre[a], pre[b], pre[c]) != fusion(a, b, c) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let n = u64::from(self.n);
+        let roots: Vec<_> = (0..n).map(|k| Cyclotomic::root(self.n, k as i64)).collect();
+        let log = |x: &Cyclotomic| roots.iter().position(|z| z == x).map(|k| k as u64);
+        let mut eqs = Vec::new();
+        for a in 0..size {
+            if fusion(0, a, a) {
+                eqs.push((vec![(self.var(offset, 0, a, a), 1)], 0));
+            }
+            if fusion(a, 0, a) {
+                eqs.push((vec![(self.var(offset, a, 0, a), 1)], 0));
+            }
+        }
+        for a in 0..size {
+            for b in 0..size {
+                for c in 0..size {
+                    if !fusion(a, b, c) {
+                        continue;
+                    }
+                    let lhs = (self.crossing)(pre[a], pre[b], pre[c])?;
+                    let rhs = (self.crossing)(a, b, c)?;
+                    let ratio = &rhs * &lhs.inv()?;
+                    eqs.push((
+                        vec![
+                            (self.var(offset, a, b, c), 1),
+                            (self.var(offset, b, a, c), -1),
+                        ],
+                        log(&ratio)?,
+                    ));
+                }
+            }
+        }
+        for a in 0..size {
+            for b in 0..size {
+                for i in 0..size {
+                    if !fusion(a, b, i) {
+                        continue;
+                    }
+                    for c in 0..size {
+                        for j in 0..size {
+                            if !fusion(b, c, j) {
+                                continue;
+                            }
+                            for d in 0..size {
+                                if !fusion(i, c, d) || !fusion(a, j, d) {
+                                    continue;
+                                }
+                                let lhs =
+                                    (self.assoc)(pre[a], pre[b], pre[c], pre[d], pre[i], pre[j]);
+                                let rhs = (self.assoc)(a, b, c, d, i, j);
+                                if lhs.is_zero() && rhs.is_zero() {
+                                    continue;
+                                }
+                                if lhs.is_zero() || rhs.is_zero() {
+                                    return None;
+                                }
+                                let ratio = &rhs * &lhs.inv()?;
+                                eqs.push((
+                                    vec![
+                                        (self.var(offset, a, b, i), 1),
+                                        (self.var(offset, i, c, d), 1),
+                                        (self.var(offset, b, c, j), -1),
+                                        (self.var(offset, a, j, d), -1),
+                                    ],
+                                    log(&ratio)?,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(eqs)
+    }
+
+    fn table(&self, solution: &[u64], offset: usize) -> Channels {
+        let size = self.size;
+        (0..size)
+            .map(|a| {
+                (0..size)
+                    .map(|b| {
+                        (0..size)
+                            .map(|c| {
+                                if (self.fusion)(a, b, c) {
+                                    solution[self.var(offset, a, b, c)]
+                                } else {
+                                    0
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+/// A solution of the equations over `ℤ/n`: the zero vector when the relabeling is
+/// strict, else one found by exact elimination.
+fn solve(n: u32, vars: usize, groups: &[&[Equation]]) -> Option<Vec<u64>> {
+    if groups.iter().all(|g| g.iter().all(|(_, rhs)| *rhs == 0)) {
+        return Some(vec![0; vars]);
+    }
+    let mut system = System::new(n, vars);
+    for (terms, rhs) in groups.iter().flat_map(|g| g.iter()) {
+        system.add(terms, *rhs);
+    }
+    system.solve()
+}
+
+/// The Lean function reading a table of channel exponents.
+fn channel_source(table: &Channels, index: &str) -> String {
+    if table.iter().flatten().flatten().all(|&x| x == 0) {
+        return "fun _ _ _ => 0".into();
+    }
+    let rows = array(
+        table
+            .iter()
+            .map(|plane| array(plane.iter().map(|row| format!("#{row:?}")))),
+    );
+    format!(
+        "fun i j k => ((({rows} : Array (Array (Array Nat)))[i{index}]!)[j{index}]!)[k{index}]!"
+    )
+}
+
+/// Relabeling of any multiplicity-free self-dual chiral double with a tensorator in the
+/// `n`-th roots of unity on each fusion channel. Returns the preimage, the exponents, and
+/// whether the tensorator is trivial on the diagonal (as the boundary transport needs).
+fn general_lift(data: &FusionData, image: &[usize]) -> Option<(Vec<usize>, Channels, bool)> {
+    let r = data.simples();
+    let rank = r * r;
+    if image.len() != rank || image.iter().copied().eq(0..rank) || image[0] != 0 {
+        return None;
+    }
+    let mut preimage = vec![usize::MAX; rank];
+    for (i, &j) in image.iter().enumerate() {
+        let slot = preimage.get_mut(j)?;
+        if *slot != usize::MAX {
+            return None;
+        }
+        *slot = i;
+    }
+    let symbols = Symbols {
+        n: data.n,
+        size: rank,
+        fusion: &|a, b, c| {
+            data.multiplicity(a / r, b / r, c / r) == 1
+                && data.multiplicity(a % r, b % r, c % r) == 1
+        },
+        crossing: &|a, b, c| {
+            let l = data.r(a / r, b / r, c / r, 0, 0).ok()?;
+            let rv = data.r(a % r, b % r, c % r, 0, 0).ok()?.conj();
+            Some(&l * &rv)
+        },
+        assoc: &|a, b, c, d, i, j| {
+            let f = data.f(a / r, b / r, c / r, d / r, (i / r, 0, 0), (j / r, 0, 0));
+            let g = data.f_inverse(a % r, b % r, c % r, d % r, (j % r, 0, 0), (i % r, 0, 0));
+            &f * &g
+        },
+    };
+    let eqs = symbols.equations(&preimage, 0)?;
+    let vars = rank * rank * rank;
+    let mut diagonal = Vec::new();
+    if (0..r).all(|i| image[i * (r + 1)].is_multiple_of(r + 1)) {
+        for a in 0..r {
+            for b in 0..r {
+                for c in 0..r {
+                    let (x, y, z) = (a * (r + 1), b * (r + 1), c * (r + 1));
+                    if (symbols.fusion)(x, y, z) {
+                        diagonal.push((vec![(symbols.var(0, x, y, z), 1)], 0));
+                    }
+                }
+            }
+        }
+        if let Some(solution) = solve(data.n, vars, &[&eqs, &diagonal]) {
+            return Some((preimage, symbols.table(&solution, 0), true));
+        }
+    }
+    let solution = solve(data.n, vars, &[&eqs])?;
+    Some((preimage, symbols.table(&solution, 0), false))
+}
+
+/// A factorized relabeling of a chiral double: both permutations with their inverses,
+/// the channel exponents on each factor, and whether their product is trivial.
+struct FactorLift {
+    left_img: Vec<usize>,
+    left_pre: Vec<usize>,
+    right_img: Vec<usize>,
+    right_pre: Vec<usize>,
+    left: Channels,
+    right: Channels,
+    diagonal: bool,
+}
+
+/// Check whether a permutation of `r × r` labels factorizes as `(a₁, a₂) ↦ (left[a₁], right[a₂])`
+/// and solve for a channel tensorator on each factor.
+fn factor_lift(data: &FusionData, image: &[usize]) -> Option<FactorLift> {
+    let r = data.simples();
+    let rank = r * r;
+    if image.len() != rank || image.iter().copied().eq(0..rank) || image[0] != 0 {
+        return None;
+    }
+    let left_img: Vec<usize> = (0..r).map(|a| image[a * r] / r).collect();
+    let right_img: Vec<usize> = (0..r).map(|b| image[b] % r).collect();
+    if !(0..rank).all(|i| image[i] == left_img[i / r] * r + right_img[i % r]) {
+        return None;
+    }
+    let invert = |img: &[usize]| -> Option<Vec<usize>> {
+        let mut pre = vec![usize::MAX; r];
+        for (i, &j) in img.iter().enumerate() {
+            let slot = pre.get_mut(j)?;
+            if *slot != usize::MAX {
+                return None;
+            }
+            *slot = i;
+        }
+        Some(pre)
+    };
+    let left_pre = invert(&left_img)?;
+    let right_pre = invert(&right_img)?;
+    if left_pre[0] != 0 || right_pre[0] != 0 {
+        return None;
+    }
+    let fusion = |a: usize, b: usize, c: usize| data.multiplicity(a, b, c) == 1;
+    let chiral = Symbols {
+        n: data.n,
+        size: r,
+        fusion: &fusion,
+        crossing: &|a, b, c| data.r(a, b, c, 0, 0).ok(),
+        assoc: &|a, b, c, d, i, j| data.f(a, b, c, d, (i, 0, 0), (j, 0, 0)),
+    };
+    let reverse = Symbols {
+        n: data.n,
+        size: r,
+        fusion: &fusion,
+        crossing: &|a, b, c| data.r(a, b, c, 0, 0).ok().map(|x| x.conj()),
+        assoc: &|a, b, c, d, i, j| data.f_inverse(a, b, c, d, (j, 0, 0), (i, 0, 0)),
+    };
+    let block = r * r * r;
+    let left_eqs = chiral.equations(&left_pre, 0)?;
+    let right_eqs = reverse.equations(&right_pre, block)?;
+    let lift = |solution: Vec<u64>, diagonal: bool| FactorLift {
+        left: chiral.table(&solution, 0),
+        right: reverse.table(&solution, block),
+        diagonal,
+        left_img: left_img.clone(),
+        left_pre: left_pre.clone(),
+        right_img: right_img.clone(),
+        right_pre: right_pre.clone(),
+    };
+    if left_pre == right_pre {
+        let inverse: Vec<Equation> = (0..block)
+            .filter(|&x| fusion(x / (r * r), x / r % r, x % r))
+            .map(|x| (vec![(x, 1), (block + x, 1)], 0))
+            .collect();
+        if let Some(solution) = solve(data.n, 2 * block, &[&left_eqs, &right_eqs, &inverse]) {
+            return Some(lift(solution, true));
+        }
+    }
+    let solution = solve(data.n, 2 * block, &[&left_eqs, &right_eqs])?;
+    Some(lift(solution, false))
+}
+
+/// The transport witness only covers the diagonal algebra, in row-major order.
+fn listed_diagonals(category: &ModularCategory, r: usize) -> bool {
+    !category.lagrangians.is_empty()
+        && category.lagrangians.iter().all(|a| {
+            a.multiplicities.len() == r * r
+                && a.multiplicities
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &m)| m == u32::from(i / r == i % r))
+        })
+}
+
+fn append_general_lift(
+    category: &ModularCategory,
+    data: &FusionData,
+    image: &[usize],
+    index: usize,
+    source: &mut String,
+    names: &mut Vec<String>,
+    facts: &mut Vec<(usize, Fact)>,
+) {
+    let r = data.simples();
+    if let Some(lift) = factor_lift(data, image) {
+        let FactorLift {
+            left_img,
+            left_pre,
+            right_img,
+            right_pre,
+            ..
+        } = &lift;
+        let left = channel_source(&lift.left, ".val");
+        let right = channel_source(&lift.right, ".val");
+        if !source.starts_with("import WeylLib.ChiralLiftCertificate\n") {
+            source.insert_str(0, "import WeylLib.ChiralLiftCertificate\n");
+        }
+        writeln!(
+            source,
+            r#"def chart{index} : FactorAction {r} where
+  leftImage i := (#{left_img:?} : Array (Fin {r}))[i.val]!
+  leftPreimage i := (#{left_pre:?} : Array (Fin {r}))[i.val]!
+  rightImage i := (#{right_img:?} : Array (Fin {r}))[i.val]!
+  rightPreimage i := (#{right_pre:?} : Array (Fin {r}))[i.val]!
+  leftAngle := {left}
+  rightAngle := {right}
+def image{index} (i : Fin ({r}*{r})) := (#{image:?} : Array (Fin ({r}*{r})))[i.val]!
+theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel
+theorem assocLeft{index} : chart{index}.AssocLeft raw := by decide +kernel
+theorem assocRight{index} : chart{index}.AssocRight raw := by decide +kernel
+def lifted{index} := chart{index}.action raw W root primitive pairedBraid
+  liftCheck{index} assocLeft{index} assocRight{index} image{index} (by decide +kernel)"#
+        )
+        .unwrap();
+        names.push(format!("lifted{index}"));
+        facts.push((index, Fact::Lift));
+        if lift.diagonal && listed_diagonals(category, r) {
+            let listed = super::restriction::listed(category);
+            writeln!(
+                source,
+                r#"theorem listed{index} :
+    ∀ v ∈ ([{listed}] : List (Array Nat)), v.size = {r} * {r} ∧
+      ∀ i : Fin {r} × Fin {r}, Input.multiplicity v i = if i.1 = i.2 then 1 else 0 :=
+  by decide +kernel
+theorem keeps{index} : chart{index}.Diagonal p := by decide +kernel
+def transported{index} :=
+  (chart{index}.preserves raw W root primitive pairedBraid liftCheck{index}
+    assocLeft{index} assocRight{index} keeps{index}).transport
+    over pairedBraid coherence positive bimodule"#
+            )
+            .unwrap();
+            names.push(format!("listed{index}"));
+            names.push(format!("transported{index}"));
+            facts.push((index, Fact::Transport));
+        }
+        return;
+    }
+    let Some((preimage, table, diagonal)) = general_lift(data, image) else {
+        return;
+    };
+    if !source.starts_with("import WeylLib.ChiralLiftCertificate\n") {
+        source.insert_str(0, "import WeylLib.ChiralLiftCertificate\n");
+    }
+    let angle = channel_source(&table, ".val");
+    writeln!(
+        source,
+        r#"def chart{index} : GeneralAction {r} where
+  image i := (#{image:?} : Array (Fin ({r}*{r})))[i.val]!
+  preimage i := (#{preimage:?} : Array (Fin ({r}*{r})))[i.val]!
+  angle := {angle}
+theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel"#
+    )
+    .unwrap();
+    for a in 0..r * r {
+        writeln!(source, "theorem path{index}_{a} : chart{index}.Associative raw (Input.pairIndex {a}) := by decide +kernel").unwrap();
+    }
+    writeln!(
+        source,
+        r#"theorem paths{index} : ∀ a, chart{index}.Associative raw a := by
+  intro a
+  obtain ⟨i,rfl⟩ := (Input.pairIndex (r := {r})).surjective a
+  fin_cases i"#
+    )
+    .unwrap();
+    for a in 0..r * r {
+        writeln!(source, "  · exact path{index}_{a}").unwrap();
+    }
+    let args = format!("raw W root primitive pairedBraid liftCheck{index} paths{index}");
+    writeln!(source, "def lifted{index} := chart{index}.action {args}").unwrap();
+    names.push(format!("lifted{index}"));
+    facts.push((index, Fact::Lift));
+    if diagonal && listed_diagonals(category, r) {
+        let listed = super::restriction::listed(category);
+        writeln!(source, r#"theorem listed{index} :
+    ∀ v ∈ ([{listed}] : List (Array Nat)), v.size = {r} * {r} ∧
+      ∀ i : Fin {r} × Fin {r}, Input.multiplicity v i = if i.1 = i.2 then 1 else 0 :=
+  by decide +kernel
+theorem keeps{index} : chart{index}.Diagonal p := by decide +kernel
+def transported{index} :=
+  (chart{index}.preserves {args} keeps{index}).transport over pairedBraid coherence positive bimodule"#).unwrap();
+        names.push(format!("listed{index}"));
+        names.push(format!("transported{index}"));
+        facts.push((index, Fact::Transport));
+    }
+}
+
 fn append_lift(
     category: &ModularCategory,
     data: &FusionData,
@@ -397,7 +819,7 @@ theorem liftCheck{index} : chart{index}.Checks raw W := by decide +kernel"#
     writeln!(source, "def lifted{index} := chart{index}.action {args}").unwrap();
     names.push(format!("lifted{index}"));
     facts.push((index, Fact::Lift));
-    if (0..r).all(|i| image[i * (r + 1)].is_multiple_of(r + 1)) {
+    if listed_diagonals(category, r) && (0..r).all(|i| image[i * (r + 1)].is_multiple_of(r + 1)) {
         let listed = super::restriction::listed(category);
         writeln!(source, r#"theorem listed{index} :
     ∀ v ∈ ([{listed}] : List (Array Nat)), v.size = {r} * {r} ∧
@@ -508,6 +930,17 @@ def obstruction{index} := raw.exclude W K{index} traces pairedBraid positive rig
                     &mut facts,
                 );
             }
+            ModularClaim::Symmetry(image) => {
+                append_general_lift(
+                    category,
+                    data,
+                    image,
+                    index,
+                    &mut source,
+                    &mut names,
+                    &mut facts,
+                );
+            }
             _ => {}
         }
     }
@@ -530,7 +963,7 @@ abbrev X (i : I) := Symbols.point (finProdFinEquiv.symm i : Fin {r} × Fin {r})"
         )
         .unwrap();
         let prior = names.len();
-        super::identities(r * r, claims, &mut source, &mut names, &mut facts);
+        super::identities(category, claims, &mut source, &mut names, &mut facts);
         for name in &mut names[prior..] {
             name.insert_str(0, "ChiralAction.");
         }
@@ -617,7 +1050,11 @@ mod tests {
                 panic!("swapping the two chiral generators must violate twist")
             };
             let wrong = ModularClaim::NotSymmetry(swap);
-            let mut proof = proofs(&c, &[&id, &wrong, &id]).unwrap().pop().unwrap();
+            // The exhaustive claim is the one that emits the encoding used below.
+            let mut proof = proofs(&c, &[&id, &wrong, &id, &ModularClaim::NoExchange])
+                .unwrap()
+                .pop()
+                .unwrap();
             for fact in [Fact::Lift, Fact::Transport] {
                 assert!(proof.facts.contains(&(0, fact)));
                 assert!(proof.facts.contains(&(2, fact)));
@@ -642,6 +1079,30 @@ end"#
             if project.unavailable().is_none() {
                 project.certify(&proof.source, &proof.names).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn transport_requires_a_nonempty_list_of_diagonal_boundaries() {
+        let mut cat =
+            ModularCategory::from_chiral_double("toric", FusionData::abelian_double(2)).unwrap();
+        let flip = [0, 2, 1, 3];
+        let exchange =
+            ModularClaim::Symmetry((0..16).map(|i| 4 * flip[i / 4] + flip[i % 4]).collect());
+        let id = ModularClaim::Symmetry((0..16).collect());
+        let mut other = cat.lagrangians[0].clone();
+        other.multiplicities.swap(1, 5);
+        cat.lagrangians.push(other);
+        for empty in [false, true] {
+            if empty {
+                cat.lagrangians.clear();
+            }
+            let cert = proofs(&cat, &[&exchange, &id]).unwrap().remove(0);
+            assert!(cert.facts.contains(&(0, Fact::Lift)));
+            assert!(!cert.facts.contains(&(0, Fact::Transport)));
+            assert!(!cert.source.contains("theorem listed0"));
+            // The identity fixes every algebra independently of its presentation.
+            assert_eq!(cert.facts.contains(&(1, Fact::Transport)), !empty);
         }
     }
 
@@ -795,5 +1256,122 @@ end"#
         }
         source.push_str("end\n");
         project.certify(&source, &names).unwrap();
+    }
+
+    /// `Fib ⊠ Fib` on labels `2x + y`. With `gauge`, the vertex `τ ⊗ τ → 1` of the second
+    /// factor is rescaled by `-1`, which negates the off-diagonal entries of its `F` matrix.
+    fn fibonacci_square(gauge: bool) -> FusionData {
+        let fib = FusionData::fibonacci();
+        let n = fib.n;
+        let mut f = BTreeMap::new();
+        let mut r_map = BTreeMap::new();
+        for a in 0..4usize {
+            for b in 0..4usize {
+                for c in 0..4usize {
+                    if fib.multiplicity(a / 2, b / 2, c / 2) == 1
+                        && fib.multiplicity(a % 2, b % 2, c % 2) == 1
+                    {
+                        let r1 = fib.r(a / 2, b / 2, c / 2, 0, 0).unwrap();
+                        let r2 = fib.r(a % 2, b % 2, c % 2, 0, 0).unwrap();
+                        r_map.insert([a, b, c], &r1 * &r2);
+                    }
+                    for d in 0..4usize {
+                        for e in 0..4usize {
+                            for g in 0..4usize {
+                                let v1 =
+                                    fib.f(a / 2, b / 2, c / 2, d / 2, (e / 2, 0, 0), (g / 2, 0, 0));
+                                let v2 =
+                                    fib.f(a % 2, b % 2, c % 2, d % 2, (e % 2, 0, 0), (g % 2, 0, 0));
+                                let flip = gauge
+                                    && [a % 2, b % 2, c % 2, d % 2] == [1; 4]
+                                    && e % 2 != g % 2;
+                                let prod = if flip { -&(&v1 * &v2) } else { &v1 * &v2 };
+                                if !prod.is_zero() {
+                                    f.insert([a, b, c, d, e, g], prod);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        FusionData::new(
+            n,
+            &["1", "t2", "t1", "t12"],
+            |a, b| {
+                let mut out = Vec::new();
+                for &x in fib.product(a / 2, b / 2) {
+                    for &y in fib.product(a % 2, b % 2) {
+                        out.push(x * 2 + y);
+                    }
+                }
+                out
+            },
+            f,
+            Some(r_map),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn non_pointed_chiral_double_non_identity_lift_and_transport() {
+        let fib2 = fibonacci_square(false);
+        let c = ModularCategory::from_chiral_double("fib2", fib2).unwrap();
+        assert!(!c.is_pointed());
+        // Swap the two Fibonacci factors on both chiral and antichiral sides (preserves diagonal),
+        // and swap only on the chiral side (non-identity lift without fixing the diagonal).
+        let swap = [0, 2, 1, 3];
+        let diag_swap: Vec<usize> = (0..16).map(|i| swap[i / 4] * 4 + swap[i % 4]).collect();
+        let left_swap: Vec<usize> = (0..16).map(|i| swap[i / 4] * 4 + (i % 4)).collect();
+        for perm in [&diag_swap, &left_swap] {
+            let pairs: Vec<_> = perm
+                .iter()
+                .enumerate()
+                .map(|(i, &j)| (c.anyon_names[i].clone(), c.anyon_names[j].clone()))
+                .collect();
+            assert!(c.verify_duality("swap", Some(&pairs)).is_ok());
+        }
+        let c0 = ModularClaim::Symmetry(diag_swap);
+        let c1 = ModularClaim::Symmetry(left_swap);
+        let proof = proofs(&c, &[&c0, &c1]).unwrap().pop().unwrap();
+        assert!(proof.facts.contains(&(0, Fact::Lift)));
+        assert!(proof.facts.contains(&(0, Fact::Transport)));
+        assert!(proof.facts.contains(&(1, Fact::Lift)));
+        assert!(!proof.facts.contains(&(1, Fact::Transport)));
+        let project = LeanProject::discover();
+        if let Some(reason) = project.unavailable() {
+            eprintln!("skipped kernel check: {reason}");
+            return;
+        }
+        project.certify(&proof.source, &proof.names).unwrap();
+    }
+
+    /// In a gauge where the two Fibonacci factors differ, exchanging them is not strict:
+    /// the tensorator must undo the change of vertex basis on the channel `τ ⊗ τ → 1`.
+    #[test]
+    fn exchange_of_factors_in_different_gauges_needs_a_channel_tensorator() {
+        let fib2 = fibonacci_square(true);
+        let c = ModularCategory::from_chiral_double("fib2g", fib2.clone()).unwrap();
+        let swap = [0, 2, 1, 3];
+        let diag_swap: Vec<usize> = (0..16).map(|i| swap[i / 4] * 4 + swap[i % 4]).collect();
+        let left_swap: Vec<usize> = (0..16).map(|i| swap[i / 4] * 4 + (i % 4)).collect();
+        for perm in [&diag_swap, &left_swap] {
+            let lift = factor_lift(&fib2, perm).unwrap();
+            assert!(lift.left.iter().flatten().flatten().any(|&x| x != 0));
+        }
+        assert!(factor_lift(&fib2, &diag_swap).unwrap().diagonal);
+        let c0 = ModularClaim::Symmetry(diag_swap);
+        let c1 = ModularClaim::Symmetry(left_swap);
+        let proof = proofs(&c, &[&c0, &c1]).unwrap().pop().unwrap();
+        assert!(proof.facts.contains(&(0, Fact::Lift)));
+        assert!(proof.facts.contains(&(0, Fact::Transport)));
+        assert!(proof.facts.contains(&(1, Fact::Lift)));
+        assert!(!proof.facts.contains(&(1, Fact::Transport)));
+        let project = LeanProject::discover();
+        if let Some(reason) = project.unavailable() {
+            eprintln!("skipped kernel check: {reason}");
+            return;
+        }
+        project.certify(&proof.source, &proof.names).unwrap();
     }
 }

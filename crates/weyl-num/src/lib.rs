@@ -21,6 +21,7 @@ pub use cyclotomic::{Cyclotomic, cyclotomic_polynomial, totient};
 pub use field::Field;
 pub use fp::{
     Fp, PRIMES_63, PrimeId, PrimeTable, is_prime_u64, mod_inv_u64, mul_mod_u64, pow_mod_u64,
+    reduce_pseudo_mersenne,
 };
 pub use rational::{
     NumError, Rational, crt_merge_centered, crt_merge_unsigned, rational_reconstruct,

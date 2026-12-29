@@ -1,8 +1,9 @@
 use super::*;
 
-/// One of the two predictions a data set weighs.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// One of the predictions a data set weighs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeighedPrediction {
+    pub measured_rows: Vec<MeasuredRow>,
     /// The prediction as written: `Δ` or `Δ through order 4`.
     pub name: String,
     /// The series, dispersion or extrapolated number behind the prediction.
@@ -33,7 +34,7 @@ fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
-/// Two predictions without free parameters weighed by one data set. The support for the
+/// Candidates weighed by one data set. Retain the first pair for compatibility. The support for the
 /// first over the second is minus twice the logarithm of the ratio of their Gaussian
 /// likelihoods: the difference of χ² with the uncertainty of the data alone, and the
 /// difference of `χ² + Σ ln(1 + δ²/σ²)` with the theory diagnostic of each prediction
@@ -42,6 +43,9 @@ fn is_zero_usize(n: &usize) -> bool {
 /// `exp(N²/2)`, not a tail probability.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ModelComparison {
+    pub columns: Vec<(String, Option<String>, Option<String>)>,
+    pub ranking: Ranking,
+    pub candidates: Vec<WeighedPrediction>,
     pub first: WeighedPrediction,
     pub second: WeighedPrediction,
     pub dataset: String,
@@ -73,6 +77,20 @@ impl ModelComparison {
                 w.name, w.chi2_data, w.p_data, w.chi2_total, w.p_total, w.verdict
             )
         };
+        if self.candidates.len() > 2 {
+            return format!(
+                "{}; preferred {:?}, closest rival {}, limiting uncertainty {}, Akaike weights {:?}",
+                self.candidates
+                    .iter()
+                    .map(side)
+                    .collect::<Vec<_>>()
+                    .join(" against "),
+                self.preferred,
+                self.candidates[self.ranking.closest].name,
+                self.ranking.limiting,
+                self.ranking.weights_total
+            );
+        }
         let aic = self.first.free_params > 0 || self.second.free_params > 0;
         let metric = if aic {
             format!(
@@ -116,7 +134,9 @@ impl ModelComparison {
         if self.preferred.is_some() {
             return Verdict::Pass;
         }
-        let reason = if self.support_data.abs() >= self.threshold {
+        let reason = if self.candidates.len() > 2 {
+            self.summary()
+        } else if self.support_data.abs() >= self.threshold {
             let (ahead, behind) = if self.support_data > 0.0 {
                 (&self.first, &self.second)
             } else {
@@ -157,13 +177,16 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
         .ok_or_else(|| missing("the comparison names no second prediction".to_string()))?;
     let table = load(cx, p)?;
     let mut given = inputs(cx, p)?;
-    let half = table.rows.len() as f64 / 2.0;
+
     let level = tail(p.sigmas);
     let mut sides = Vec::new();
     let mut epi: Option<EpiKind> = None;
     let mut trunc: Option<weyl_types::Trunc> = None;
     let mut largest_uncertainty = 0.0_f64;
-    for (name, order) in [(p.target.as_str(), p.order), (rival, p.rival_order)] {
+    for (name, order) in [(p.target.as_str(), p.order), (rival, p.rival_order)]
+        .into_iter()
+        .chain(p.extra.iter().map(|(s, o)| (s.as_str(), *o)))
+    {
         check_column_dim(cx, name, p)?;
         let (mut prediction, theory) = prediction(cx, name).map_err(missing)?;
         let available = prediction.top();
@@ -180,12 +203,6 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
             })
             .cloned()
             .collect();
-        if free.len() > 5 {
-            return Err(unsupported(format!(
-                "`{name}` has {} free parameters (at most 5 supported in model comparison)",
-                free.len()
-            )));
-        }
         if !free.is_empty() && table.rows.len() <= free.len() {
             return Err(unsupported(format!(
                 "{} row(s) do not determine {} free parameter(s) of `{name}`",
@@ -194,9 +211,9 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
             )));
         }
         let bound = bind(&prediction, &table, p, &free, &given)?;
-        let (found_data, found_total) = if free.is_empty() {
+        let (found_data, found_total, theta) = if free.is_empty() {
             let r = bound.residuals(&prediction, &[])?;
-            (r, None)
+            (r, None, vec![])
         } else {
             let minima = bound.minima(&prediction, free.len());
             let starts: Vec<Vec<f64>> = minima.iter().map(|(x, _)| x.clone()).collect();
@@ -241,7 +258,7 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
                     format!("`{name}` has no finite widened likelihood optimum"),
                 ))?;
             let r_total = bound.residuals(&prediction, &best_total)?;
-            (r_data, Some(r_total))
+            (r_data, Some(r_total), best_data)
         };
         let (chi2_total, widening, largest_diagnostic, side_uncertainty) = match &found_total {
             Some(rt) => (
@@ -264,13 +281,20 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
         let p_data = upper_gamma(dof_half, found_data.chi2_data / 2.0);
         let p_total = upper_gamma(dof_half, chi2_total / 2.0);
         sides.push(WeighedPrediction {
+            measured_rows: bound.measured_rows(p, &prediction, &theta, None)?,
             spread: found_data.spread,
             name: match order {
                 Some(order) => format!("{name} through order {order}"),
                 None => name.to_string(),
             },
             target: name.to_string(),
-            extrapolated: matches!(prediction, Prediction::Number { .. }),
+            extrapolated: matches!(
+                prediction,
+                Prediction::Number {
+                    extrapolated: true,
+                    ..
+                }
+            ),
             order: prediction.top(),
             available,
             chi2_data: found_data.chi2_data,
@@ -292,22 +316,20 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
         });
         largest_uncertainty = largest_uncertainty.max(side_uncertainty);
     }
-    let [first, second] = <[WeighedPrediction; 2]>::try_from(sides)
-        .unwrap_or_else(|_| unreachable!("two predictions are weighed"));
-    let _ = half;
-    let penalty = |w: &WeighedPrediction| 2.0 * w.free_params as f64;
-    let support_data = (second.chi2_data + second.spread + penalty(&second))
-        - (first.chi2_data + first.spread + penalty(&first));
-    let support_total = (second.chi2_total + second.widening + penalty(&second))
-        - (first.chi2_total + first.widening + penalty(&first));
+    if sides.iter().any(|s| {
+        ![s.chi2_data + s.spread, s.chi2_total + s.widening]
+            .iter()
+            .all(|x| x.is_finite())
+    }) {
+        return Err(unsupported("nonfinite model likelihood".into()));
+    }
+    let first = sides[0].clone();
+    let second = sides[1].clone();
     let threshold = f64::from(p.sigmas).powi(2);
-    let preferred = if support_data >= threshold && support_total >= threshold {
-        Some(first.name.clone())
-    } else if support_data <= -threshold && support_total <= -threshold {
-        Some(second.name.clone())
-    } else {
-        None
-    };
+    let ranking = rank(&sides, threshold);
+    let support_data = ranking.delta_data[1] - ranking.delta_data[0];
+    let support_total = ranking.delta_total[1] - ranking.delta_total[0];
+    let preferred = ranking.winner.map(|i| sides[i].name.clone());
     let theory = Err {
         trunc: trunc.unwrap_or_else(|| Err::exact().trunc),
         epi: epi.unwrap_or_else(|| Err::exact().epi),
@@ -315,7 +337,14 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
     let err = data_err(&theory, &table, &p.file, &given);
     Ok((
         ModelComparison {
+            columns: p
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), c.unit.clone(), c.uncertainty.clone()))
+                .collect(),
             inputs: given,
+            ranking,
+            candidates: sides,
             first,
             second,
             dataset: p.dataset.clone(),
@@ -333,4 +362,140 @@ pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), U
         },
         err,
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Ranking {
+    pub delta_data: Vec<f64>,
+    pub delta_total: Vec<f64>,
+    pub weights_data: Vec<f64>,
+    pub weights_total: Vec<f64>,
+    pub winner: Option<usize>,
+    pub leader: usize,
+    pub closest: usize,
+    pub limiting: String,
+}
+pub(crate) fn rank(sides: &[WeighedPrediction], threshold: f64) -> Ranking {
+    let scores = |total: bool| {
+        let mut delta: Vec<_> = sides
+            .iter()
+            .map(|s| {
+                2. * s.free_params as f64
+                    + if total {
+                        s.chi2_total + s.widening
+                    } else {
+                        s.chi2_data + s.spread
+                    }
+            })
+            .collect();
+        let best = delta.iter().copied().fold(f64::INFINITY, f64::min);
+        for d in &mut delta {
+            *d -= best;
+        }
+        let mut weights: Vec<_> = delta.iter().map(|d| (-0.5 * d).exp()).collect();
+        let sum = weights.iter().sum::<f64>();
+        for w in &mut weights {
+            *w /= sum;
+        }
+        (delta, weights)
+    };
+    let (delta_data, weights_data) = scores(false);
+    let (delta_total, weights_total) = scores(true);
+    let leader = delta_data.iter().position(|&d| d == 0.).unwrap();
+    let margin = |i: usize| delta_data[i].min(delta_total[i] - delta_total[leader]);
+    let closest = (0..sides.len())
+        .filter(|&i| i != leader)
+        .min_by(|&i, &j| margin(i).total_cmp(&margin(j)))
+        .unwrap();
+    let winner = (margin(closest) >= threshold && margin(closest) > 0.).then_some(leader);
+    let limiting = if delta_data[closest] <= delta_total[closest] - delta_total[leader] {
+        "data"
+    } else {
+        "theory"
+    }
+    .into();
+    Ranking {
+        delta_data,
+        delta_total,
+        weights_data,
+        weights_total,
+        winner,
+        leader,
+        closest,
+        limiting,
+    }
+}
+
+/// Independently replay each program before comparing its selected prediction.
+#[derive(Debug, Serialize)]
+pub struct RunComparison {
+    pub programs: Vec<(String, String)>,
+    pub data: serde_json::Value,
+    pub candidates: Vec<WeighedPrediction>,
+    pub ranking: Ranking,
+}
+/// Each tuple is (log, optional data root, prediction name). Use a unique name
+/// in the last run, including 'through order N' for truncated model candidates.
+pub fn compare_runs(logs: &[(&[u8], Option<&Path>, &str)]) -> Result<RunComparison, String> {
+    use serde_json::json;
+    if logs.len() < 2 {
+        return Err("need at least two replay logs".into());
+    }
+    let mut candidates = vec![];
+    let mut programs = vec![];
+    let mut data = serde_json::Value::Null;
+    for &(bytes, root, name) in logs {
+        let header: weyl_mcp::replay::ReplayHeader =
+            serde_json::from_slice(bytes.split(|&b| b == 10).next().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+        if header.source_sha256 != weyl_syntax::sha256_hex(header.source.as_bytes()) {
+            return Err("source hash mismatch".into());
+        }
+        let (runs, _) = match root {
+            Some(dir) => crate::mcp::replay_evidence_with_data(bytes, dir),
+            None => crate::mcp::replay_evidence(bytes, None),
+        }?;
+        let doc = &runs.last().ok_or("empty log")?.result;
+        let mut selected = None;
+        for key in ["model_comparisons", "data_comparisons"] {
+            for row in doc[key].as_array().into_iter().flatten() {
+                let sides = if key == "model_comparisons" {
+                    row["candidates"].as_array().cloned().unwrap_or_default()
+                } else {
+                    let mut value = row.clone();
+                    value["name"] = value["target"].clone();
+                    vec![value]
+                };
+                for side in sides.into_iter().filter(|s| s["name"] == name) {
+                    if selected.is_some() {
+                        return Err(format!("ambiguous prediction {name}"));
+                    }
+                    let identity = json!({"sha256":row["sha256"],"column":row["column"],"columns":row["columns"],"correlations":row["correlations"]["sha256"],"sigmas":row["sigmas"]});
+                    if !data.is_null() && data != identity {
+                        return Err(
+                            "dataset hash, columns, units, correlations or confidence mismatch"
+                                .into(),
+                        );
+                    }
+                    data = identity;
+                    selected = Some(
+                        serde_json::from_value::<WeighedPrediction>(side)
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+            }
+        }
+        candidates.push(selected.ok_or_else(|| format!("missing prediction {name}"))?);
+        programs.push((header.source_name, header.source_sha256));
+    }
+    let ranking = rank(
+        &candidates,
+        data["sigmas"].as_f64().ok_or("missing confidence")?.powi(2),
+    );
+    Ok(RunComparison {
+        programs,
+        data,
+        candidates,
+        ranking,
+    })
 }

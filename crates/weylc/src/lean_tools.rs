@@ -8,9 +8,11 @@
 //! `lean_check` says so, after Lean re-checked the whole file and its axioms.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use weyl_lean::eval::falsify;
+use weyl_lean::ir::Theorem;
 use weyl_lean::lean::LeanProject;
 use weyl_lean::prove::{GoalState, Outcome, ProofBudget, Sandbox};
 use weyl_lean::{library, translate};
@@ -202,12 +204,13 @@ pub fn selection_rule(
 }
 
 /// The open proof sessions of an MCP session.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LeanTools {
     project: Option<LeanProject>,
-    sessions: BTreeMap<(String, String), Sandbox>,
+    sessions: BTreeMap<(String, String), Arc<Sandbox>>,
     /// Theorems declared in the current `.weyl` file (checked before the built-in library).
-    file_theorems: BTreeMap<String, weyl_lean::ir::Theorem>,
+    file_theorems: BTreeMap<String, Result<Theorem, String>>,
+    load_error: Option<String>,
     budget: ProofBudget,
 }
 
@@ -242,47 +245,82 @@ impl LeanTools {
     }
 
     /// Register a single parsed theorem declaration from a `.weyl` file.
-    pub fn register_theorem(&mut self, theorem: weyl_lean::ir::Theorem) {
-        self.file_theorems.insert(theorem.name.clone(), theorem);
+    pub fn register_theorem(&mut self, theorem: Theorem) {
+        let name = theorem.name.clone();
+        let entry = Ok(theorem);
+        if self.file_theorems.get(&name) != Some(&entry) {
+            self.sessions.retain(|(t, _), _| t != &name);
+        }
+        self.file_theorems.insert(name, entry);
+        self.load_error = None;
     }
 
-    /// Register every `theorem` statement of a `.weyl` source that reads as a ribbon
-    /// theorem. Returns the number of theorems loaded.
+    fn failed_load(&mut self, reason: String) {
+        self.sessions.clear();
+        self.file_theorems.clear();
+        self.load_error = Some(reason);
+    }
+
+    /// Replace the current source, keeping proof state only for unchanged declarations.
+    /// Invalid local declarations still shadow library entries. Return the number
+    /// of ribbon theorems loaded. Tool calls report any errors for their target.
     pub fn load_weyl_source(&mut self, src: &str) -> usize {
         let file = weyl_syntax::FileId(0);
         let parsed = weyl_syntax::parse(src, file);
-        let module = weyl_hir::elaborate::declarations(&parsed.syntax(), file).module;
-        let mut loaded = 0usize;
-        for (item, _) in module.statements() {
+        let declarations = weyl_hir::elaborate::declarations(&parsed.syntax(), file);
+        if let Some(error) = parsed
+            .diagnostics
+            .iter()
+            .chain(&declarations.diagnostics)
+            .find(|d| d.is_error())
+        {
+            self.failed_load(format!("cannot load theorem source: {}", error.message));
+            return 0;
+        }
+        let mut next = BTreeMap::new();
+        for (item, _) in declarations.module.statements() {
             let weyl_hir::Item::Theorem(decl) = item else {
                 continue;
             };
-            let lowered = crate::exact::lower::theorem(decl, "weyl_theorem", |_| {
-                weyl_lean::ir::Kind::FiniteGroup
-            });
-            if let Ok(theorem) = lowered {
-                self.register_theorem(theorem);
-                loaded += 1;
+            let name = decl.name.as_deref().unwrap_or("weyl_theorem");
+            let lowered = crate::exact::lower::theorem(decl, name, |param| {
+                crate::exact::theorem_parameter(&declarations.module, param)
+            })
+            .map_err(|e| format!("cannot load theorem `{name}`: {e}"));
+            if next.insert(name.to_owned(), lowered).is_some() {
+                next.insert(name.to_owned(), Err(format!("duplicate theorem `{name}`")));
             }
         }
-        loaded
+        // Compare the entire IR, including hypotheses, parameter kinds and falsification
+        // instances. A claim number alone survives edits to its mathematical meaning.
+        self.sessions
+            .retain(|(name, _), _| self.file_theorems.get(name) == next.get(name));
+        self.file_theorems = next;
+        self.load_error = None;
+        self.file_theorems.values().filter(|t| t.is_ok()).count()
+    }
+
+    fn resolve_theorem(&self, name: &str) -> Result<Theorem, String> {
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
+        if let Some(local) = self.file_theorems.get(name) {
+            return local.clone();
+        }
+        library::find(name).ok_or_else(|| format!("no theorem named `{name}`"))
     }
 
     /// Look up a theorem by name: checks the current `.weyl` file first, then the built-in library.
-    pub fn lookup_theorem(&self, name: &str) -> Option<weyl_lean::ir::Theorem> {
-        self.file_theorems
-            .get(name)
-            .cloned()
-            .or_else(|| library::find(name))
+    pub fn lookup_theorem(&self, name: &str) -> Option<Theorem> {
+        self.resolve_theorem(name).ok()
     }
 
     fn session(&mut self, args: &Value) -> Result<&mut Sandbox, String> {
-        if let Some(src) = args.get("source").and_then(Value::as_str) {
-            self.load_weyl_source(src);
-        } else if let Some(path) = args.get("file").and_then(Value::as_str) {
-            let src = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read `{path}`: {e}"))?;
-            self.load_weyl_source(&src);
+        if args.get("file").is_some() {
+            return Err("Lean tools do not read host files; supply Weyl text in `source`".into());
+        }
+        if let Some(source) = args.get("source") {
+            self.load_weyl_source(source.as_str().ok_or("expected a string `source`")?);
         }
         let name = |key: &str| {
             args.get(key)
@@ -292,9 +330,7 @@ impl LeanTools {
         };
         let key = (name("theorem")?, name("claim")?);
         if !self.sessions.contains_key(&key) {
-            let theorem = self
-                .lookup_theorem(&key.0)
-                .ok_or_else(|| format!("no theorem named `{}`", key.0))?;
+            let theorem = self.resolve_theorem(&key.0)?;
             let claim = theorem
                 .claims
                 .iter()
@@ -314,20 +350,35 @@ impl LeanTools {
             let statement = translate::translate_claim(&theorem, claim)?.statement;
             self.sessions.insert(
                 key.clone(),
-                Sandbox::new(&project, &theorem.name, statement, self.budget),
+                Arc::new(Sandbox::new(
+                    &project,
+                    &theorem.name,
+                    statement,
+                    self.budget,
+                )),
             );
         }
-        Ok(self.sessions.get_mut(&key).expect("inserted above"))
+        Ok(Arc::make_mut(
+            self.sessions.get_mut(&key).expect("inserted above"),
+        ))
     }
 
     /// Answer one of [`LEAN_TOOLS`].
     pub fn call(&mut self, tool: &str, args: &Value) -> Result<Value, String> {
+        let (result, next) = self.prepare_call(tool, args)?;
+        *self = next;
+        Ok(result)
+    }
+
+    /// Stage the source and proof state until the caller has recorded the action.
+    pub(crate) fn prepare_call(&self, tool: &str, args: &Value) -> Result<(Value, Self), String> {
+        let mut next = self.clone();
         let text = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("missing string argument `{key}`"))
         };
-        let sandbox = self.session(args)?;
+        let sandbox = next.session(args)?;
         let mut doc = match tool {
             "lean_goal_state" => state_json(&sandbox.goal_state()?),
             "lean_apply_tactic" => state_json(&sandbox.apply_tactic(text("tactic")?)?),
@@ -345,7 +396,7 @@ impl LeanTools {
         doc["statement"] = json!(sandbox.statement().signature());
         doc["tactics"] = json!(sandbox.tactics());
         doc["budget_exhausted"] = json!(sandbox.exhausted());
-        Ok(doc)
+        Ok((doc, next))
     }
 
     /// The log of a session, one JSON document per line.
@@ -361,7 +412,8 @@ pub fn tool_descriptors() -> Vec<Value> {
     let target = |extra: Value| {
         let mut properties = json!({
             "theorem": { "type": "string", "description": "A theorem name." },
-            "claim": { "type": "string", "description": "One of its claims." }
+            "claim": { "type": "string", "description": "One of its claims." },
+            "source": { "type": "string", "description": "Replace the current theorem source with this Weyl text on success." }
         });
         let mut required = vec![json!("theorem"), json!("claim")];
         if let Some(map) = extra.as_object() {
@@ -413,16 +465,17 @@ pub fn tool_descriptors() -> Vec<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn loads_theorems_from_weyl_source_before_builtin_library() {
-        let src = r#"
+    const CUSTOM: &str = r#"
 model demo
 theorem custom_s4:
   for all G : finite group
   claim for all g, h ∈ G: S[S[S[S[F[g, h]]]]] = F[g, h]
   by lean "proofs/CustomS4.lean"
 "#;
-        let tools = LeanTools::from_weyl_source(src);
+
+    #[test]
+    fn loads_theorems_from_weyl_source_before_builtin_library() {
+        let tools = LeanTools::from_weyl_source(CUSTOM);
         let thm = tools
             .lookup_theorem("custom_s4")
             .expect("custom theorem from .weyl file should be found");
@@ -433,5 +486,110 @@ theorem custom_s4:
                 path: "proofs/CustomS4.lean".to_string()
             }
         );
+    }
+
+    // Seed the real sandbox without requiring Lean to be installed.
+    fn with_session() -> LeanTools {
+        let mut tools = LeanTools::from_weyl_source(CUSTOM);
+        let theorem = tools.lookup_theorem("custom_s4").unwrap();
+        let claim = &theorem.claims[0];
+        let statement = translate::translate_claim(&theorem, claim)
+            .unwrap()
+            .statement;
+        let sandbox = Sandbox::new(
+            &LeanProject::discover(),
+            &theorem.name,
+            statement,
+            tools.budget,
+        );
+        tools
+            .sessions
+            .insert((theorem.name, claim.name.clone()), Arc::new(sandbox));
+        tools
+    }
+
+    #[test]
+    fn proof_session_is_bound_to_the_complete_theorem() {
+        let mut tools = with_session();
+        assert_eq!(tools.load_weyl_source(&format!("\n{CUSTOM}")), 1);
+        assert!(tools.log("custom_s4", "claim1").is_some());
+        assert_eq!(
+            tools.load_weyl_source(&CUSTOM.replace("= F[g, h]", "= F[h, g]")),
+            1
+        );
+        assert!(tools.log("custom_s4", "claim1").is_none());
+
+        let mut tools = with_session();
+        let mut theorem = tools.lookup_theorem("custom_s4").unwrap();
+        tools.register_theorem(theorem.clone());
+        assert!(tools.log("custom_s4", "claim1").is_some());
+        theorem.falsify.push("S₃".into());
+        tools.register_theorem(theorem);
+        assert!(tools.log("custom_s4", "claim1").is_none());
+    }
+
+    #[test]
+    fn implicit_parameter_kinds_follow_the_current_source() {
+        let source = "given G : finite group
+given K : subgroup of G
+theorem scoped:
+  for all G, K : A[K] = A[K]
+";
+        let mut tools = LeanTools::from_weyl_source(source);
+        let theorem = tools.resolve_theorem("scoped").unwrap();
+        assert_eq!(
+            theorem.params[1].kind,
+            weyl_lean::ir::Kind::SubgroupOf("G".into())
+        );
+        tools.load_weyl_source(&source.replace("subgroup of G", "finite group"));
+        assert!(tools.resolve_theorem("scoped").is_err());
+    }
+
+    #[test]
+    fn editing_a_claim_reruns_falsification_before_lean_check() {
+        let mut tools = with_session();
+        let args = json!({
+            "theorem": "custom_s4",
+            "claim": "claim1",
+            "source": "model demo
+theorem custom_s4:
+  for all G : finite group
+  claim for all g, h ∈ G: F[g, h] = F[h, g]
+  prove automatically within 2 h
+  falsify on G ∈ {S₃}
+",
+        });
+        let error = tools.call("lean_check", &args).unwrap_err();
+        assert!(error.contains("refuted before any proof search"), "{error}");
+        assert!(tools.log("custom_s4", "claim1").is_some());
+        assert!(
+            tools
+                .lookup_theorem("custom_s4")
+                .unwrap()
+                .falsify
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn refused_source_changes_preserve_the_previous_session() {
+        for input in [
+            json!({"source": "model empty"}),
+            json!({"source": CUSTOM.replace("= F[g, h]", "= F[unbound, g]")}),
+            json!({"file": ""}),
+            json!({"source": 42}),
+        ] {
+            let mut tools = with_session();
+            let target = json!({"theorem": "custom_s4", "claim": "claim1"});
+            let mut args = target.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            let before = tools.log("custom_s4", "claim1").unwrap();
+            let theorem = tools.lookup_theorem("custom_s4").unwrap();
+            assert!(tools.call("lean_check", &args).is_err());
+            assert_eq!(tools.log("custom_s4", "claim1"), Some(before));
+            assert_eq!(tools.lookup_theorem("custom_s4"), Some(theorem));
+        }
     }
 }

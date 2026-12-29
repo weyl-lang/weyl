@@ -119,6 +119,9 @@ pub(super) struct ModeTable {
     physical: BTreeMap<u32, usize>,
     labels: Vec<(SmolStr, SmolStr)>,
     pub(super) params: Vec<SmolStr>,
+    /// Synthetic inverse-linear-form atoms (`__inv(…)`) mapped to `(h0_params, LinearForm)`
+    /// for symbolic-denominator SW results read back into downstream normal forms.
+    pub(super) sym_rat_atoms: BTreeMap<SmolStr, (Vec<SmolStr>, crate::sir::LinearForm)>,
     /// The parafermion sites met, as `(label, δ)`; a concrete site has an integer label.
     para_sites: Vec<(SmolStr, i64)>,
     /// The lattice offset of each symbolic label in the current scenario. `None`: the

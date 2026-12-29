@@ -29,6 +29,21 @@ use crate::hir::{
 use crate::lattice::{BULK, IndexError};
 use crate::sir::ParamPoly;
 
+/// Whether an expression is typed as a scalar or a series of scalars.
+fn is_scalar(hir: &HirModule, id: ExprId) -> bool {
+    hir.types.get_expr(id).is_some_and(|t| {
+        matches!(
+            t.ty,
+            weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
+        )
+    })
+}
+
+/// Whether an expression is typed as an operator.
+fn is_op(hir: &HirModule, id: ExprId) -> bool {
+    hir.types.get_expr(id).is_some_and(|t| t.ty.is_op())
+}
+
 /// Domain of the `for` clause of the definition named `base`.
 fn family_domain(hir: &HirModule, base: &str) -> Option<DomainExpr> {
     hir.items.iter().find_map(|(_, item)| match item {
@@ -78,6 +93,29 @@ pub(crate) fn transition_templates(hir: &HirModule, term: &HamTerm) -> Transitio
             vec![(region, grade)]
         }
     };
+
+    if let Some(cell) = hir.lattice.vertex_basis()
+        && family.is_none()
+    {
+        let placements = placements
+            .into_iter()
+            .flat_map(|(region, grade)| {
+                let copies = grade
+                    .map(|g| vertex_placements(&g, domain.as_ref(), cell))
+                    .unwrap_or_default();
+                if copies.is_empty() {
+                    vec![(region, None)]
+                } else {
+                    copies.into_iter().map(|g| (region, Some(g))).collect()
+                }
+            })
+            .collect();
+        return TransitionTemplates {
+            family: false,
+            domain,
+            placements,
+        };
+    }
 
     // A sum over bonds places its summand once along every bond direction of the lattice,
     // with both ends named from the first one.
@@ -236,7 +274,21 @@ pub(crate) fn collect_refs(
                 stack.push(*lhs);
                 stack.push(*rhs);
             }
-            Expr::Neg(a) | Expr::Scale(_, a) | Expr::Adjoint(a) | Expr::Act { on: a, .. } => {
+            Expr::Scale(coefficient, a) => {
+                stack.push(*a);
+                let mut scalar = coefficient;
+                while let ScalarExpr::Neg(inner) = scalar {
+                    scalar = inner;
+                }
+                match scalar {
+                    ScalarExpr::Expr(id) => stack.push(*id),
+                    ScalarExpr::Var(name) => {
+                        out.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Neg(a) | Expr::Adjoint(a) | Expr::Act { on: a, .. } => {
                 stack.push(*a);
             }
             Expr::Pow { base, .. } => stack.push(*base),
@@ -256,6 +308,26 @@ pub(crate) fn collect_refs(
             _ => {}
         }
     }
+}
+
+#[test]
+fn dependencies_include_nested_scale_coefficients() {
+    let mut hir = HirModule::default();
+    let factor = hir.exprs.alloc(Expr::ScalarRef("factor".into()));
+    let operand = hir.exprs.alloc(Expr::ScalarRef("operand".into()));
+    let inner = hir
+        .exprs
+        .alloc(Expr::Scale(ScalarExpr::Var("weight".into()), operand));
+    let root = hir.exprs.alloc(Expr::Scale(
+        ScalarExpr::Neg(Box::new(ScalarExpr::Expr(factor))),
+        inner,
+    ));
+    let mut names = std::collections::BTreeSet::new();
+    collect_refs(&hir, root, &mut names);
+    assert_eq!(
+        names,
+        ["factor", "operand", "weight"].map(SmolStr::from).into()
+    );
 }
 
 /// The scalar `define name ≔ …` as a polynomial in the model's parameters, with
@@ -416,7 +488,7 @@ pub fn vacuum_densities(hir: &HirModule) -> Vec<VacuumDensity> {
         else {
             continue;
         };
-        if bra != ket || !matches!(bra.as_str(), "vac" | "0" | "GS" | "Ω") {
+        if bra != ket || hir.symbols.reference_state(bra).is_none() {
             continue;
         }
         let operator = match &hir.exprs[*op] {
@@ -451,7 +523,10 @@ pub fn dispersions(hir: &HirModule) -> Vec<Dispersion> {
         if let DefinitionForm::Dispersion { of } = &d.form {
             out.push(Dispersion {
                 name: d.name.clone(),
-                operator: of.clone(),
+                operator: hir
+                    .expansion_fourier
+                    .get(of)
+                    .map_or_else(|| of.clone(), |(root, _)| root.clone()),
             });
         }
     }
@@ -534,36 +609,12 @@ pub struct DispersionPoint {
     pub momentum: Momentum,
 }
 
-/// Every definition `g ≔ f(0)` or `g ≔ f(π)` of a declared dispersion or one-particle
-/// weight `f`.
+mod series;
+pub(crate) use series::series_plan;
+
+/// Fixed momenta requested by named observables and their linear combinations.
 pub fn dispersion_points(hir: &HirModule) -> Vec<DispersionPoint> {
-    let functions: Vec<SmolStr> = dispersions(hir)
-        .into_iter()
-        .map(|d| d.name)
-        .chain(weights(hir).into_iter().map(|w| w.name))
-        .chain(structure_factors(hir).into_iter().map(|s| s.name))
-        .collect();
-    let mut out = Vec::new();
-    for (_, item) in hir.items.iter() {
-        let Item::Define(d) = item else { continue };
-        let Expr::Call { callee, args } = &hir.exprs[d.body] else {
-            continue;
-        };
-        if !functions.contains(callee) || args.len() != 1 {
-            continue;
-        }
-        let momentum = match &hir.exprs[args[0]] {
-            Expr::Number(0) => Momentum::Zero,
-            Expr::ScalarRef(s) if s == "π" || s == "pi" => Momentum::Pi,
-            _ => continue,
-        };
-        out.push(DispersionPoint {
-            name: d.name.clone(),
-            function: callee.clone(),
-            momentum,
-        });
-    }
-    out
+    series_plan(hir).points
 }
 
 /// The indexed family called `name` (full `A_v` or base `A`).
@@ -596,3 +647,67 @@ pub use normal_form::*;
 pub use terms::*;
 
 use normal_form::{bounded_poly_add, bounded_poly_div, bounded_poly_mul, expr_poly};
+
+/// Energy rank of a numerical dispersion, ascending at the evaluation
+/// point. A declared name takes precedence over this optional suffix.
+pub fn band_selector(target: &str) -> Option<(&str, Option<usize>)> {
+    if let Some(name) = target
+        .strip_suffix(".upper")
+        .or_else(|| target.strip_suffix("_upper"))
+    {
+        return Some((name, None));
+    }
+    let (name, rank) = target
+        .rsplit_once(".band")
+        .or_else(|| target.rsplit_once("_band"))?;
+    Some((name, Some(rank.parse().ok()?)))
+}
+
+/// Physical dimensions of named outputs, before numerical normalization.
+/// Dlog-Padé locates a singularity in a reduced parameter and its exponent.
+pub fn observable_dimensions(hir: &HirModule) -> BTreeMap<SmolStr, weyl_types::QuantityDim> {
+    use weyl_types::QuantityDim::*;
+    let mut dims = BTreeMap::new();
+    for d in dispersions(hir) {
+        dims.insert(d.name, Energy);
+    }
+    for v in vacuum_densities(hir) {
+        dims.insert(v.name, EnergyPerCell);
+    }
+    for w in weights(hir) {
+        dims.insert(w.name, Dimensionless);
+    }
+    for s in structure_factors(hir) {
+        dims.insert(s.name, Dimensionless);
+    }
+    let plan = series_plan(hir);
+    for p in plan.points {
+        if let Some(&dim) = dims.get(&p.function) {
+            dims.insert(p.name, dim);
+        }
+    }
+    for (_, item) in hir.items.iter() {
+        match item {
+            Item::Estimate(e) => {
+                for name in e.qualified_targets() {
+                    dims.insert(name, Dimensionless);
+                }
+            }
+            Item::Define(d) => {
+                if let Expr::Call { callee, .. } = &hir.exprs[d.body]
+                    && let Some(c) = crate::hir::mapping_contract(callee)
+                {
+                    dims.insert(d.name.clone(), c.dimension);
+                }
+                if let Some(inputs) = plan.combinations.get(&d.name)
+                    && let Some(&dim) = inputs.keys().next().and_then(|n| dims.get(n))
+                    && inputs.keys().all(|n| dims.get(n) == Some(&dim))
+                {
+                    dims.insert(d.name.clone(), dim);
+                }
+            }
+            _ => {}
+        }
+    }
+    dims
+}

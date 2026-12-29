@@ -2,7 +2,7 @@
 //!
 //! `gauge`, `boundary terms`, `dual`, `duality`, `stack`, `couple`, `condense` and `integrate out` are
 //! derived forms: each has a fixed expansion into core terms. This module computes that
-//! expansion as core source text, which is then parsed and type-checked by the ordinary
+//! expansion as structured definitions and expressions checked by the ordinary
 //! elaborator, so the constructions add nothing to the trusted base. The types the rules of
 //! `weyl_types::combinators` assign are compared against the types of the expansion
 //! (theorem 6); a disagreement is an internal compiler error. The user's source is never
@@ -10,8 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::hir::{CellSet, CondensationPlace, DomainExpr};
+use native::{Core, Factor, Plan, Step};
 use smol_str::SmolStr;
+use weyl_canonical::PauliAxis;
 use weyl_group::{AbelianDouble, AnyonTheory, FinGroup};
+use weyl_syntax::ast::SiteSet;
 use weyl_syntax::{DiagCode, Diagnostic, FileId, Span};
 use weyl_types::{
     AbelianTheory, FixedPointCondition, GradeSet, Herm, ModelAlgebra, ModelGroup, ModelSymmetry,
@@ -97,8 +101,9 @@ enum Fam {
 #[derive(Debug, Clone)]
 struct MTerm {
     sign: i64,
-    coeff: Vec<String>,
+    coeff: Vec<Factor>,
     fam: Fam,
+    expr: Core,
     /// Core text of the summed family (`Σ_v A_v`) or the parenthesised core expression.
     text: String,
     /// Family definition the term refers to, for the grade prediction.
@@ -164,7 +169,7 @@ struct DualPair {
 #[derive(Debug, Clone)]
 struct MatterVal {
     sign: i64,
-    coeff: Vec<String>,
+    coeff: Vec<Factor>,
     ty: ModelTy,
 }
 
@@ -182,7 +187,7 @@ enum Val {
         of: String,
         order: String,
     },
-    Core(String),
+    Core(Factor),
     /// A construction that was rejected; the diagnostic is already recorded.
     Failed,
 }
@@ -210,14 +215,13 @@ pub struct Expansion {
     pub topo_defs: Vec<TopoDef>,
     pub modular_orders: BTreeMap<SmolStr, ModularOrder>,
     pub diagnostics: Vec<Diagnostic>,
-    chunks: Vec<Chunk>,
+    pub(crate) plan: Plan,
+    pub(crate) macro_root: Option<weyl_syntax::SyntaxNode>,
     macro_chunks: Vec<Chunk>,
     models: Vec<(SmolStr, ModelVal, Span)>,
     ops: Vec<(SmolStr, OpVal, Span)>,
     dualities: Vec<(SmolStr, DualityVal, Span)>,
-    /// Byte offset (`out.len()` at emission time) of the generated core definition → original
-    /// model map. Relies on the invariant that reparsed statement nodes in `source` carry no
-    /// leading trivia, so each statement's start offset matches `out.len()` when emitted.
+    /// Original statement start → model map.
     pub(crate) morphisms: BTreeMap<u32, TheoryMorphism>,
     /// The definitions written `integrate out S in M`, whose method the preconditions choose.
     pub(crate) integrations: BTreeSet<SmolStr>,
@@ -230,7 +234,9 @@ struct Expander {
     file: FileId,
     source: String,
     out: String,
-    chunks: Vec<Chunk>,
+    plan: Plan,
+    statement: Span,
+    origin: Span,
     diagnostics: Vec<Diagnostic>,
     constructs: Vec<Construct>,
     topo_defs: Vec<TopoDef>,
@@ -257,7 +263,7 @@ struct Expander {
     matters: BTreeMap<SmolStr, MatterVal>,
     topos: BTreeMap<SmolStr, AbelianTheory>,
     modular_orders: BTreeMap<SmolStr, ModularOrder>,
-    // Generated text waiting to be placed.
+    // Lines for explain only. The checker consumes plan.before and plan.after.
     pre_lines: Vec<String>,
     post_lines: Vec<String>,
     /// `anyon ↔ stabilizer = −1` entries for a generated topological-order declaration.
@@ -388,7 +394,7 @@ fn render_terms(terms: &[MTerm]) -> String {
             (_, false) => out.push_str(" + "),
         }
         for c in &t.coeff {
-            out.push_str(c);
+            out.push_str(&c.text);
             out.push(' ');
         }
         out.push_str(&t.text);
@@ -401,7 +407,7 @@ fn is_boundary_term(fam: &Fam) -> bool {
     matches!(fam, Fam::Rough(_) | Fam::DanglingX(_))
 }
 
-fn scale_op(mut o: OpVal, scalars: &[String]) -> OpVal {
+fn scale_op(mut o: OpVal, scalars: &[Factor]) -> OpVal {
     for t in &mut o.terms {
         t.coeff.splice(0..0, scalars.iter().cloned());
     }
@@ -417,7 +423,8 @@ fn add_op(mut a: OpVal, b: Val, sign: i64) -> OpVal {
             sign: 1,
             coeff: Vec::new(),
             fam: Fam::Core,
-            text: format!("({core})"),
+            text: format!("({})", core.text),
+            expr: core.expr,
             family: None,
         }],
         _ => Vec::new(),
@@ -438,6 +445,7 @@ mod admissible;
 mod duality;
 mod eval;
 mod macros;
+pub(crate) mod native;
 mod stmts;
 
 fn remap_span_through(chunks: &[Chunk], span: Span) -> Span {
@@ -458,7 +466,7 @@ fn remap_span_through(chunks: &[Chunk], span: Span) -> Span {
     }
 }
 
-/// Expand every construction the declarations of `source` hold into core source text.
+/// Expand declarations into a plan. Only the independent macro stage uses source substitution.
 pub fn expand(
     source: &str,
     file: FileId,
@@ -467,9 +475,13 @@ pub fn expand(
 ) -> Expansion {
     let macro_stage = macros::expand_macros(source, file, declared);
     let (active_source, active_declared_owned);
+    let mut macro_root = None;
+    let mut macro_parse_diags = Vec::new();
     let active_declared = if let Some(ref stage) = macro_stage {
         active_source = stage.source.as_str();
-        let parsed = weyl_syntax::parse(active_source, file);
+        let parsed = &stage.parsed;
+        macro_root = Some(parsed.syntax());
+        macro_parse_diags = parsed.diagnostics.clone();
         active_declared_owned = crate::elaborate::declarations(&parsed.syntax(), file).module;
         &active_declared_owned
     } else {
@@ -482,7 +494,9 @@ pub fn expand(
         file,
         source: active_source.to_string(),
         out: String::new(),
-        chunks: Vec::new(),
+        plan: Plan::default(),
+        statement: Span::dummy(),
+        origin: Span::dummy(),
         diagnostics: Vec::new(),
         constructs: Vec::new(),
         topo_defs: Vec::new(),
@@ -530,6 +544,8 @@ pub fn expand(
             *sp = remap_span_through(&stage.chunks, *sp);
         }
         let mut diagnostics = stage.diagnostics;
+        expansion.macro_root = macro_root;
+        expansion.diagnostics.extend(macro_parse_diags);
         diagnostics.extend(expansion.diagnostics.into_iter().map(|mut d| {
             for l in &mut d.labels {
                 l.span = remap_span_through(&stage.chunks, l.span);

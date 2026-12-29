@@ -16,6 +16,8 @@ use weyl_types::{
     check_require_epistemic, check_require_trunc,
 };
 
+mod cell;
+
 use super::Elaborator;
 use crate::hir::{
     CheckDecl, ClaimKind, CompareDecl, ComparedSector, CondensationPlace, Diagonalization,
@@ -276,6 +278,108 @@ pub(super) fn theorem_decl(theorem: &ast::Theorem) -> Result<TheoremDecl, String
     Ok(decl)
 }
 
+/// The two pCUT solvers share the same physical premise. If the involution
+/// proof fails, keep its diagnostics until the numeric proof succeeds.
+enum PcutRoute {
+    Templates,
+    Operator,
+    CheckLadder(Vec<Diagnostic>),
+}
+
+/// Certify Q = (H₀ − E_min)/Δ directly on the normal-ordered operator.
+/// Independent number modes and spin weights give finite integer transfer
+/// decompositions by [n, a†] = a† and [Sᶻ, E_shift,m] = shift E_shift,m.
+/// No sampling or floating point tolerance enters this check.
+fn occupation_quantum(model: &crate::sir::SwModel) -> Result<Rational, String> {
+    let crate::sir::SwModel::Numeric(m) = model else {
+        return Err("the spacings of H₀ must be numeric".into());
+    };
+    if !m.physical.is_empty() {
+        return Err("independence of the projected occupation levels is unproved".into());
+    }
+    let mut ladders = Vec::new();
+    let mut occupied = BTreeSet::new();
+    let mut spins: BTreeMap<u32, (Rational, u16)> = BTreeMap::new();
+    for term in &m.h0 {
+        let c = term.coeff.as_real().ok_or("complex occupation energy")?;
+        if c.is_zero() {
+            continue;
+        }
+        match (
+            term.create.as_slice(),
+            term.annihilate.as_slice(),
+            term.bose.as_slice(),
+            term.spin.as_slice(),
+        ) {
+            ([], [], [], []) => continue, // energy offset
+            // Equal creation and annihilation sets give, up to a sign, a
+            // product of number projectors (e.g. a Hubbard doublon). Disjoint
+            // supports allow any subset of these binary levels to be occupied.
+            (a, b, [], []) if a.len() == b.len() && a.iter().all(|i| b.contains(i)) => {
+                if !a.iter().all(|i| occupied.insert(*i)) {
+                    return Err("fermion occupation projectors in H₀ overlap".into());
+                }
+                ladders.push((c.abs(), Some(1)));
+            }
+            ([], [], [b], []) if b.create == 1 && b.annihilate == 1 => {
+                let cap = m.bose_max_occ.get(b.mode as usize).copied().unwrap_or(0);
+                if cap == 0 && c < &Rational::zero() {
+                    return Err("H₀ has no lower bound on an uncapped boson mode".into());
+                }
+                ladders.push((c.abs(), (cap > 0).then_some(cap)));
+            }
+            ([], [], [], [s]) if s.shift == 0 => {
+                // Π_{−S} is folded into the constant. Coefficients at all
+                // remaining weights must equal (m + S) times one spacing.
+                let size = m.spins[s.spin as usize].two_s;
+                let k = i64::from(s.m2) + i64::from(size);
+                if k <= 0 || k % 2 != 0 {
+                    return Err("invalid spin weight in H₀".into());
+                }
+                let step = c / &Rational::from_i64(k / 2);
+                let (known, count) = spins.entry(s.spin).or_insert((step.clone(), 0));
+                if *known != step {
+                    return Err("spin levels of H₀ are not equally spaced".into());
+                }
+                *count += 1;
+            }
+            _ => return Err("H₀ is not a sum of independent occupation ladders".into()),
+        }
+    }
+    for (site, (step, count)) in spins {
+        if count != m.spins[site as usize].two_s {
+            return Err("H₀ is missing a spin weight in its ladder".into());
+        }
+        ladders.push((step.abs(), Some(count)));
+    }
+    ladders.sort_unstable();
+    let quantum = ladders
+        .first()
+        .ok_or("H₀ has no nonconstant levels")?
+        .0
+        .clone();
+    // If [0,r] is already covered, adding a mode of weight w fills the
+    // entire enlarged interval iff w ≤ r+1. Commensurability alone would
+    // incorrectly admit e.g. n₁ + 3n₂ with missing level 2.
+    let mut covered = Some(Rational::zero());
+    for (spacing, cap) in ladders {
+        let weight = &spacing / &quantum;
+        if !weight.is_integer()
+            || covered
+                .as_ref()
+                .is_some_and(|r| weight > r + &Rational::one())
+        {
+            return Err(format!(
+                "occupation energy {spacing} leaves a gap in the ladder of step {quantum}"
+            ));
+        }
+        covered = covered
+            .zip(cap)
+            .map(|(r, n)| r + weight * Rational::from_i64(i64::from(n)));
+    }
+    Ok(quantum)
+}
+
 impl Elaborator {
     /// `units ℏ = k_B = 1`: every name set to one joins the natural-unit quotient.
     pub(super) fn collect_units(&mut self, stmt: &SyntaxNode) -> Option<UnitsDecl> {
@@ -297,6 +401,19 @@ impl Elaborator {
                 );
                 continue;
             }
+            if let Some(unit) = assignment.unit {
+                if !matches!(weyl_types::energy_scale_ev(&unit), Some((_, false))) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0510,
+                            format!("unknown model energy scale {unit}"),
+                        )
+                        .with_primary_label(span, "expected an energy unit"),
+                    );
+                    continue;
+                }
+                names.push(unit);
+            }
             for name in assignment.names {
                 self.units.add_unit_one(&name);
                 names.push(name);
@@ -310,7 +427,7 @@ impl Elaborator {
         roots: [crate::hir::ExprId; 2],
         trunc: &Trunc,
         span: Span,
-    ) -> Result<(), Vec<Diagnostic>> {
+    ) -> Result<PcutRoute, Vec<Diagnostic>> {
         let unavailable = |reason: String| {
             let d = weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::Unsupported)
                 .diagnostic(
@@ -326,9 +443,6 @@ impl Elaborator {
             vec![d]
         };
         let [around, target] = roots;
-        if let Some(read) = self.reads_expansion(target) {
-            return std::result::Result::Err(vec![Diagnostic::error(DiagCode::E0412,format!("pCUT expands a Hamiltonian written in the fields, and `{read}` is the result of an expansion")).with_primary_label(span,"expand it by SW on a finite cluster")]);
-        }
         let vars = &trunc.vars.vars;
         let Some(order) = trunc
             .total_order()
@@ -358,22 +472,60 @@ impl Elaborator {
                 .with_primary_label(span, "invalid pCUT expansion parameter"),
             ]);
         }
-        let h0 = crate::query::additive_terms(&self.module, around).map_err(&unavailable)?;
+        let h0 = crate::query::additive_terms(&self.module, around).map_err(unavailable)?;
         let h0_terms: Vec<_> = h0.iter().filter_map(|term| self.pcut_term(term)).collect();
-        check_pcut(
+        let involutions = check_pcut(
             &self.module.interner,
             &h0_terms,
             |a, b| self.pcut_identity(a, b),
             span,
-        )?;
+        );
+        let tilted = crate::lower::Tilt::detect(&self.module, &h0).is_some();
+        if let Err(diags) = involutions
+            && (!tilted || self.reads_expansion(target).is_some())
+        {
+            return Ok(PcutRoute::CheckLadder(diags));
+        }
+        // Different commuting products on the very same support may be
+        // dependent (the three components of a dimer exchange are a simple
+        // example). Independent stabilizer signs would give spurious levels.
+        // Resolve such a unit in its physical operator algebra instead.
+        let mut products = BTreeMap::new();
+        for term in &h0_terms {
+            if let Some(word) = self
+                .module
+                .interner
+                .get_op(term.op_ty)
+                .reps
+                .transition_word()
+                && word.factors.len() > 1
+                && let Some(previous) =
+                    products.insert(word.factors.keys().collect::<Vec<_>>(), word)
+                && previous != word
+            {
+                return Ok(PcutRoute::CheckLadder(vec![
+                    Diagnostic::error(
+                        DiagCode::E0412,
+                        "pCUT needs a spectrum for overlapping products on the same support",
+                    )
+                    .with_primary_label(span, "cannot assume independent excitation numbers"),
+                ]));
+            }
+        }
         if self.geom.unit_cell.kind.vectors.len() > 2 {
             return std::result::Result::Err(unavailable(
                 "transition templates need at most two independent translation indices".into(),
             ));
         }
-        let h = crate::query::additive_terms(&self.module, target).map_err(&unavailable)?;
-        self.geom.check_connectivity().map_err(&unavailable)?;
+        // The operator solver resolves transfers of each polynomial coefficient.
+        // Microscopic transition templates cannot represent an effective operator.
+        if self.reads_expansion(target).is_some() {
+            return Ok(PcutRoute::Operator);
+        }
+        let h = crate::query::additive_terms(&self.module, target).map_err(unavailable)?;
+        self.geom.check_connectivity().map_err(unavailable)?;
         let mut reach = crate::lattice::Reach::default();
+        let mut rotated_terms = 0usize;
         for (unperturbed, term) in h0
             .into_iter()
             .map(|t| (true, t))
@@ -392,6 +544,15 @@ impl Elaborator {
                 )));
             }
             let templates = crate::query::transition_templates(&self.module, &term);
+            if tilted
+                && super::get_op_ty(&self.module, term.body)
+                    .and_then(|op| op.reps.transition_word().cloned())
+                    .is_some_and(|g| g.factors.keys().any(|(_, s)| s.contains('·')))
+            {
+                return Err(unavailable(
+                    "tilted-field pCUT needs a single qubit field".into(),
+                ));
+            }
             let scalar = super::get_op_ty(&self.module, term.body)
                 .is_some_and(|op| op.supp.sites.is_empty());
             let active = unperturbed
@@ -404,6 +565,22 @@ impl Elaborator {
                 if self.geom.bulk_orbit()
                     && let Some(g) = grade
                 {
+                    if tilted {
+                        // Each X or Z splits into two terms in the number basis.
+                        let splits = g
+                            .factors
+                            .values()
+                            .filter(|&&a| a != weyl_canonical::PauliAxis::Y)
+                            .count();
+                        let copies = 1usize.checked_shl(splits as u32).unwrap_or(usize::MAX);
+                        rotated_terms = rotated_terms.saturating_add(copies);
+                        if rotated_terms > crate::query::MAX_HAM_TERMS {
+                            return Err(unavailable(
+                                "the tilted-field rotation exceeds the Hamiltonian term limit"
+                                    .into(),
+                            ));
+                        }
+                    }
                     if active {
                         reach.include(*region, g.factors.keys().map(|(p, _)| *p), unperturbed);
                     }
@@ -412,7 +589,7 @@ impl Elaborator {
                         *region,
                         g.factors.keys().map(|(_, s)| s.as_str()),
                     )
-                    .map_err(&unavailable)?;
+                    .map_err(unavailable)?;
                 }
             }
             if templates.placements.is_empty()
@@ -432,9 +609,9 @@ impl Elaborator {
             let rows = (!self.geom.chain).then(|| reach.rows(k).saturating_add(1));
             self.geom
                 .check_extent(reach.cells(k), rows)
-                .map_err(&unavailable)?;
+                .map_err(unavailable)?;
         }
-        Ok(())
+        Ok(PcutRoute::Templates)
     }
 
     pub(super) fn elaborate_expand(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
@@ -442,6 +619,15 @@ impl Elaborator {
         let Some(expansion) = ast::expansion(stmt) else {
             return;
         };
+        self.elaborate_expansion(expansion, span, item_id);
+    }
+
+    pub(super) fn elaborate_expansion(
+        &mut self,
+        expansion: ast::Expansion,
+        span: Span,
+        item_id: ItemId,
+    ) {
         let (Some(target), Some(around)) = (&expansion.target, &expansion.around) else {
             return;
         };
@@ -560,18 +746,43 @@ impl Elaborator {
                 return;
             }
         };
+        let mut route = PcutRoute::Templates;
         if method == ExpansionMethod::Pcut {
-            let premise = self.pcut_premises([around_id, target_id], &primary_trunc, span);
-            if let std::result::Result::Err(diags) = premise {
-                if self.integrations.contains(&expansion.name) {
+            match self.pcut_premises([around_id, target_id], &primary_trunc, span) {
+                Ok(PcutRoute::Templates) => {}
+                // Try a noncommuting cell before falling back to SW. Keep
+                // the SW generator for ordinary occupation and chained models.
+                Ok(PcutRoute::CheckLadder(diags))
+                    if diags.iter().any(|d| d.code == DiagCode::E0413)
+                        && self.reads_expansion(target_id).is_none() =>
+                {
+                    route = PcutRoute::CheckLadder(diags);
+                }
+                _ if self.integrations.contains(&expansion.name) => {
                     self.without_pcut.insert(expansion.name.clone());
                     return;
                 }
-                self.diagnostics.extend(diags);
+                Ok(selected) => route = selected,
+                Err(diags) => {
+                    self.diagnostics.extend(diags);
+                    return;
+                }
             }
         }
 
+        let start_order = if let Some(raw) = &expansion.start_order {
+            let Some(start) = raw.parse::<u32>().ok().filter(|&n| {
+                n > 0 && alt_trunc.is_none() && primary_trunc.total_order().is_some_and(|m| n < m)
+            }) else {
+                self.diagnostics.push(Diagnostic::error(DiagCode::E0101,"starting order requires a single total truncation and must lie within its retained orders"));
+                return;
+            };
+            Some(start)
+        } else {
+            None
+        };
         let decl = ExpandDecl {
+            start_order,
             name: expansion.name.clone(),
             method,
             target: target_id,
@@ -592,10 +803,16 @@ impl Elaborator {
         self.module.morphisms.remove(&decl.name);
         self.expansion_roots
             .insert(decl.name.clone(), (decl.target, decl.around));
+        // The perturbation and energy denominators depend on both inputs.
+        let mut input_err = target.err;
+        if let Some(around) = self.module.types.get_expr(around_id) {
+            input_err.trunc = input_err.trunc.join(&around.err.trunc);
+            input_err.epi = input_err.epi.join(&around.err.epi);
+        }
         let err = if decl.method == ExpansionMethod::SchriefferWolff {
-            self.elaborate_sw_morphism(&decl, &target.err, span)
+            self.elaborate_sw_morphism(&decl, &input_err, span)
         } else {
-            let mut err = target.err.clone();
+            let mut err = input_err;
             let names: Vec<_> = decl.point.iter().map(|(n, _)| n.as_str()).collect();
             let remainder = if names.is_empty() {
                 Err::perturbative(decl.primary_trunc.clone())
@@ -608,14 +825,66 @@ impl Elaborator {
             };
             err.trunc = err.trunc.join(&remainder.trunc);
             err.epi = err.epi.join(&remainder.epi);
+            let mut operator = decl.clone();
+            if !matches!(route, PcutRoute::Templates) {
+                operator.primary_trunc = err.trunc.clone();
+            }
+            let built = self.pcut_operator_model(&operator, span).and_then(|model| {
+                if matches!(route, PcutRoute::CheckLadder(_))
+                    && let Err(first) = occupation_quantum(&model)
+                {
+                    cell::certify(self, &model, operator.around, operator.target)
+                        .map_err(|reason| format!("{first}; unit-cell proof: {reason}"))?;
+                }
+                Ok(model)
+            });
+            match built {
+                Ok(model) => {
+                    if !matches!(route, PcutRoute::Templates) {
+                        self.module.operator_pcuts.insert(decl.name.clone());
+                    }
+                    self.module.operator_models.push(model);
+                }
+                Err(_)
+                    if self.integrations.contains(&decl.name)
+                        && !matches!(route, PcutRoute::Templates) =>
+                {
+                    self.without_pcut.insert(decl.name.clone());
+                    return;
+                }
+                Err(reason) => {
+                    match route {
+                        PcutRoute::Templates => {}
+                        PcutRoute::Operator => self.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0412,
+                                format!("cannot apply operator pCUT to this expansion: {reason}"),
+                            )
+                            .with_primary_label(span, "operator pCUT unavailable")
+                            .with_help(
+                                "use SW for a supported cluster with known energy manifolds",
+                            ),
+                        ),
+                        PcutRoute::CheckLadder(diags) => {
+                            self.diagnostics.extend(diags.into_iter().map(|diag| {
+                                diag.with_reasoning(
+                                    "T-Pcut",
+                                    Some(span),
+                                    format!("the operator ladder proof also failed: {reason}"),
+                                )
+                                .with_help("use SW when the unperturbed energy manifolds are known")
+                            }))
+                        }
+                    }
+                    self.unavailable_operators.insert(decl.name.clone(), reason);
+                }
+            }
             err
         };
         let mut ty = target.ty;
         if let Some(op_id) = ty.as_op() {
             let mut op = self.module.interner.get_op(op_id).clone();
-            if decl.method == ExpansionMethod::SchriefferWolff
-                && self.module.sw_models.iter().any(|m| m.name == decl.name)
-            {
+            if self.module.operator_model(&decl.name).is_some() {
                 op.herm = weyl_types::Herm::Herm;
             }
             op.frame = weyl_types::OpFrame::Effective {
@@ -623,10 +892,11 @@ impl Elaborator {
             };
             ty = Ty::op(self.module.interner.intern_op(op));
         }
-        self.module
-            .types
-            .set_item(item_id, decl.name.clone(), Typed::new(ty, err));
+        // A direct integration starts as a definition. Mark it as a result
+        // before attaching omissions that apply to the entire model.
+        let name = decl.name.clone();
         self.module.items[item_id] = Item::Expand(decl);
+        self.record_type(item_id, name, Typed::new(ty, err));
     }
 
     /// The point of a pCUT expansion: the nonzero values of the auxiliary small parameters
@@ -710,13 +980,7 @@ impl Elaborator {
         let fail = |why: String, label: &str| {
             Diagnostic::error(DiagCode::E0101, why).with_primary_label(span, label)
         };
-        if decl.targets.is_empty()
-            || decl
-                .targets
-                .iter()
-                .enumerate()
-                .any(|(i, n)| !matches!(n.as_str(), "x_c" | "zν") || decl.targets[..i].contains(n))
-        {
+        if weyl_types::prelude::dlog_outputs(&decl.targets).is_none() {
             self.diagnostics.push(fail(
                 "dlog-Padé estimates x_c and zν; specify each requested quantity once".into(),
                 "invalid estimate targets",
@@ -773,7 +1037,7 @@ impl Elaborator {
             }
         };
         for t in decl.qualified_targets() {
-            self.module.types.set_item(
+            self.record_type(
                 item_id,
                 t,
                 Typed::new(Ty::Scalar(ScalarTy::Real), out_err.clone()),
@@ -874,6 +1138,7 @@ impl Elaborator {
                 point: at,
                 tolerance,
                 rival,
+                extra,
                 estimated,
             } => {
                 let (at, sigmas) =
@@ -901,7 +1166,32 @@ impl Elaborator {
                         })
                     }
                 };
+                let mut others = Vec::<crate::hir::Rival>::new();
+                for (name, written) in extra {
+                    let level = written
+                        .as_ref()
+                        .map(|w| {
+                            w.parse::<u32>()
+                                .ok()
+                                .filter(|x| *x > 0)
+                                .ok_or_else(|| format!("invalid comparison order {w}"))
+                        })
+                        .transpose()?;
+                    if (name == &comparison.target && level == order)
+                        || rival
+                            .iter()
+                            .chain(&others)
+                            .any(|r| r.target == *name && r.order == level)
+                    {
+                        return Err(format!("duplicate candidate {name}"));
+                    }
+                    others.push(crate::hir::Rival {
+                        target: name.clone(),
+                        order: level,
+                    });
+                }
                 Reference::Data {
+                    extra: others,
                     column: column.clone(),
                     dataset: dataset.clone(),
                     at,
@@ -947,14 +1237,14 @@ impl Elaborator {
         &self,
         start_id: ItemId,
         start: &InferDecl,
-    ) -> std::collections::BTreeMap<(SmolStr, usize), (SmolStr, SmolStr)> {
+    ) -> std::collections::BTreeMap<(SmolStr, usize), (SmolStr, SmolStr, ItemId)> {
         let mut deps = std::collections::BTreeMap::new();
         let mut stack: Vec<(ItemId, &InferDecl)> = vec![(start_id, start)];
         let mut visited = std::collections::BTreeSet::from([start_id]);
         while let Some((cur_id, cur)) = stack.pop() {
             if let Some(key) = self.data_source_key(&cur.column, &cur.dataset) {
                 deps.entry(key)
-                    .or_insert_with(|| (cur.column.clone(), cur.dataset.clone()));
+                    .or_insert_with(|| (cur.column.clone(), cur.dataset.clone(), cur_id));
             }
             for est in &cur.estimated {
                 if let Some((up_id, up)) = self
@@ -987,7 +1277,7 @@ impl Elaborator {
         at: &[(SmolStr, PointValue)],
         before: ItemId,
     ) -> Result<Vec<crate::hir::Estimated>, String> {
-        type DataDeps = std::collections::BTreeMap<(SmolStr, usize), (SmolStr, SmolStr)>;
+        type DataDeps = std::collections::BTreeMap<(SmolStr, usize), (SmolStr, SmolStr, ItemId)>;
         let columns = self.dataset_columns(dataset)?;
         let tested_key = self.data_source_key(column, dataset);
         let mut out: Vec<crate::hir::Estimated> = Vec::new();
@@ -1043,7 +1333,8 @@ impl Elaborator {
             };
             let deps = self.transitive_data_deps(infer_id, infer);
             if let Some(key) = &tested_key
-                && let Some((src_col, src_ds)) = deps.get(key)
+                && let Some((src_col, src_ds, _)) =
+                    deps.iter().find(|(k, _)| k.0 == key.0).map(|(_, v)| v)
             {
                 return Err(format!(
                     "`{parameter}` was estimated from `{src_col} of {src_ds}`, the same data as `{column} of {dataset}`: the two are not independent"
@@ -1051,12 +1342,15 @@ impl Elaborator {
             }
             for (prev_id, prev_param, prev_deps) in &sources {
                 if *prev_id != infer_id
-                    && let Some((shared_col, shared_ds)) = deps
-                        .iter()
-                        .find_map(|(k, v)| prev_deps.contains_key(k).then_some(v))
+                    && let Some((shared_col, shared_ds, _)) = deps.iter().find_map(|(k, v)| {
+                        prev_deps
+                            .iter()
+                            .any(|(other, w)| other.0 == k.0 && w.2 != v.2)
+                            .then_some(v)
+                    })
                 {
                     return Err(format!(
-                        "`{parameter}` and `{prev_param}` come from separate fits that both depend on `{shared_col} of {shared_ds}`; their cross-stage covariance is not modeled (fit them jointly or from independent data)"
+                        "`{parameter}` and `{prev_param}` come from separate fits that both depend on `{shared_col} of {shared_ds}`; the same data file cannot be fitted independently twice (fit them jointly or from independent data)"
                     ));
                 }
             }
@@ -1152,8 +1446,8 @@ impl Elaborator {
             item_id,
         )?;
         let targets = &inference.targets;
-        if targets.is_empty() || targets.len() > 5 {
-            return Err("least squares estimates one to five parameters".into());
+        if targets.is_empty() {
+            return Err("least squares estimates at least one parameter".into());
         }
         if let Some(twice) = targets
             .iter()
@@ -1179,7 +1473,23 @@ impl Elaborator {
                 ));
             }
         }
+        let backend = if let Some((name, seed, count)) = &inference.backend {
+            let samples = count
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=100000).contains(n))
+                .ok_or("expected 1..100000 samples")?;
+            Some((
+                name.to_string(),
+                seed.parse().map_err(|_| "expected u64 seed")?,
+                samples,
+            ))
+        } else {
+            None
+        };
         Ok(InferDecl {
+            backend,
+            offset: inference.offset,
             targets: targets.clone(),
             source: inference.source.clone(),
             order,
@@ -1203,7 +1513,7 @@ impl Elaborator {
             }
         };
         let source = self.module.types.named_types.get(&decl.source);
-        if source.is_some_and(|t| t.ty.outside_operators()) {
+        if !decl.offset && source.is_some_and(|t| t.ty.outside_operators()) {
             self.diagnostics.push(
                 Diagnostic::error(
                     DiagCode::E0101,
@@ -1223,6 +1533,16 @@ impl Elaborator {
             )),
             EpiMethod::JointEnsemble,
         );
+        if let Some((backend, seed, samples)) = &decl.backend {
+            epi = epi.join(&EpiKind::from_source(
+                EpiSource::ExternalInference {
+                    backend: backend.clone(),
+                    seed: *seed,
+                    samples: *samples,
+                },
+                EpiMethod::JointEnsemble,
+            ));
+        }
         if let Some(source) = source {
             epi = epi.join(&source.err.epi);
             let trunc = &source.err.trunc;
@@ -1246,7 +1566,7 @@ impl Elaborator {
             }
         }
         for t in decl.qualified_targets() {
-            self.module.types.set_item(
+            self.record_type(
                 item_id,
                 t,
                 Typed::new(Ty::Scalar(ScalarTy::Real), Err::epistemic(epi.clone())),

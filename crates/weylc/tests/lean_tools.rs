@@ -29,6 +29,7 @@ fn the_four_tools_are_listed_with_schemas() {
             .iter()
             .find(|t| t["name"] == name)
             .unwrap_or_else(|| panic!("{name} is not listed"));
+        assert!(tool["inputSchema"]["properties"].get("file").is_none());
         let required = tool["inputSchema"]["required"].as_array().unwrap();
         assert!(
             required.contains(&json!("theorem")) && required.contains(&json!("claim")),
@@ -45,6 +46,42 @@ fn the_four_tools_are_listed_with_schemas() {
             .unwrap()
             .contains(&json!("tactic"))
     );
+}
+
+#[test]
+fn lean_tools_reject_host_paths_without_recording_an_action() {
+    let mut s = session();
+    for tool in LEAN_TOOLS
+        .into_iter()
+        .chain([weylc::lean_tools::SELECTION_RULE_TOOL])
+    {
+        let args = json!({"file":"model.weyl", "theorem":"custom", "claim":"claim1"});
+        let error = s.call_tool(tool, &args).unwrap_err();
+        assert!(error.contains("do not read host files"), "{tool}: {error}");
+    }
+    assert!(s.runs().is_empty());
+}
+
+#[test]
+fn refused_lean_source_is_invisible_to_the_next_action() {
+    let mut s = session();
+    let mut args = json!({
+        "theorem": "temporary",
+        "claim": "claim1",
+        "source": "model demo
+theorem temporary:
+  for all G : finite group
+  claim for all g, h ∈ G: F[g, h] = F[h, g]
+  prove automatically within 2 h
+  falsify on G ∈ {S₃}
+"
+    });
+    let error = s.call_tool("lean_check", &args).unwrap_err();
+    assert!(error.contains("refuted before any proof search"), "{error}");
+    args.as_object_mut().unwrap().remove("source");
+    let error = s.call_tool("lean_check", &args).unwrap_err();
+    assert!(error.contains("no theorem named"), "{error}");
+    assert!(s.runs().is_empty());
 }
 
 #[test]
@@ -80,6 +117,30 @@ fn malformed_and_refuted_requests_are_refused_without_lean() {
         "{err}"
     );
     let _ = target;
+}
+
+#[test]
+fn editing_a_proved_claim_in_the_same_session_cannot_reuse_the_proof() {
+    if !lean_available() {
+        return;
+    }
+    let mut s = session();
+    let source = "model demo
+theorem edited:
+  for all G : finite group
+  claim for all g, h ∈ G: F[g, h] = F[g, h]
+  prove automatically within 2 h
+  falsify on G ∈ {S₃}
+";
+    let mut args = json!({"theorem":"edited", "claim":"claim1", "source":source, "tactic":"rfl"});
+    let applied = s.call_tool("lean_apply_tactic", &args).unwrap();
+    assert_eq!(applied["status"], "closed", "{applied}");
+    args.as_object_mut().unwrap().remove("tactic");
+    let checked = s.call_tool("lean_check", &args).unwrap();
+    assert_eq!(checked["status"], "proved", "{checked}");
+    args["source"] = json!(source.replace("= F[g, h]", "= F[h, g]"));
+    let error = s.call_tool("lean_check", &args).unwrap_err();
+    assert!(error.contains("refuted before any proof search"), "{error}");
 }
 
 #[test]

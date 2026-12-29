@@ -8,7 +8,7 @@ use weyl_topo::{
 };
 use weyl_types::FusionCat;
 
-fn group(name: &str) -> Result<FinGroup, String> {
+pub(super) fn group(name: &str) -> Result<FinGroup, String> {
     FinGroup::named(name).ok_or_else(|| format!("unknown group {name}"))
 }
 

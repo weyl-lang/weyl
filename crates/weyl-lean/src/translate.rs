@@ -649,7 +649,7 @@ fn phase_order(case: &Case) -> Option<u64> {
 /// `sub{i}`: the subgroup of the group of order `order` with the given sorted elements,
 /// defined by its membership table. A table of Booleans keeps membership a one-step
 /// computation for Lean.
-pub fn subgroup_source(i: usize, order: u32, elements: &[u32]) -> String {
+fn subgroup_source(i: usize, order: u32, elements: &[u32]) -> String {
     let table: Vec<&str> = (0..order)
         .map(|g| {
             if elements.binary_search(&g).is_ok() {
@@ -669,6 +669,23 @@ pub fn subgroup_source(i: usize, order: u32, elements: &[u32]) -> String {
     )
 }
 
+/// Every distinct subgroup in `elements`, defined once: the definitions, and the
+/// subgroups in the order of their names `sub0`, `sub1`, ….
+pub fn subgroup_sources<'a>(
+    order: u32,
+    elements: impl IntoIterator<Item = &'a Vec<u32>>,
+) -> (String, Vec<Vec<u32>>) {
+    let mut out = String::new();
+    let mut defined: Vec<Vec<u32>> = Vec::new();
+    for elements in elements {
+        if !defined.contains(elements) {
+            out.push_str(&subgroup_source(defined.len(), order, elements));
+            defined.push(elements.clone());
+        }
+    }
+    (out, defined)
+}
+
 /// A Lean file that decides the translated claim on `group`, one theorem per case, each
 /// asserting what the Weyl kernel found: the statement where the case holds, its negation
 /// where it fails. Returns the source and the names of the theorems in it.
@@ -682,17 +699,13 @@ pub fn instance_source(
     let mut out = String::from("namespace WeylInstance\n\n");
     out.push_str(&group_source(group));
     // Every distinct subgroup that occurs, defined once.
-    let mut defined: Vec<Vec<u32>> = Vec::new();
-    for case in cases {
-        for (_, elements) in &case.subgroups {
-            if defined.contains(elements) {
-                continue;
-            }
-            let i = defined.len();
-            out.push_str(&subgroup_source(i, group.order, elements));
-            defined.push(elements.clone());
-        }
-    }
+    let (definitions, defined) = subgroup_sources(
+        group.order,
+        cases
+            .iter()
+            .flat_map(|case| case.subgroups.iter().map(|(_, elements)| elements)),
+    );
+    out.push_str(&definitions);
     let mut imports = String::new();
     let orders = cases
         .iter()

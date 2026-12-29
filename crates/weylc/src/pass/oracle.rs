@@ -106,6 +106,10 @@ impl Pass for FreeFermionOraclePass {
                         series: through_order(&s.kernel, p.order),
                     }),
                     SeriesKind::Hopping { .. }
+                    | SeriesKind::StaticStructureFactor { .. }
+                    | SeriesKind::Combination { .. }
+                    | SeriesKind::InterbandHopping { .. }
+                    | SeriesKind::MatrixHopping { .. }
                     | SeriesKind::EndpointEnergy { .. }
                     | SeriesKind::DispersionPoint { .. }
                     | SeriesKind::Weight { .. }
@@ -218,6 +222,9 @@ impl Pass for FreeFermionOraclePass {
             Verdict::Pass => {
                 node.state = NodeState::Done;
                 let rec = TelemetryRecord {
+                    graph_node: None,
+                    inferred_order: None,
+                    expansion_scope: None,
                     obligations: vec![],
                     remarks: vec![],
                     schema: TELEMETRY_SCHEMA.to_string(),
@@ -944,7 +951,11 @@ impl Pass for EdOraclePass {
             None => (None, None, None),
         };
         let rec = TelemetryRecord {
-obligations:vec![],remarks:vec![],
+            graph_node: None,
+            inferred_order: None,
+            expansion_scope: None,
+            obligations: vec![],
+            remarks: vec![],
             schema: TELEMETRY_SCHEMA.to_string(),
             run_id: cx.run_id.clone(),
             node: Self::NAME.to_string(),

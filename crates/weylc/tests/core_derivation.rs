@@ -2540,3 +2540,294 @@ transform T : Bulk -> Bulk = dual
     assert!(analysis.detail.contains("bounded"), "{analysis:?}");
     assert_eq!(report.verification(), "inconclusive");
 }
+
+/// A source relation that writes a generator in mapped ones determines its image, through
+/// adjoints and chains of definitions. Without such a relation the map stays partial and is
+/// rejected as before, and a determined image must still satisfy the other relations.
+#[test]
+fn relations_determine_omitted_images() {
+    let source = |relations: &str| {
+        format!(
+            "\
+theory Src {{
+    obj H
+    gen a : H -> H
+    gen b : H -> H
+    gen c : H -> H
+{relations}
+}}
+theory Dst {{
+    obj H
+    gen x : H -> H
+    rel square : x ; x = id(H)
+}}
+realize R : Src -> Dst {{
+    obj H => H
+    gen a => x
+}}
+"
+        )
+    };
+    let messages = |relations: &str| {
+        CompileSession::from_source("determined.weyl", source(relations))
+            .check()
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+    };
+    let chain = messages(
+        "    rel adj_b : adj(b) = a ; a\n    rel def_c : c = b ; a\n    rel comm : b ; a = a ; b",
+    );
+    assert!(chain.iter().all(|m| !m.contains("C030")), "{chain:?}");
+    let undetermined = messages("    rel comm : b ; a = a ; b");
+    assert!(
+        undetermined
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("unmapped source generator(s) b")),
+        "{undetermined:?}"
+    );
+    // b = a is sent to x, so b ; b = b fails: x ; x = 1.
+    let false_law = messages("    rel def_b : b = a\n    rel idem : b ; b = b");
+    assert!(
+        false_law
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("idem")),
+        "{false_law:?}"
+    );
+}
+
+/// Unitary compositions (`u ; b = t`), nonzero scalar factors (`scale(2, c) = t`), and
+/// additive shifts (`d + u = t`) also uniquely determine omitted generator images, while
+/// non-unitary compositions and zero scalars stay undetermined, and determined images must
+/// still satisfy every other source relation.
+#[test]
+fn invertible_algebraic_relations_determine_omitted_images() {
+    let check = |src_extra: &str| -> Vec<String> {
+        let source = format!(
+            "\
+theory Src {{
+    obj H
+    gen u : H -> H unitary
+    gen a : H -> H
+    gen b : H -> H
+    gen c : H -> H
+    gen d : H -> H
+{src_extra}
+}}
+theory Dst {{
+    obj H
+    gen x : H -> H unitary
+    gen y : H -> H
+}}
+realize R : Src -> Dst {{
+    obj H => H
+    gen u => x
+    gen a => y
+}}
+"
+        );
+        CompileSession::from_source("invertible.weyl", source)
+            .check()
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
+    };
+
+    let ok = check(
+        "    rel ub : u ; b = id(H)\n    rel sc : scale(2, c) = b\n    rel sh : d + u = id(H)",
+    );
+    assert!(ok.iter().all(|m| !m.contains("C030")), "{ok:?}");
+
+    // Non-unitary composition `a ; b = id(H)` must NOT determine `b`.
+    let non_unitary = check(
+        "    rel ab : a ; b = id(H)\n    rel sc : scale(2, c) = u\n    rel sh : d + u = id(H)",
+    );
+    assert!(
+        non_unitary
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("unmapped source generator(s) b")),
+        "{non_unitary:?}"
+    );
+
+    // Zero scalar `scale(0, c) = zero(H, H)` must NOT determine `c`.
+    let zero_scalar = check(
+        "    rel ub : u ; b = id(H)\n    rel zc : scale(0, c) = zero(H, H)\n    rel sh : d + u = id(H)",
+    );
+    assert!(
+        zero_scalar
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("unmapped source generator(s) c")),
+        "{zero_scalar:?}"
+    );
+
+    // A determined image that violates another source law must still be rejected.
+    let inconsistent = check(
+        "    rel ub : u ; b = id(H)\n    rel sc : scale(2, c) = b\n    rel sh : d + u = id(H)\n    rel bad : c = b",
+    );
+    assert!(
+        inconsistent
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("bad")),
+        "{inconsistent:?}"
+    );
+
+    // Explicit involution (`a ; a = id(H)`) determines `b` from `a ; b = u`, and a
+    // full-rank simultaneous linear system (`c + d = u`, `c + scale(-1, d) = a`)
+    // uniquely solves both `c` and `d` via exact ℚ(i) RREF.
+    let linear_and_inv = "\
+theory Src {
+    obj H
+    gen u : H -> H unitary
+    gen a : H -> H
+    gen b : H -> H
+    gen c : H -> H
+    gen d : H -> H
+    rel a_inv : a ; a = id(H)
+    rel ab : a ; b = u
+    rel sum_cd : c + d = u
+    rel diff_cd : c + scale(-1, d) = a
+}
+theory Dst {
+    obj H
+    gen x : H -> H unitary
+    gen y : H -> H
+    rel y_inv : y ; y = id(H)
+}
+realize R : Src -> Dst {
+    obj H => H
+    gen u => x
+    gen a => y
+}
+";
+    let lin_diags: Vec<String> = CompileSession::from_source("linear_sys.weyl", linear_and_inv)
+        .check()
+        .diagnostics
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        lin_diags.iter().all(|m| !m.contains("C030")),
+        "{lin_diags:?}"
+    );
+
+    // A rank-deficient linear system (`c + d = u` alone) leaves `c` and `d` genuinely
+    // underdetermined and must still be rejected with C0307.
+    let rank_deficient = linear_and_inv.replace("    rel diff_cd : c + scale(-1, d) = a\n", "");
+    let rd_diags: Vec<String> = CompileSession::from_source("rank_def.weyl", rank_deficient)
+        .check()
+        .diagnostics
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        rd_diags
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("unmapped source generator(s)")),
+        "{rd_diags:?}"
+    );
+
+    // A factor cancels when a law inverts it on the side away from the unknown:
+    // `q ; p = id(K)` determines `b` from `p ; b = p ; w`, although `p ; q` is not
+    // the identity. The inverse on the other side determines nothing.
+    let one_sided = "\
+theory Src {
+    obj H
+    obj K
+    gen p : H -> K
+    gen q : K -> H
+    gen w : K -> K
+    gen b : K -> K
+    rel qp : q ; p = id(K)
+    rel pb : p ; b = p ; w
+}
+theory Dst {
+    obj H
+    obj K
+    gen i : H -> K
+    gen r : K -> H
+    gen v : K -> K
+    rel ri : r ; i = id(K)
+}
+realize R : Src -> Dst {
+    obj H => H
+    obj K => K
+    gen p => i
+    gen q => r
+    gen w => v
+}
+";
+    let diags = |source: String| -> Vec<String> {
+        CompileSession::from_source("one_sided.weyl", source)
+            .check()
+            .diagnostics
+            .into_iter()
+            .map(|d| d.message)
+            .collect()
+    };
+    let cancelled = diags(one_sided.into());
+    assert!(
+        cancelled.iter().all(|m| !m.contains("C030")),
+        "{cancelled:?}"
+    );
+    let wrong_side = diags(
+        one_sided
+            .replace("rel qp : q ; p = id(K)", "rel pq : p ; q = id(H)")
+            .replace("rel ri : r ; i = id(K)", "rel ir : i ; r = id(H)"),
+    );
+    assert!(
+        wrong_side
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("unmapped source generator(s) b")),
+        "{wrong_side:?}"
+    );
+
+    // A law that cancels a composite as a whole serves when its factors have no
+    // inverses of their own.
+    let composite = diags(
+        one_sided
+            .replace(
+                "    gen b : K -> K\n",
+                "    gen b : K -> K\n    gen s : H -> H\n",
+            )
+            .replace("rel qp : q ; p = id(K)", "rel qsp : q ; (s ; p) = id(K)")
+            .replace(
+                "rel pb : p ; b = p ; w",
+                "rel pb : (s ; p) ; b = (s ; p) ; w",
+            )
+            .replace(
+                "    gen v : K -> K\n",
+                "    gen v : K -> K\n    gen t : H -> H\n",
+            )
+            .replace("rel ri : r ; i = id(K)", "rel rti : r ; (t ; i) = id(K)")
+            .replace("    gen p => i\n", "    gen p => i\n    gen s => t\n"),
+    );
+    assert!(
+        composite.iter().all(|m| !m.contains("C030")),
+        "{composite:?}"
+    );
+
+    // Exceeding the linear collector's recursion depth must discard the equation rather than
+    // silently dropping the deep term (which would make a rank-deficient system look unique).
+    let mut deep_c = "c".to_string();
+    for _ in 0..33 {
+        deep_c = format!("scale(1, {deep_c})");
+    }
+    let deep_rank_def = linear_and_inv.replace(
+        "    rel diff_cd : c + scale(-1, d) = a\n",
+        &format!("    rel deep_dup : {deep_c} + d = u\n"),
+    );
+    let deep_diags: Vec<String> = CompileSession::from_source("deep_rank_def.weyl", deep_rank_def)
+        .check()
+        .diagnostics
+        .into_iter()
+        .map(|d| d.message)
+        .collect();
+    assert!(
+        deep_diags
+            .iter()
+            .any(|m| m.contains("C0307") && m.contains("unmapped source generator(s)")),
+        "{deep_diags:?}"
+    );
+}

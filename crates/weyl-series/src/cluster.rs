@@ -20,6 +20,7 @@
 //! steps are pruned with exact breadth-first distances. The order-`k` output is recovered
 //! from its residues modulo the primes fixed a priori by [`PriorBound`].
 
+pub mod eigen;
 mod graph;
 mod kir_eval;
 pub use kir_eval::{KirVacuum, vacuum_energy_by_kir};
@@ -35,7 +36,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 use smol_str::SmolStr;
-use weyl_canonical::{PauliWord, Phase};
+use weyl_canonical::{CRational, PauliWord, Phase};
 use weyl_group::{DeltaQRule, HamiltonianTerm};
 use weyl_num::{
     BoundInputs, NumError, PrimePlan, PriorBound, Rational, mod_inv_u64, mul_mod_u64,
@@ -114,6 +115,30 @@ impl std::error::Error for ClusterError {}
 impl From<NumError> for ClusterError {
     fn from(e: NumError) -> Self {
         Self::Num(e)
+    }
+}
+
+/// The only one-particle band, or why there is not exactly one; `name` spells a band.
+fn single_band<K: Ord, M>(
+    mut bands: BTreeMap<K, M>,
+    epsilon_0: i64,
+    roles: &ParamRoles,
+    name: impl Fn(&K) -> String,
+) -> Result<(K, M), ClusterError> {
+    match (bands.pop_first(), bands.is_empty()) {
+        (Some(band), true) => Ok(band),
+        (None, _) => Err(ClusterError::Unsupported(format!(
+            "no unperturbed term that the perturbation toggles has a single violation of energy ε₀ = {epsilon_0} for every value of {:?}; there is no one-particle band",
+            roles.integers
+        ))),
+        (Some((first, _)), false) => Err(ClusterError::Unsupported(format!(
+            "several one-particle bands of energy ε₀ ({}); the single-band formula does not apply",
+            std::iter::once(&first)
+                .chain(bands.keys())
+                .map(name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
     }
 }
 
@@ -2133,6 +2158,7 @@ pub fn integer_family(
 /// One order's exactly reconstructed matrix elements: `values[target · n_mono + monomial]`
 /// is the coefficient of that monomial in the element to that target.
 struct OrderOutput {
+    imaginary: BTreeMap<usize, Rational>,
     values: Vec<Rational>,
     stats: EvalStats,
 }
@@ -2217,7 +2243,7 @@ impl OrderPlan {
     /// value exactly. `None` when the deadline passed.
     fn run(&self, input: OrderInput<'_>) -> Result<Option<OrderOutput>, ClusterError> {
         let slots = input.targets.len();
-        self.run_sparse(input, slots)
+        self.run_sparse(input, slots, false)
     }
 
     /// [`OrderPlan::run`] for target indices that need not be dense in `0..slots`.
@@ -2225,6 +2251,7 @@ impl OrderPlan {
         &self,
         input: OrderInput<'_>,
         slots: usize,
+        complex: bool,
     ) -> Result<Option<OrderOutput>, ClusterError> {
         let OrderInput {
             dyn_,
@@ -2299,6 +2326,7 @@ impl OrderPlan {
             )?)
         };
         let n_out = slots * self.monomials.len();
+        let mut imaginary = BTreeMap::new();
         let mut values = vec![Rational::zero(); n_out];
         for (j, value) in values.iter_mut().enumerate() {
             // Most outputs are never reached; their residues are all zero.
@@ -2306,15 +2334,24 @@ impl OrderPlan {
             let im_res = &acc.im[j * np..(j + 1) * np];
             if im_res.iter().any(|&r| r != 0) {
                 let im = finish(im_res)?;
-                return Err(ClusterError::Stabilizer(format!(
-                    "an order-{k} matrix element has imaginary part {im}; the perturbation is not Hermitian"
-                )));
+                if complex {
+                    imaginary.insert(j, im);
+                } else if matches!(mode, Mode::OneParticle) {
+                    return Err(ClusterError::Unsupported(format!(
+                        "the real single-band segment method cannot represent an order-{k} hopping with imaginary part {im}"
+                    )));
+                } else {
+                    return Err(ClusterError::Stabilizer(format!(
+                        "an order-{k} vacuum matrix element has imaginary part {im}; the perturbation is not Hermitian"
+                    )));
+                }
             }
             if re_res.iter().any(|&r| r != 0) {
                 *value = finish(re_res)?;
             }
         }
         Ok(Some(OrderOutput {
+            imaginary,
             values,
             stats: acc.stats,
         }))
@@ -2537,6 +2574,18 @@ pub fn vacuum_energy_series_extending(
 /// strip or a chain the second component is zero.
 pub type Shift = [i32; 2];
 
+/// Hopping amplitudes indexed by displacement, then exponent vector.
+pub type HoppingTerms = BTreeMap<Shift, BTreeMap<Vec<u32>, Rational>>;
+
+/// Directed real-space hopping, with the two components reconstructed independently.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlochEntry {
+    pub real: HoppingTerms,
+    pub imaginary: HoppingTerms,
+}
+
+pub type BlochMatrix = Vec<Vec<BlochEntry>>;
+
 /// One-particle hopping amplitudes `t_δ = ⟨δ|H_eff|0⟩ − E_vac δ_{δ,0}` of a model on a
 /// strip, with everything needed to audit them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2544,7 +2593,15 @@ pub struct HoppingSeries {
     /// The expansion variables, in the order of the exponent vectors of `terms`.
     pub vars: Vec<SmolStr>,
     /// `terms[δ]`: the nonzero coefficients of `t_δ` by monomial.
-    pub terms: BTreeMap<Shift, BTreeMap<Vec<u32>, Rational>>,
+    pub terms: HoppingTerms,
+    /// For two equivalent vertices the diagonal entries coincide. The hopping
+    /// 0 → 1 is stored in full; 1 → 0 follows by Hermitian conjugation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_diagonal: Option<HoppingTerms>,
+    /// Full directed matrix for general blocks. Scalar and common-diagonal
+    /// two-band series keep the compact representation used by old prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<BlochMatrix>,
     /// `hops[δ][k]`: the sum of the degree-`k` coefficients of `t_δ`, for `k = 0..=reached`
     /// (with one variable, the series itself). Every displacement the orders reached can
     /// produce is present, zero or not.
@@ -2565,48 +2622,174 @@ pub struct HoppingSeries {
 }
 
 impl HoppingSeries {
-    /// The series of `ω(0) = Σ_δ t_δ`, the gap at zero momentum.
-    pub fn omega_zero(&self) -> Vec<Rational> {
-        self.omega_with_signs(|_| 1)
+    pub fn dimension(&self) -> usize {
+        self.matrix
+            .as_ref()
+            .map_or(1 + usize::from(self.off_diagonal.is_some()), Vec::len)
     }
 
-    /// The series of `ω(π) = Σ_δ (−1)^δ t_δ`, at momentum `π` in every direction.
-    pub fn omega_pi(&self) -> Vec<Rational> {
-        self.omega_with_signs(|d| if (d[0] + d[1]) % 2 == 0 { 1 } else { -1 })
+    /// Expand an old compact prefix before continuing a calculation. Even if
+    /// the first orders coincide the two diagonals may split at a later order.
+    pub fn bloch_matrix(&self) -> BlochMatrix {
+        if let Some(matrix) = &self.matrix {
+            return matrix.clone();
+        }
+        let d = self.dimension();
+        let mut m = vec![vec![BlochEntry::default(); d]; d];
+        for (a, row) in m.iter_mut().enumerate() {
+            row[a].real = self.terms.clone();
+        }
+        if let Some(b) = &self.off_diagonal {
+            m[0][1].real = b.clone();
+            m[1][0].real = b.iter().map(|(&[x, y], t)| ([-x, -y], t.clone())).collect();
+        }
+        m
     }
 
-    /// `ω(0)` by monomial.
-    pub fn omega_zero_terms(&self) -> BTreeMap<Vec<u32>, Rational> {
-        self.omega_terms_with_signs(|_| 1)
+    /// Exact branches along the equal-coupling ray at Γ or (π,π).
+    pub fn branches(&self, pi: bool) -> Result<Vec<eigen::Branch>, String> {
+        let phase = CRational::from_i64(if pi { -1 } else { 1 });
+        self.branches_at(
+            [phase.clone(), phase],
+            &vec![Rational::one(); self.vars.len()],
+        )
     }
 
-    /// `ω(π)` by monomial.
-    pub fn omega_pi_terms(&self) -> BTreeMap<Vec<u32>, Rational> {
-        self.omega_terms_with_signs(|d| if (d[0] + d[1]) % 2 == 0 { 1 } else { -1 })
+    /// Evaluate along x_i = ray_i t, with exact unit phases exp(-i k_j).
+    /// General floating-point momenta belong to numerical prediction.
+    pub fn branches_at(
+        &self,
+        phases: [CRational; 2],
+        ray: &[Rational],
+    ) -> Result<Vec<eigen::Branch>, String> {
+        if ray.len() != self.vars.len() || phases.iter().any(|p| p * &p.conj() != CRational::one())
+        {
+            return Err("expected one ray component per variable and two unit Bloch phases".into());
+        }
+        let power = |p: &CRational, n: i32| {
+            let mut z = if n < 0 { p.conj() } else { p.clone() };
+            let mut n = n.unsigned_abs();
+            let mut v = CRational::one();
+            while n > 0 {
+                if n % 2 == 1 {
+                    v = &v * &z;
+                }
+                n /= 2;
+                if n != 0 {
+                    z = &z * &z;
+                }
+            }
+            v
+        };
+        let d = self.dimension();
+        let mut h = vec![vec![vec![CRational::zero(); d]; d]; self.reached as usize + 1];
+        for (a, row) in self.bloch_matrix().iter().enumerate() {
+            for (b, entry) in row.iter().enumerate() {
+                for (unit, block) in [
+                    (CRational::one(), &entry.real),
+                    (CRational::i(), &entry.imaginary),
+                ] {
+                    for (&[x, y], terms) in block {
+                        let phase = &unit * &(&power(&phases[0], x) * &power(&phases[1], y));
+                        for (mono, v) in terms {
+                            let k = mono.iter().sum::<u32>() as usize;
+                            let factor = mono
+                                .iter()
+                                .zip(ray)
+                                .fold(v.clone(), |v, (&n, r)| (0..n).fold(v, |v, _| &v * r));
+                            h[k][a][b] = &h[k][a][b] + &phase.scale(&factor);
+                        }
+                    }
+                }
+            }
+        }
+        eigen::hermitian_branches(&h)
     }
 
-    fn omega_terms_with_signs(&self, sign: impl Fn(Shift) -> i64) -> BTreeMap<Vec<u32>, Rational> {
-        let mut out: BTreeMap<Vec<u32>, Rational> = BTreeMap::new();
-        for (&d, series) in &self.terms {
-            let s = Rational::from_i64(sign(d));
-            for (mono, c) in series {
-                let slot = out.entry(mono.clone()).or_insert_with(Rational::zero);
-                *slot = &*slot + &(c * &s);
+    /// Legacy convenience for scalar or rational outer bands.
+    /// Panics on an unresolved branch. Use [`Self::branches`] for a general
+    /// block or [`Self::try_band_terms`] for a fallible outer-band query.
+    pub fn band_terms(&self, pi: bool, upper: bool) -> BTreeMap<Vec<u32>, Rational> {
+        self.try_band_terms(pi, upper)
+            .expect("band has no rational Taylor series")
+    }
+
+    /// At Γ and (π,π) all Fourier phases are real. For the compact
+    /// representation d ± b is polynomial even with multiple variables.
+    pub fn try_band_terms(
+        &self,
+        pi: bool,
+        upper: bool,
+    ) -> Result<BTreeMap<Vec<u32>, Rational>, String> {
+        if self.matrix.is_some() {
+            if self.vars.len() != 1 {
+                return Err("specify a coupling ray with branches_at".into());
+            }
+            let bands = self.branches(pi)?;
+            let i = if upper { bands.len() - 1 } else { 0 };
+            return Ok(bands
+                .into_iter()
+                .nth(i)
+                .ok_or("empty spectrum")??
+                .into_iter()
+                .enumerate()
+                .filter(|(_, c)| !c.is_zero())
+                .map(|(i, c)| (vec![i as u32], c))
+                .collect());
+        }
+        let fourier = |hops: &HoppingTerms| {
+            let mut out = BTreeMap::new();
+            for (&[x, y], series) in hops {
+                let sign = Rational::from_i64(if pi && (x + y) % 2 != 0 { -1 } else { 1 });
+                for (mono, c) in series {
+                    let slot = out.entry(mono.clone()).or_insert_with(Rational::zero);
+                    *slot = &*slot + &(c * &sign);
+                }
+            }
+            out
+        };
+        let mut out = fourier(&self.terms);
+        if let Some(block) = &self.off_diagonal {
+            let b = fourier(block);
+            let negative = self
+                .by_order(&b)
+                .into_iter()
+                .find(|c| !c.is_zero())
+                .is_some_and(|c| c < Rational::zero());
+            let sign = Rational::from_i64(if upper == negative { -1 } else { 1 });
+            for (mono, c) in b {
+                let slot = out.entry(mono).or_insert_with(Rational::zero);
+                *slot = &*slot + &(&c * &sign);
             }
         }
         out.retain(|_, c| !c.is_zero());
+        Ok(out)
+    }
+
+    /// Sum the homogeneous coefficients at each order along the equal-coupling ray.
+    pub fn by_order(&self, terms: &BTreeMap<Vec<u32>, Rational>) -> Vec<Rational> {
+        let mut out = vec![Rational::zero(); self.reached as usize + 1];
+        for (mono, c) in terms {
+            let k = mono.iter().sum::<u32>() as usize;
+            out[k] = &out[k] + c;
+        }
         out
     }
 
-    fn omega_with_signs(&self, sign: impl Fn(Shift) -> i64) -> Vec<Rational> {
-        let mut out = vec![Rational::zero(); self.reached as usize + 1];
-        for (&d, series) in &self.hops {
-            let s = Rational::from_i64(sign(d));
-            for (k, c) in series.iter().enumerate() {
-                out[k] = &out[k] + &(c * &s);
-            }
-        }
-        out
+    pub fn omega_zero(&self) -> Vec<Rational> {
+        self.by_order(&self.omega_zero_terms())
+    }
+
+    pub fn omega_pi(&self) -> Vec<Rational> {
+        self.by_order(&self.omega_pi_terms())
+    }
+
+    pub fn omega_zero_terms(&self) -> BTreeMap<Vec<u32>, Rational> {
+        self.band_terms(false, false)
+    }
+
+    pub fn omega_pi_terms(&self) -> BTreeMap<Vec<u32>, Rational> {
+        self.band_terms(true, false)
     }
 }
 
@@ -2798,6 +2981,8 @@ impl HoppingSum {
             vars: roles.vars.clone(),
             terms: self.terms,
             hops: self.hops,
+            off_diagonal: None,
+            matrix: None,
             band,
             band_row,
             strip,
@@ -2882,7 +3067,12 @@ pub fn one_particle_series_extending(
         ));
     }
     let max_order = max_order.min(vacuum.reached);
-    if lattice.topology != Topology::Cylinder {
+    if lattice.topology != Topology::Cylinder
+        || (lattice.chain
+            && prefix
+                .as_ref()
+                .is_some_and(|h| h.matrix.is_some() || h.off_diagonal.is_some()))
+    {
         return graph::hopping(sir, lattice, roles, max_order, tables, vacuum, opts, prefix);
     }
     one_particle_impl(
@@ -3138,25 +3328,17 @@ fn one_particle_impl(
     // A band is one the perturbation moves; inert single violations are not particles.
     let all_ops: Vec<usize> = (0..dyn_.ops.len()).collect();
     bands.retain(|_, members| members.iter().any(|(_, t, _)| touched_by(&all_ops, *t)));
-    let ((band, band_row), mut members) = match bands.len() {
-        1 => bands.into_iter().next().expect("one band"),
-        0 => {
-            return Err(ClusterError::Unsupported(format!(
-                "no unperturbed term that the perturbation toggles has a single violation of energy ε₀ = {} for every value of {:?}; there is no one-particle band",
-                dyn_.epsilon_0, roles.integers
-            )));
-        }
-        _ => {
-            return Err(ClusterError::Unsupported(format!(
-                "several one-particle bands of energy ε₀ ({}); the single-band formula does not apply",
-                bands
-                    .keys()
-                    .map(|(n, r)| format!("`{n}` in row {r}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-    };
+    // The segment kernel stores only one band. Dispatch before building any order.
+    if lattice.chain
+        && bands.len() > 1
+        && let Some(vacuum) = vacuum
+    {
+        return graph::hopping(sir, lattice, roles, max_order, tables, vacuum, opts, prefix)
+            .map(|series| (series, extra));
+    }
+    let ((band, band_row), mut members) = single_band(bands, dyn_.epsilon_0, roles, |(n, r)| {
+        format!("`{n}` in row {r}")
+    })?;
     members.sort_by_key(|(cell, _, _)| *cell);
     if members.len() != lc as usize
         || members
@@ -3213,7 +3395,10 @@ fn one_particle_impl(
         // `Σ_p [⟨p+δ|H_eff|p⟩ − δ_{δ,0} E_vac]` on the operators anchored in `0..cells`.
         // With `flagged`, only sequences that use a cell-0 operator count: the difference
         // between this segment and the one a cell shorter.
-        let segment = |cells: i32, flagged: bool| -> Result<Option<SegmentOrder>, ClusterError> {
+        let mut complex_hop = false;
+        let mut segment = |cells: i32,
+                           flagged: bool|
+         -> Result<Option<SegmentOrder>, ClusterError> {
             let mut work = EvalStats {
                 segments: 1,
                 ..EvalStats::default()
@@ -3322,11 +3507,13 @@ fn one_particle_impl(
                     deadline,
                 },
                 slots,
+                lattice.chain && linked,
             )?
             else {
                 return Ok(None);
             };
             work.absorb(&out.stats);
+            complex_hop |= !out.imaginary.is_empty();
             // Σ_p of the reduced amplitudes, by displacement and monomial.
             let mut hops: BTreeMap<(i32, usize), Rational> = BTreeMap::new();
             for (j, v) in out.values.iter().enumerate() {
@@ -3381,6 +3568,23 @@ fn one_particle_impl(
             sum.log.stats.absorb(&part.stats);
             part
         };
+        // Individual operators can carry phases even when every hop is real.
+        // On the first complex amplitude, resume from the last complete real
+        // order. The graph checks both conjugate directions and the vacuum.
+        if complex_hop && let Some(vacuum) = vacuum {
+            let old = sum.finish(&prep, roles, size, max_order, (band, band_row))?;
+            return graph::hopping(
+                sir,
+                lattice,
+                roles,
+                max_order,
+                tables,
+                vacuum,
+                opts,
+                Some(old),
+            )
+            .map(|series| (series, extra));
+        }
         let per_cell = part.vacuum;
         let order_k = part.hops;
         for (mono, value) in plan.monomials.iter().zip(&per_cell) {

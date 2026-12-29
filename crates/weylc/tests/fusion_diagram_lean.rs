@@ -103,6 +103,52 @@ theory Ising {
 }
 
 #[test]
+fn fusion_unit_wires_are_empty_in_rust_and_lean() {
+    let source = "
+theory Ising {
+    carrier fusion(Ising)
+    obj 1, sigma, psi
+    gen p : psi * psi -> I
+    rel leftUnit : id(I) * id(psi) = id(psi)
+    rel rightUnit : id(psi) * id(I) = id(psi)
+    rel cap : (id(sigma) * adj(p)) ; (id(sigma) * p) = id(sigma)
+    rel scalar : scale(2, id(I)) * id(psi) = scale(2, id(psi))
+}
+";
+    let session = CompileSession::from_source("unit.weyl", source);
+    let offline = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    assert_eq!(offline.fusion_laws_lean.as_ref().unwrap().open.len(), 4);
+    let exported = weylc::model_data::lean(&session.check()).unwrap();
+    assert_eq!(exported.matches("theorem fusionDiagramStep_1").count(), 4);
+
+    // Erasing a unit wire must leave its scalar coefficient intact.
+    let wrong = CompileSession::from_source(
+        "wrong.weyl",
+        source.replace("= scale(2, id(psi))", "= id(psi)"),
+    );
+    let diagnostics = wrong.check().diagnostics;
+    let rendered = wrong.render_diagnostics(&diagnostics);
+    assert!(
+        rendered.contains("scalar") && rendered.contains("refuted"),
+        "{rendered}"
+    );
+
+    if let Some(reason) = LeanProject::discover().unavailable() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let checked = offline.checked_by_lean().unwrap();
+    assert_eq!(
+        checked.verification(),
+        "pass",
+        "{:?}",
+        checked.fusion_laws_lean
+    );
+}
+
+#[test]
 fn symbolic_fusion_hypothesis_stays_open() {
     let session = CompileSession::from_source(
         "symbolic.weyl",

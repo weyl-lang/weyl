@@ -21,7 +21,7 @@ Core metatheory of `λ_Weyl` (DESIGN.md Appendix C.7):
    and cannot be laundered through `none` in strict addition.
 3. Pauli bicharacter `T-Mul` Hermiticity soundness (`herm_product`).
 
-Zero `sorry`, zero `native_decide`, zero external axioms beyond Lean's standard kernel.
+All proofs use only Lean's standard kernel and foundational axioms.
 -/
 
 namespace WeylLib.Metatheory

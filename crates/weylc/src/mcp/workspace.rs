@@ -300,7 +300,13 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
             compiler.data_files = bundle_data_files(&data_files)?;
             let (_, graph) = match compiler.lower_sir() {
                 Ok(lowered) => lowered,
-                Err(errors) => return Ok(result_document("standalone", &Err(errors))),
+                Err(errors) => {
+                    return Ok(result_document(
+                        "standalone",
+                        &Err(errors),
+                        ResultFormat::V2,
+                    ));
+                }
             };
             for name in targets.iter().chain(overrides.keys()) {
                 if !graph.nodes.iter().any(|(_, n)| {
@@ -311,7 +317,7 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
             }
             let result =
                 compiler.run_targets("standalone", &overrides, budget, None, &targets, None);
-            let mut doc = result_document("standalone", &result);
+            let mut doc = result_document("standalone", &result, ResultFormat::V2);
             if let Ok(report) = result {
                 let obligations: Vec<_> = report
                     .telemetry
@@ -322,9 +328,6 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
                     doc["obligations"] = json!(obligations);
                 }
                 doc["telemetry"] = json!(report.telemetry);
-                if !report.effective.is_empty() {
-                    doc["effective"] = json!(report.effective);
-                }
             }
             Ok(doc)
         }

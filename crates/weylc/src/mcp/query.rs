@@ -113,17 +113,21 @@ impl McpSession {
         })
     }
     fn preview(&self, node: &str, params: Value) -> Result<Value> {
-        let scheduler = HeuristicScheduler::new();
-        scheduler
-            .validate_step(node, &params)
-            .map_err(anyhow::Error::msg)?;
-        let mut merged = self
+        let mut candidates = self
             .base_graph
             .nodes
             .iter()
-            .find(|(_, n)| n.pass == node)
-            .map(|(_, n)| n.params.clone())
-            .unwrap_or(json!({}));
+            .filter(|(_, n)| n.label == node || n.pass == node);
+        let (_, selected) = candidates.next().context("unknown preview node")?;
+        ensure!(
+            candidates.next().is_none(),
+            "ambiguous node `{node}`; specify a unique graph label"
+        );
+        let pass = selected.pass.as_str();
+        HeuristicScheduler::new()
+            .validate_step(pass, &params)
+            .map_err(anyhow::Error::msg)?;
+        let mut merged = selected.params.clone();
         if let Some(o) = merged.as_object_mut() {
             o.extend(
                 params
@@ -132,49 +136,100 @@ impl McpSession {
                     .clone(),
             )
         }
-        match node {
+        match pass {
+            "pcut.double" | "oracle.double" | "series.dlog_pade" => Ok(merged),
+            "sw.expand" | "pcut.operator" => {
+                let declared = selected.params["order"]
+                    .as_u64()
+                    .context("missing expansion order")?;
+                let order = merged["order"]
+                    .as_u64()
+                    .unwrap_or(declared)
+                    .max(1)
+                    .min(declared);
+                Ok(
+                    json!({"order":order, "declared_order":declared, "modes":selected.params["modes"], "max_terms":merged["max_terms"]}),
+                )
+            }
+            "series.combine" => {
+                let inputs = selected.params["inputs"]
+                    .as_object()
+                    .context("missing series inputs")?;
+                Ok(json!({"input_count":inputs.len(), "inputs":inputs.keys().collect::<Vec<_>>()}))
+            }
             "cluster.eval" => {
-                ensure!(
-                    self.base_graph.nodes.iter().any(|(_, n)| n.pass == node),
-                    "no cluster node"
-                );
                 let p: crate::pass::ClusterEvalParams = serde_json::from_value(merged)?;
-                let declared = self
-                    .base_graph
-                    .nodes
-                    .iter()
-                    .find(|(_, n)| n.pass == node)
-                    .and_then(|(_, n)| n.out_err.trunc.total_order())
-                    .and_then(|n| n.checked_sub(1));
-                if let (Some(req), Some(max)) = (p.order, declared) {
-                    ensure!(req <= max, "requested order exceeds declared order {max}");
-                }
-                let order = p
-                    .order
-                    .or(declared)
-                    .or(p.order_limit)
-                    .context("specify cluster order")?
-                    .min(p.order_limit.unwrap_or(u32::MAX));
+                let &(declared, alternate) = self
+                    .cluster_orders
+                    .get(selected.label.as_str())
+                    .context("missing total-order declaration")?;
+                let limit = p.order_limit.unwrap_or(u32::MAX);
+                let requested = p.order.unwrap_or(declared);
+                ensure!(
+                    requested <= declared,
+                    "requested order exceeds declared order {declared}"
+                );
+                let order = requested.min(limit);
+                let alt_order = if let Some(max) = alternate {
+                    let requested = p.alt_order.unwrap_or(max);
+                    ensure!(
+                        requested <= max,
+                        "requested alternate order exceeds declared alternate order {max}"
+                    );
+                    Some(requested.min(limit))
+                } else {
+                    None
+                };
+                let peak = order.max(alt_order.unwrap_or(0));
                 ensure!(
                     order > 0 && p.threads != Some(0) && p.mem_gb != Some(0),
                     "positive order, memory and thread count required"
                 );
-                let sites = self
-                    .sir
+                // Only the first expansion uses the session's (possibly rewritten) SIR.
+                let primary = self
+                    .base_graph
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| {
+                        matches!(
+                            n.pass.as_str(),
+                            "cluster.eval" | "sw.expand" | "pcut.operator"
+                        )
+                    })
+                    .is_some_and(|(_, n)| n.label == selected.label);
+                let other;
+                let sir = if primary {
+                    &self.sir
+                } else {
+                    let name = selected.label.clone();
+                    let source = self.source.clone();
+                    let file = self.source_name.clone();
+                    other = self.bounded(move || {
+                        let checked = CompileSession::from_source(file, source).check();
+                        Ok(weyl_hir::lower_sir_for_expand(&checked.hir, &name))
+                    })?;
+                    &other
+                };
+                let sites = sir
                     .terms
                     .iter()
                     .map(|t| t.local.factors.len())
                     .max()
                     .unwrap_or(0);
-                Ok(
-                    json!({"order":order,"templates":self.sir.terms.len(),"cluster_sites_upper_bound":sites.saturating_mul(order as usize),"word_upper_bound":(self.sir.terms.len() as u64).saturating_pow(order)}),
-                )
+                let mut estimate = json!({
+                    "order": order,
+                    "declared_order": declared,
+                    "templates": sir.terms.len(),
+                    "cluster_sites_upper_bound": sites.saturating_mul(peak as usize),
+                    "word_upper_bound": (sir.terms.len() as u64).saturating_pow(peak),
+                });
+                if let Some(alt) = alt_order {
+                    estimate["alt_order"] = json!(alt);
+                    estimate["declared_alt_order"] = json!(alternate);
+                }
+                Ok(estimate)
             }
             "oracle.ed" => {
-                ensure!(
-                    self.base_graph.nodes.iter().any(|(_, n)| n.pass == node),
-                    "no ED node"
-                );
                 let p: crate::pass::EdOracleParams = serde_json::from_value(merged)?;
                 let l = p.size_l.context("missing size_l")?;
                 let w = p.height_w.context("missing height_w")?;
@@ -199,5 +254,71 @@ impl McpSession {
             }
             _ => anyhow::bail!("unsupported preview"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_checks_both_orders_before_applying_the_limit() {
+        let source = include_str!("../../../../examples/toric_boundary.weyl");
+        let session = McpSession::new("toric.weyl", source, SessionBudget::default()).unwrap();
+        let plan = session
+            .preview("H_eff", json!({"order": 2, "order_limit": 4}))
+            .unwrap();
+        assert_eq!(plan["order"], 2);
+        assert_eq!(plan["alt_order"], 4);
+        assert_eq!(plan["declared_alt_order"], 10);
+        let primary = session
+            .preview("cluster.eval", json!({"order": 4, "alt_order": 0}))
+            .unwrap();
+        assert_eq!(plan["word_upper_bound"], primary["word_upper_bound"]);
+        assert_eq!(
+            plan["cluster_sites_upper_bound"],
+            primary["cluster_sites_upper_bound"]
+        );
+        assert!(
+            session
+                .preview("H_eff", json!({"alt_order": 11, "order_limit": 4}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn preview_uses_the_selected_operator_order() {
+        let source = include_str!("../../../../examples/chained_operator.weyl");
+        let session = McpSession::new("chain.weyl", source, SessionBudget::default()).unwrap();
+        for (label, pass) in [("First", "sw.expand"), ("Second", "pcut.operator")] {
+            assert_eq!(
+                session.preview(label, json!({})).unwrap()["declared_order"],
+                2
+            );
+            assert_eq!(
+                session.preview(pass, json!({"order": 1})).unwrap()["order"],
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn preview_resolves_graph_labels_and_rejects_ambiguous_methods() {
+        let source = include_str!("../../../../examples/combined_series.weyl")
+            .split_once("given D")
+            .unwrap()
+            .0
+            .replace("SW of", "pCUT of");
+        let session = McpSession::new("preview.weyl", &source, SessionBudget::default()).unwrap();
+        assert!(
+            session
+                .preview("cluster.eval", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        assert_eq!(session.preview("First", json!({})).unwrap()["order"], 4);
+        assert_eq!(session.preview("Other", json!({})).unwrap()["order"], 5);
+        assert_eq!(session.preview("Sum", json!({})).unwrap()["input_count"], 2);
     }
 }

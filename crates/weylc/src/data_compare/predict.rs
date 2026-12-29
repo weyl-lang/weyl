@@ -1,3 +1,4 @@
+use super::bloch::Bloch;
 use super::*;
 
 /// The terms of a polynomial as `(exponents, coefficient)`.
@@ -6,8 +7,12 @@ pub(super) type Terms = Vec<(Vec<u32>, f64)>;
 /// A prediction as a function of a row: its value and its theory diagnostic.
 #[derive(Clone)]
 pub(super) enum Prediction {
+    SpinWave(spin_wave::SpinWave),
     /// A polynomial in `vars`, as `(exponents, coefficient)`.
-    Series { vars: Vec<String>, terms: Terms },
+    Series {
+        vars: Vec<String>,
+        terms: Terms,
+    },
     /// `t_0 + 2 Σ_δ (Re t_δ cos k·δ + Im t_δ sin k·δ)` with each `t_δ` a polynomial in
     /// `vars`: the sum runs over one displacement of each pair `±δ`, and `t_{−δ}` is the
     /// conjugate of `t_δ`. A displacement counts cells along the two translations of the
@@ -15,11 +20,15 @@ pub(super) enum Prediction {
     Fourier {
         vars: Vec<String>,
         harmonics: Vec<Harmonic>,
+        /// Dimension and zero-based energy rank of the requested eigenvalue at k.
+        dim: usize,
+        band: usize,
         /// Whether a particle also moves across rows, so that the momentum has two
         /// components.
         planar: bool,
     },
     Number {
+        extrapolated: bool,
         value: f64,
         spread: f64,
         /// When `Some(r)`, `r` is a deterministic certified error radius (`value ± r`)
@@ -68,6 +77,9 @@ pub(super) fn monomial(exponents: &[u32], point: &[f64]) -> f64 {
 /// One amplitude of a [`Prediction::Fourier`].
 #[derive(Debug, Clone)]
 pub(super) struct Harmonic {
+    /// None is a scalar or a common diagonal with ±δ paired. Explicit
+    /// entries carry directed Fourier coefficients, with no factor of two.
+    pub(super) basis: Option<[usize; 2]>,
     pub(super) delta: [i32; 2],
     pub(super) imaginary: bool,
     pub(super) terms: Terms,
@@ -77,7 +89,11 @@ impl Harmonic {
     /// The factor of the amplitude at momentum `k`.
     pub(super) fn factor(&self, k: [f64; 2]) -> f64 {
         let phase = k[0] * f64::from(self.delta[0]) + k[1] * f64::from(self.delta[1]);
-        let both = if self.delta == [0, 0] { 1.0 } else { 2.0 };
+        let both = if self.basis.is_some() || self.delta == [0, 0] {
+            1.0
+        } else {
+            2.0
+        };
         both * if self.imaginary {
             phase.sin()
         } else {
@@ -90,6 +106,7 @@ impl Prediction {
     pub(super) fn vars(&self) -> &[String] {
         match self {
             Self::Series { vars, .. } | Self::Fourier { vars, .. } => vars,
+            Self::SpinWave(w) => &w.vars,
             Self::Number { .. } => &[],
         }
     }
@@ -102,6 +119,7 @@ impl Prediction {
                 .flat_map(|h| h.terms.iter().map(|(e, _)| degree(e)))
                 .max()
                 .unwrap_or(0),
+            Self::SpinWave(w) => w.coefficients.len().saturating_sub(1) as u32,
             Self::Number { .. } => 0,
         }
     }
@@ -114,6 +132,7 @@ impl Prediction {
                     h.terms.retain(|(e, _)| degree(e) <= order);
                 }
             }
+            Self::SpinWave(w) => w.coefficients.truncate(order as usize + 1),
             Self::Number { .. } => {}
         }
     }
@@ -131,13 +150,45 @@ impl Prediction {
                 let (all, last) = sum(terms);
                 (all, last.abs())
             }
-            Self::Fourier { harmonics, .. } => {
-                let (all, last) = harmonics.iter().fold((0.0, 0.0), |(all, last), h| {
-                    let factor = h.factor(k);
+            Self::Fourier {
+                harmonics,
+                dim,
+                band,
+                ..
+            } => {
+                if *dim == 1 {
+                    let (mut value, mut last) = (0.0, 0.0_f64);
+                    for h in harmonics {
+                        let (a, l) = sum(&h.terms);
+                        let factor = h.factor(k);
+                        value += factor * a;
+                        last += factor * l;
+                    }
+                    return (value, last.abs());
+                }
+                let (mut all, mut previous) = (Bloch::new(*dim), Bloch::new(*dim));
+                for h in harmonics {
                     let (a, l) = sum(&h.terms);
-                    (all + factor * a, last + factor * l)
-                });
-                (all, last.abs())
+                    all.add(h, k, a);
+                    previous.add(h, k, a - l);
+                }
+                // Comparing the same ordered eigenvalue before and after the
+                // last order includes changes of eigenvector and level crossings.
+                let (energy, residual) = all.energy(*band);
+                let (before, prior_residual) = previous.energy(*band);
+                (energy, (energy - before).abs() + residual + prior_residual)
+            }
+            Self::SpinWave(w) => {
+                let Some((v, _)) = w.evaluate(point, k, w.coefficients.len()) else {
+                    return (f64::INFINITY, 0.);
+                };
+                let diagnostic = if top == 0 {
+                    0.
+                } else {
+                    w.evaluate(point, k, top as usize)
+                        .map_or(f64::INFINITY, |(prev, _)| (v - prev).abs())
+                };
+                (v, diagnostic)
             }
             Self::Number { value, spread, .. } => (*value, *spread),
         }
@@ -158,15 +209,61 @@ impl Prediction {
         };
         match self {
             Self::Series { terms, .. } => sum(terms),
-            Self::Fourier { harmonics, .. } => {
-                harmonics.iter().map(|h| h.factor(k) * sum(&h.terms)).sum()
+            Self::Fourier {
+                harmonics,
+                dim,
+                band,
+                ..
+            } => {
+                if *dim == 1 {
+                    return harmonics.iter().map(|h| h.factor(k) * sum(&h.terms)).sum();
+                }
+                let (mut value, mut derivative) = (Bloch::new(*dim), Bloch::new(*dim));
+                for h in harmonics {
+                    derivative.add(h, k, sum(&h.terms));
+                    let c = h.terms.iter().map(|(e, c)| c * monomial(e, point)).sum();
+                    value.add(h, k, c);
+                }
+                value.slope(derivative, *band)
             }
+            Self::SpinWave(w) => w
+                .evaluate(point, k, w.coefficients.len())
+                .map_or(0., |(_, d)| d[var]),
             Self::Number { .. } => 0.0,
         }
     }
 }
 
+/// Dotted report names and single-identifier spellings for compare statements.
+/// A literal dispersion name takes precedence over any inferred suffix.
+fn band_target<'a>(cx: &PassCx, target: &'a str) -> (&'a str, Option<usize>) {
+    if cx.series.iter().any(|s| match &s.kind {
+        SeriesKind::Hopping { dispersion, .. }
+        | SeriesKind::MatrixHopping { dispersion, .. }
+        | SeriesKind::InterbandHopping { dispersion, .. } => dispersion == target,
+        SeriesKind::Weight { weight, .. } => weight == target,
+        _ => false,
+    }) {
+        return (target, Some(0));
+    }
+    weyl_hir::query::band_selector(target).unwrap_or((target, Some(0)))
+}
+
 pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err), String> {
+    if let Some(w) = cx.spin_waves.get(target) {
+        return Ok((
+            Prediction::SpinWave(spin_wave::SpinWave {
+                vars: w.vars.clone(),
+                z: w.z.to_f64(),
+                coefficients: w
+                    .coefficients
+                    .iter()
+                    .map(|row| std::array::from_fn(|i| row[i].to_f64()))
+                    .collect(),
+            }),
+            w.error(),
+        ));
+    }
     let named: Vec<_> = cx
         .series
         .iter()
@@ -180,6 +277,19 @@ pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err),
             kernel_err(&series.kernel),
         ));
     }
+    if let Some(value) = cx.observables.get(target)
+        && let Some(err) = cx.mapping_errors.get(target)
+    {
+        return Ok((
+            Prediction::Number {
+                value: value.to_f64(),
+                extrapolated: false,
+                spread: 0.,
+                bound: None,
+            },
+            err.clone(),
+        ));
+    }
     if named.len() > 1 {
         return Err(format!(
             "`{target}` names {} series, one for each value of a fixed parameter",
@@ -190,6 +300,7 @@ pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err),
         return Ok((
             Prediction::Number {
                 value: estimate.value,
+                extrapolated: estimate.extrapolated(),
                 spread: estimate.spread,
                 bound: estimate.certified_bound.as_ref().map(|b| b.bound),
             },
@@ -198,24 +309,59 @@ pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err),
     }
     let mut vars: Vec<String> = Vec::new();
     let mut harmonics = Vec::new();
+    let (base, requested) = band_target(cx, target);
+    let mut dimension = None;
+    let mut fixed = None;
     let mut err = Err::exact();
     for series in cx.series.iter().filter(|s| s.slice.is_none()) {
-        let (delta, row, imaginary) = match &series.kind {
+        let (delta, row, imaginary, basis, size) = match &series.kind {
+            SeriesKind::MatrixHopping {
+                dispersion,
+                delta,
+                basis,
+                dim,
+                imaginary,
+            } if dispersion == base => {
+                if basis.iter().any(|i| i >= dim) {
+                    return Err(format!(
+                        "invalid basis {basis:?} for {dim} bands of `{base}`"
+                    ));
+                }
+                (delta[0], delta[1], *imaginary, Some(*basis), Some(*dim))
+            }
+            SeriesKind::InterbandHopping { dispersion, delta } if dispersion == base => {
+                (delta[0], delta[1], false, Some([0, 1]), Some(2))
+            }
             SeriesKind::Hopping {
                 dispersion,
                 delta,
                 row,
                 imaginary,
-            } if dispersion == target => (*delta, *row, *imaginary),
+            } if dispersion == base => (*delta, *row, *imaginary, None, None),
             SeriesKind::Weight {
                 weight,
                 delta,
                 row,
                 imaginary,
-            } if weight == target => (*delta, *row, *imaginary),
+            } if weight == target => (*delta, *row, *imaginary, None, None),
             _ => continue,
         };
-        if !crate::pass::forward(&[delta, row]) {
+        if fixed
+            .replace(&series.fixed)
+            .is_some_and(|old| old != &series.fixed)
+        {
+            return Err(format!(
+                "`{target}` names multiple hopping tables for different fixed parameters"
+            ));
+        }
+        if let Some(d) = size
+            && dimension.replace(d).is_some_and(|old| old != d)
+        {
+            return Err(format!(
+                "inconsistent dimensions for the Bloch matrix of `{base}`"
+            ));
+        }
+        if basis.is_none() && !crate::pass::forward(&[delta, row]) {
             return Err(format!(
                 "`{target}` is not a real function of the momentum: its coefficients at opposite displacements are not conjugate"
             ));
@@ -231,6 +377,7 @@ pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err),
         }
         err = err.join(&kernel_err(&series.kernel));
         harmonics.push(Harmonic {
+            basis,
             delta: [delta, row],
             imaginary,
             terms,
@@ -241,12 +388,21 @@ pub(super) fn prediction(cx: &PassCx, target: &str) -> Result<(Prediction, Err),
             "the run produced no series, dispersion, weight or estimate named `{target}`"
         ));
     }
+    let dim = dimension.unwrap_or(1);
+    let band = requested.unwrap_or(dim - 1);
+    if band >= dim {
+        return Err(format!(
+            "band index {band} out of range for {dim} bands of `{base}`"
+        ));
+    }
     let planar = harmonics.iter().any(|h| h.delta[1] != 0);
     Ok((
         Prediction::Fourier {
             vars,
             harmonics,
             planar,
+            dim,
+            band,
         },
         err,
     ))
@@ -436,14 +592,7 @@ pub(super) fn correlated(cx: &PassCx, file: &str, rows: usize) -> Result<Correla
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ColumnDim {
-    Angle,
-    Energy,
-    EnergyPerCell,
-    Dimensionless,
-}
-
+pub(super) use weyl_types::QuantityDim as ColumnDim;
 pub(super) fn angular_scale(unit: &str) -> Option<f64> {
     match unit {
         "rad" => Some(1.),
@@ -453,29 +602,7 @@ pub(super) fn angular_scale(unit: &str) -> Option<f64> {
     }
 }
 
-fn energy_scale_ev(unit: &str) -> Option<(f64, bool)> {
-    let (base, per_cell) = if let Some(b) = unit
-        .strip_suffix("/atom")
-        .or_else(|| unit.strip_suffix("/site"))
-        .or_else(|| unit.strip_suffix("/cell"))
-    {
-        (b, true)
-    } else {
-        (unit, false)
-    };
-    let ev = match base {
-        "eV" => 1.0,
-        "meV" => 1e-3,
-        "μeV" | "µeV" | "ueV" => 1e-6,
-        "K" => 8.617_333_262e-5,
-        "THz" => 4.135_667_696e-3,
-        "GHz" => 4.135_667_696e-6,
-        "cm⁻¹" | "cm^-1" => 1.239_841_984e-4,
-        _ => return None,
-    };
-    Some((ev, per_cell))
-}
-
+use weyl_types::energy_scale_ev;
 pub(super) fn unit_dim(unit: &str) -> Option<ColumnDim> {
     if angular_scale(unit).is_some() {
         return Some(ColumnDim::Angle);
@@ -491,20 +618,20 @@ pub(super) fn unit_dim(unit: &str) -> Option<ColumnDim> {
 
 /// Infer the expected physical dimension of a target observable from its series kind.
 pub(super) fn target_dim(cx: &PassCx, target: &str) -> Option<ColumnDim> {
+    let (base, _) = band_target(cx, target);
+    if let Some(&dim) = weyl_hir::query::observable_dimensions(&cx.hir).get(base) {
+        return Some(dim);
+    }
     for s in cx.series.iter().filter(|s| s.slice.is_none()) {
         if s.name == target {
-            return Some(match &s.kind {
-                SeriesKind::VacuumDensity { .. } => ColumnDim::EnergyPerCell,
-                SeriesKind::EndpointEnergy { .. }
-                | SeriesKind::DispersionPoint { .. }
-                | SeriesKind::Hopping { .. } => ColumnDim::Energy,
-                SeriesKind::Weight { .. } | SeriesKind::WeightPoint { .. } => {
-                    ColumnDim::Dimensionless
-                }
-            });
+            return Some(s.kind.dimension());
         }
         match &s.kind {
-            SeriesKind::Hopping { dispersion, .. } if dispersion == target => {
+            SeriesKind::Hopping { dispersion, .. }
+            | SeriesKind::InterbandHopping { dispersion, .. }
+            | SeriesKind::MatrixHopping { dispersion, .. }
+                if dispersion == base =>
+            {
                 return Some(ColumnDim::Energy);
             }
             SeriesKind::Weight { weight, .. } if weight == target => {
@@ -535,18 +662,16 @@ pub(super) fn column_scale(name: &str, unit: &str, units: &[String]) -> Result<f
 }
 
 pub(super) fn check_column_dim(cx: &PassCx, target: &str, p: &Params) -> Result<(), Undecided> {
-    let Some(expected) = target_dim(cx, target) else {
-        return Ok(());
-    };
     let Some(col) = p.columns.iter().find(|c| c.name == p.column) else {
         return Ok(());
     };
     let Some(unit) = col.unit.as_deref() else {
         return Ok(());
     };
-    let Some(actual) = unit_dim(unit) else {
-        return Ok(());
-    };
+    let actual =
+        unit_dim(unit).ok_or_else(|| unsupported(format!("E0510: unsupported unit `{unit}`")))?;
+    let expected = target_dim(cx, target)
+        .ok_or_else(|| unsupported(format!("E0510: unknown physical dimension of `{target}`")))?;
     let compatible = matches!(
         (expected, actual),
         (ColumnDim::Energy, ColumnDim::Energy)
@@ -559,7 +684,7 @@ pub(super) fn check_column_dim(cx: &PassCx, target: &str, p: &Params) -> Result<
     );
     if !compatible {
         return Err(unsupported(format!(
-            "column `{}` of `{}` has unit `{unit}`, which does not match the dimension of `{target}`",
+            "E0510: column `{}` of `{}` has unit `{unit}`, which does not match the dimension of `{target}`",
             p.column, p.dataset
         )));
     }
@@ -754,7 +879,7 @@ pub(super) fn bind<'a>(
     };
     let momentum = match prediction {
         Prediction::Fourier { planar: false, .. } => Momentum::Line(component("k")?),
-        Prediction::Fourier { planar: true, .. } => {
+        Prediction::SpinWave(_) | Prediction::Fourier { planar: true, .. } => {
             Momentum::Plane(component("kx")?, component("ky")?)
         }
         _ => Momentum::None,
@@ -823,6 +948,7 @@ pub(super) struct Residuals {
     pub(super) spread: f64,
     pub(super) largest_uncertainty: f64,
     pub(super) largest_diagnostic: f64,
+    pub(super) largest_residual: f64,
     /// For each estimated parameter, the largest change of the prediction over the rows
     /// when the parameter moves by its standard error.
     pub(super) contributions: Vec<f64>,
@@ -850,6 +976,67 @@ impl Bound<'_> {
         }
     }
 
+    /// The fit is whitened in model units. Publish predictions and error
+    /// radii in the original column units, retaining the model-unit statistics.
+    pub(super) fn measured_rows(
+        &self,
+        p: &Params,
+        prediction: &Prediction,
+        x: &[f64],
+        radius: Option<f64>,
+    ) -> Result<Vec<MeasuredRow>, Undecided> {
+        let Some(unit) = p
+            .columns
+            .iter()
+            .find(|c| c.name == p.column)
+            .and_then(|c| c.unit.as_ref())
+        else {
+            return Ok(vec![]);
+        };
+        let scale = column_scale(&p.column, unit, &p.units)?.recip();
+        let radius = match prediction {
+            Prediction::Number { bound, .. } => *bound,
+            _ => radius,
+        };
+        self.rows
+            .iter()
+            .map(|row| {
+                let point = self.point(row, x);
+                let k = self.k(row);
+                let (v, d) = prediction.eval(&point, k, prediction.top());
+                let mut changes = vec![0.; self.given.len()];
+                let mut diagnostic = if radius.is_some() { 0. } else { d };
+                for ((var, _, shift), mix) in self.given.iter().zip(&self.mixing) {
+                    let slope = prediction.slope(&point, k, *var);
+                    diagnostic = diagnostic.hypot(slope * shift);
+                    for (change, factor) in changes.iter_mut().zip(mix) {
+                        *change += slope * factor;
+                    }
+                }
+                let sigma = changes.iter().fold(0f64, |s, c| s.hypot(*c));
+                let result = MeasuredRow {
+                    value: v * scale,
+                    input_sigma: sigma * scale,
+                    data_sigma: row[self.uncertainty] * scale,
+                    diagnostic: diagnostic * scale,
+                    bound: radius.map(|r| r * scale),
+                };
+                if ![
+                    result.value,
+                    result.input_sigma,
+                    result.data_sigma,
+                    result.diagnostic,
+                    result.bound.unwrap_or_default(),
+                ]
+                .iter()
+                .all(|v| v.is_finite())
+                {
+                    return Err(unsupported("nonfinite unit conversion".into()));
+                }
+                Ok(result)
+            })
+            .collect()
+    }
     pub(super) fn residuals(
         &self,
         prediction: &Prediction,
@@ -868,11 +1055,13 @@ impl Bound<'_> {
             let mut pulls_raw = Vec::with_capacity(self.rows.len());
             let mut inv_sigma = Vec::with_capacity(self.rows.len());
             let mut largest_uncertainty = 0.0_f64;
+            let mut largest_residual = 0.0_f64;
             let mut worst_row = 0usize;
             let mut worst_pull = 0.0_f64;
             for (index, row) in self.rows.iter().enumerate() {
                 let sigma = row[self.uncertainty];
-                let pull = (row[self.measured] - value) / sigma;
+                let residual = row[self.measured] - value;
+                let pull = residual / sigma;
                 if !pull.is_finite() {
                     return Err((
                         InconclusiveCause::Arithmetic,
@@ -882,6 +1071,7 @@ impl Bound<'_> {
                 pulls_raw.push(pull);
                 inv_sigma.push(1.0 / sigma);
                 largest_uncertainty = largest_uncertainty.max(sigma);
+                largest_residual = largest_residual.max(residual.abs());
                 if pull.abs() > worst_pull.abs() {
                     (worst_row, worst_pull) = (index + 1, pull);
                 }
@@ -904,6 +1094,7 @@ impl Bound<'_> {
                 spread: 0.0,
                 largest_uncertainty,
                 largest_diagnostic: radius,
+                largest_residual,
                 contributions: vec![0.0; self.given.len()],
                 worst_row,
                 worst_pull,
@@ -917,6 +1108,7 @@ impl Bound<'_> {
             spread: 0.0,
             largest_uncertainty: 0.0,
             largest_diagnostic: 0.0,
+            largest_residual: 0.0,
             contributions: vec![0.0; self.given.len()],
             worst_row: 0,
             worst_pull: 0.0,
@@ -953,7 +1145,10 @@ impl Bound<'_> {
             {
                 *largest = largest.max((slope * error).abs());
             }
-            if !value.is_finite() {
+            if !value.is_finite()
+                || !diagnostic.is_finite()
+                || slopes.iter().any(|s| !s.is_finite())
+            {
                 return Err((
                     InconclusiveCause::Arithmetic,
                     format!("the prediction is not finite at row {}", index + 1),
@@ -983,6 +1178,7 @@ impl Bound<'_> {
             common_total.add(&changes, residual, widened);
             out.largest_uncertainty = out.largest_uncertainty.max(sigma);
             out.largest_diagnostic = out.largest_diagnostic.max(diagnostic);
+            out.largest_residual = out.largest_residual.max(residual.abs());
             if pull.abs() > out.worst_pull.abs() {
                 (out.worst_row, out.worst_pull) = (index + 1, pull);
             }
@@ -1055,6 +1251,15 @@ impl Bound<'_> {
     }
 
     fn profiled_pulls(&self, prediction: &Prediction, theta: &[f64]) -> Vec<f64> {
+        self.project(prediction, theta, None)
+    }
+    // Apply the same GLS whitening and nuisance projection to residuals and Jacobian columns.
+    pub(super) fn project(
+        &self,
+        prediction: &Prediction,
+        theta: &[f64],
+        variable: Option<usize>,
+    ) -> Vec<f64> {
         let n = self.given.len();
         let mut columns = vec![Vec::with_capacity(self.rows.len()); n];
         let mut residuals = Vec::with_capacity(self.rows.len());
@@ -1063,7 +1268,11 @@ impl Bound<'_> {
             let point = self.point(row, theta);
             let k = self.k(row);
             let (value, _) = prediction.eval(&point, k, 0);
-            residuals.push((row[self.measured] - value) / sigma);
+            residuals.push(
+                variable.map_or(row[self.measured] - value, |v| {
+                    prediction.slope(&point, k, v)
+                }) / sigma,
+            );
             for col in &mut columns {
                 col.push(0.);
             }
@@ -1098,6 +1307,16 @@ impl Bound<'_> {
 
     /// `Σ r²/σ²` at `theta`, or `rᵀC⁻¹r` where the rows are correlated.
     pub(super) fn chi2(&self, prediction: &Prediction, theta: &[f64]) -> f64 {
+        if matches!(prediction, Prediction::SpinWave(_))
+            && self.rows.iter().any(|row| {
+                !prediction
+                    .eval(&self.point(row, theta), self.k(row), 0)
+                    .0
+                    .is_finite()
+            })
+        {
+            return f64::INFINITY;
+        }
         if !self.given.is_empty() {
             return self
                 .profiled_pulls(prediction, theta)
@@ -1168,8 +1387,48 @@ impl Bound<'_> {
         (matrix, vector)
     }
 
-    /// Whether every free parameter in `theta` is locally identifiable (the Gauss–Newton
-    /// normal matrix `JᵀJ` is strictly positive definite with scale-relative Cholesky pivots).
+    /// Linearized GLS with the covariance frozen at the optimum. Include
+    /// uncertainty in the upstream fits exactly once via the shared projection.
+    pub(super) fn information(&self, p: &Prediction, x: &[f64]) -> Vec<Vec<f64>> {
+        let derivatives: Vec<_> = self
+            .free
+            .iter()
+            .map(|&j| self.project(p, x, Some(j)))
+            .collect();
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let normal: Vec<Vec<_>> = derivatives
+            .iter()
+            .map(|a| derivatives.iter().map(|b| dot(a, b)).collect())
+            .collect();
+        normal
+    }
+    /// Columns of −(JᵀC⁻¹J)⁻¹JᵀC⁻¹G, indexed by upstream input.
+    pub(super) fn sensitivities(
+        &self,
+        p: &Prediction,
+        x: &[f64],
+        normal: &[Vec<f64>],
+    ) -> Option<Vec<Vec<f64>>> {
+        if self.given.is_empty() {
+            return Some(vec![]);
+        }
+        let derivatives: Vec<_> = self
+            .free
+            .iter()
+            .map(|&j| self.project(p, x, Some(j)))
+            .collect();
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        self.given
+            .iter()
+            .map(|&(v, _, _)| {
+                let g = self.project(p, x, Some(v));
+                solve(
+                    normal.to_vec(),
+                    derivatives.iter().map(|a| -dot(a, &g)).collect(),
+                )
+            })
+            .collect()
+    }
     pub(super) fn identifiable(&self, prediction: &Prediction, theta: &[f64]) -> bool {
         if theta.is_empty() {
             return true;
@@ -1320,14 +1579,42 @@ impl Bound<'_> {
             .then_some((theta, chi2))
     }
 
-    /// The distinct local minima of χ² in `n` parameters reached from every point of the
-    /// grid of starting values [`STARTS`] in each parameter.
+    /// Keep the small tensor grid through five parameters. Larger fits use
+    /// O(n) starts: a linearization, logarithmic axis probes and a fixed lattice.
     pub(super) fn minima(&self, prediction: &Prediction, n: usize) -> Vec<(Vec<f64>, f64)> {
         let mut minima: Vec<(Vec<f64>, f64)> = Vec::new();
-        for index in 0..STARTS.len().pow(n as u32) {
-            let start: Vec<f64> = (0..n)
+        let grid = if n <= 5 {
+            STARTS.len().pow(n as u32)
+        } else {
+            0
+        };
+        let starts = (0..grid).map(|index| {
+            (0..n)
                 .map(|j| STARTS[index / STARTS.len().pow(j as u32) % STARTS.len()])
-                .collect();
+                .collect::<Vec<_>>()
+        });
+        // The origin is outside the spin-wave domain when U is free.
+        let linear = if matches!(prediction, Prediction::SpinWave(_)) {
+            None
+        } else {
+            let (matrix, rhs) = self.normal(prediction, &vec![0.; n]);
+            solve(matrix, rhs)
+        };
+        let probes = (0..n).flat_map(|j| {
+            [-4, -2, 0, 1, 2, 4].into_iter().flat_map(move |e| {
+                [-1., 1.].into_iter().map(move |sign| {
+                    let mut x = vec![0.; n];
+                    x[j] = sign * 10f64.powi(e);
+                    x
+                })
+            })
+        });
+        let mixed = (1..=if n > 5 { 8 * n } else { 0 }).map(|i| {
+            (1..=n)
+                .map(|j| 6. * ((i as f64) * (j as f64 + 0.5).sqrt()).fract() - 3.)
+                .collect()
+        });
+        for start in linear.into_iter().chain(starts).chain(probes).chain(mixed) {
             let Some((theta, chi2)) = self.minimize(prediction, &start, None) else {
                 continue;
             };
@@ -1358,5 +1645,194 @@ impl Bound<'_> {
             let promised = vector[*i] * vector[*i] / matrix[*i][*i].max(1e-300);
             promised <= 1e-9 * (1.0 + chi2)
         })
+    }
+}
+
+#[cfg(test)]
+mod bands {
+    use super::*;
+    use crate::pass::NamedSeries;
+    use weyl_num::Rational;
+
+    type Entry = ([usize; 2], [i32; 2], [i64; 2]);
+
+    fn matrix(dim: usize, entries: &[Entry]) -> PassCx {
+        let hir = weyl_hir::HirModule::default();
+        let (sir, _) = weyl_hir::lower_to_sir(&hir);
+        let mut cx = PassCx::new(hir, sir, Default::default());
+        for &([a, b], [x, y], coeffs) in entries {
+            let mut insert = |basis, delta| {
+                cx.series.push(NamedSeries {
+                    coefficient_coverage: Vec::new(),
+                    name: format!("ε.t{basis:?}{delta:?}"),
+                    source: "H".into(),
+                    fixed: BTreeMap::new(),
+                    kind: SeriesKind::MatrixHopping {
+                        dispersion: "ε".into(),
+                        basis,
+                        dim,
+                        delta,
+                        imaginary: false,
+                    },
+                    kernel: TirKernel::SeriesTable {
+                        var: "J".into(),
+                        coeffs: coeffs.map(Rational::from_i64).to_vec(),
+                        err: Err::exact(),
+                    },
+                    slice: None,
+                })
+            };
+            insert([a, b], [x, y]);
+            if a != b || [x, y] != [0, 0] {
+                insert([b, a], [-x, -y]);
+            }
+        }
+        cx
+    }
+
+    #[test]
+    fn lieb_bands_at_a_crossing_and_generic_momenta() {
+        // Hub joined to two adjacent edge midpoints along each axis.
+        let cx = matrix(
+            3,
+            &[
+                ([0, 0], [0, 0], [2, 0]),
+                ([1, 1], [0, 0], [2, 0]),
+                ([2, 2], [0, 0], [2, 0]),
+                ([0, 1], [0, 0], [0, 1]),
+                ([0, 1], [1, 0], [0, 1]),
+                ([0, 2], [0, 0], [0, 1]),
+                ([0, 2], [0, 1], [0, 1]),
+            ],
+        );
+        assert!(prediction(&cx, "ε_band3").is_err());
+        for k in [[0.0_f64; 2], [std::f64::consts::PI; 2], [0.37, 2.41]] {
+            let gap = (4.0 + 2.0 * (k[0].cos() + k[1].cos())).sqrt();
+            for (target, slope) in [
+                ("ε", -gap),
+                ("ε_band1", 0.0),
+                ("ε.band2", gap),
+                ("ε_upper", gap),
+            ] {
+                let (p, _) = prediction(&cx, target).unwrap();
+                let (energy, diagnostic) = p.eval(&[0.25], k, 1);
+                assert!((energy - 2.0 - 0.25 * slope).abs() < 1e-12);
+                assert!((diagnostic - 0.25 * slope.abs()).abs() < 1e-12);
+                for j in [0.0, 0.25] {
+                    assert!((p.slope(&[j], k, 0) - slope).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complex_directed_hoppings_have_the_signed_fourier_phase() {
+        // |1 + i exp(-ik)|² = 2 + 2 sin(k).
+        let mut cx = matrix(2, &[([0, 1], [0, 0], [0, 1]), ([0, 1], [1, 0], [0, 1])]);
+        for s in &mut cx.series {
+            if let SeriesKind::MatrixHopping {
+                delta, imaginary, ..
+            } = &mut s.kind
+                && delta[0] != 0
+            {
+                *imaginary = true;
+                if delta[0] < 0
+                    && let TirKernel::SeriesTable { coeffs, .. } = &mut s.kernel
+                {
+                    coeffs[1] = Rational::from_i64(-1);
+                }
+            }
+        }
+        let (p, _) = prediction(&cx, "ε_upper").unwrap();
+        for k in [-0.47_f64, 0.47] {
+            let (e, _) = p.eval(&[1.0], [k, 0.0], 1);
+            assert!((e - (2.0 + 2.0 * k.sin()).sqrt()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn staggered_diagonal_changes_the_gap_and_sensitivity() {
+        let cx = matrix(
+            2,
+            &[
+                ([0, 0], [0, 0], [1, 0]),
+                ([1, 1], [0, 0], [3, 0]),
+                ([0, 1], [0, 0], [0, 1]),
+                ([0, 1], [1, 0], [0, 1]),
+            ],
+        );
+        let k = [1.17_f64, 0.0];
+        let factor = 2.0 + 2.0 * k[0].cos();
+        let j = 0.41;
+        let gap = (1.0 + factor * j * j).sqrt();
+        for (target, sign) in [("ε", -1.0), ("ε.upper", 1.0)] {
+            let (p, _) = prediction(&cx, target).unwrap();
+            let (energy, diagnostic) = p.eval(&[j], k, 1);
+            assert!((energy - 2.0 - sign * gap).abs() < 1e-12);
+            assert!((diagnostic - (gap - 1.0)).abs() < 1e-12);
+            assert!((p.slope(&[j], k, 0) - sign * j * factor / gap).abs() < 1e-12);
+        }
+    }
+}
+
+#[cfg(test)]
+mod spin_wave_tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn prediction_with(coefficients: Vec<[f64; 4]>) -> Prediction {
+        Prediction::SpinWave(spin_wave::SpinWave {
+            vars: vec!["x".into(), "scale".into()],
+            z: 1.18,
+            coefficients,
+        })
+    }
+    #[test]
+    fn spin_wave_zone_boundary_and_gradient() {
+        let mut c = vec![[0.; 4]; 5];
+        c[2][0] = 4.;
+        let nn = prediction_with(c.clone());
+        let point = [0.33, 2.9];
+        let [t, u] = point;
+        let scale = 2. * 1.18;
+        let j = 4. * t * t / u;
+        for x in [0., 0.5, 1.7, PI] {
+            assert!((nn.eval(&point, [x, PI - x], 2).0 - scale * j).abs() < 1e-14);
+        }
+        assert_eq!(nn.eval(&point, [PI, PI], 2).0, 0.);
+        let k = [0.7_f64, 2.2_f64];
+        let gamma = (k[0].cos() + k[1].cos()) / 2.;
+        assert!((nn.eval(&point, k, 2).0 - scale * j * (1. - gamma * gamma).sqrt()).abs() < 1e-14);
+        c[4] = [-24., 4., 4., 80.];
+        let sw = prediction_with(c);
+        let (a, b) = ([PI, 0.], [1.5 * PI, 0.5 * PI]);
+        let x = t.powi(4) / u.powi(3);
+        let (j1, j2, j3, jc) = (j - 24. * x, 4. * x, 4. * x, 80. * x);
+        let left = sw.eval(&point, a, 4).0;
+        let right = sw.eval(&point, b, 4).0;
+        assert!((left - scale * (j1 - 2. * j2)).abs() < 1e-14);
+        // Both doubled cosines equal −1, giving the full 2 J₃ contribution.
+        assert!((right - scale * (j1 - j2 - 2. * j3 - jc / 4.)).abs() < 1e-14);
+        assert!((left - 0.317766493944).abs() < 1e-12);
+        assert!((right - 0.290225157505).abs() < 1e-12);
+        assert!((left - right - scale * 24. * x).abs() < 1e-14);
+        let (value, diagnostic) = sw.eval(&point, k, 4);
+        assert!((diagnostic - (value - nn.eval(&point, k, 2).0).abs()).abs() < 1e-14);
+        for i in 0..2 {
+            let f = |delta| {
+                let mut p = point;
+                p[i] += delta;
+                sw.eval(&p, k, 4).0
+            };
+            let h = 1e-6;
+            assert!((sw.slope(&point, k, i) - (f(h) - f(-h)) / (2. * h)).abs() < 1e-10);
+        }
+        assert!(sw.eval(&[t, 0.], k, 4).0.is_infinite());
+        assert!(
+            prediction_with(vec![[1., 1., 0., 0.]])
+                .eval(&point, [0., PI / 2.], 0)
+                .0
+                .is_infinite()
+        );
     }
 }

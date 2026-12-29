@@ -8,6 +8,7 @@ mod phase;
 mod pointed;
 mod provenance;
 mod report;
+mod residue;
 mod restriction;
 mod twisted_boundary;
 
@@ -542,7 +543,7 @@ fn proofs(
 /// With a family of simple objects `X : I → C`, the identity fixes every
 /// boundary algebra, independently of the presentation of the bulk.
 fn identities(
-    rank: usize,
+    category: &ModularCategory,
     claims: &[&ModularClaim],
     source: &mut String,
     names: &mut Vec<String>,
@@ -553,7 +554,7 @@ fn identities(
         let ModularClaim::Symmetry(p) = claim else {
             continue;
         };
-        if !p.iter().copied().eq(0..rank) {
+        if !p.iter().copied().eq(0..category.dims.len()) {
             continue;
         }
         if !emitted {
@@ -569,7 +570,10 @@ theorem fixedLift : WeylLib.Topo.IdentityLift X fixedImage :=
             names.push("fixedLift".into());
             emitted = true;
         }
-        facts.extend([(i, Fact::Lift), (i, Fact::Transport)]);
+        facts.push((i, Fact::Lift));
+        if !category.lagrangians.is_empty() {
+            facts.push((i, Fact::Transport));
+        }
     }
 }
 

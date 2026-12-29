@@ -8,6 +8,7 @@ pub mod ed;
 pub mod export;
 pub mod micro;
 pub mod protocol;
+pub mod quantum_double;
 pub mod sw;
 
 /// Double-double arithmetic.

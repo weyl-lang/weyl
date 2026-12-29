@@ -111,7 +111,7 @@ fn export_sw_cluster(
         .filter(|m| {
             args.expansion
                 .as_deref()
-                .is_none_or(|v| m.name.as_str() == v)
+                .is_none_or(|v| m.name().as_str() == v)
         })
         .collect();
     let [source] = candidates.as_slice() else {

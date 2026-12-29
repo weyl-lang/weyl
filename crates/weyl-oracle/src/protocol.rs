@@ -291,10 +291,14 @@ pub(crate) fn judge_residuals(
     };
     let head = &usable[..3];
     let local = |p: (f64, f64), q: (f64, f64)| (q.1.abs() / p.1.abs()).ln() / (q.0 / p.0).ln();
-    let clean = same_sign(head) && (local(head[0], head[1]) - local(head[1], head[2])).abs() <= 0.5;
-    // Largest window of smallest t, free of sign changes, whose slope matches.
+    let first_slope = local(head[0], head[1]);
+    let clean = same_sign(head) && (first_slope - local(head[1], head[2])).abs() <= 0.5;
+    // A higher-order correction can make a wrong leading power look right on
+    // a wider window. Never let that fit override a clean low-order conflict.
+    let s = slope(&abs(head));
+    let low_order_conflict = clean && s <= expected - 0.5;
     for len in (3..=usable.len()).rev() {
-        if !clean || !same_sign(&usable[..len]) {
+        if !clean || low_order_conflict || !same_sign(&usable[..len]) {
             continue;
         }
         let s = slope(&abs(&usable[..len]));
@@ -306,7 +310,6 @@ pub(crate) fn judge_residuals(
             return out;
         }
     }
-    let s = slope(&abs(head));
     out.fitted_slope = Some(s);
     out.window = Some((usable[0].0, usable[2].0));
     if clean && s > expected {
@@ -342,6 +345,15 @@ pub(crate) fn judge_residuals(
                 });
             let scale = lo.abs().max(hi.abs());
             if scale > 0.0 && hi - lo <= 0.3 * scale {
+                // Cancellation of consecutive orders can bend the slope down
+                // as t increases. Require the smallest pair to have recovered
+                // from the low-order conflict before accepting that explanation.
+                if low_order_conflict && first_slope <= expected - 0.5 {
+                    out.note = format!(
+                        "the three smallest usable points have slope {s:.2} instead of {r}, but extrapolation suggests competing orders; sample smaller t"
+                    );
+                    return out;
+                }
                 let a = extrapolated[0];
                 out.window = Some((g[0].0, g[3].0));
                 out.fitted_slope = Some(slope(&abs(&usable[..4])));
@@ -356,7 +368,7 @@ pub(crate) fn judge_residuals(
     }
     // A failure needs a clean power law below the expected one: one sign, and the same
     // local slope on both halves of the window.
-    if !clean || s > expected - 0.5 {
+    if !low_order_conflict {
         out.note = format!(
             "the residual is not a power law in the window (apparent slope {s:.2}): higher orders are not under control on this ray"
         );
@@ -1595,6 +1607,41 @@ mod tests {
         );
         assert_eq!(fail.status, RayStatus::Fail);
         assert_eq!(fail.first_bad_order, Some(4));
+    }
+
+    #[test]
+    fn wider_windows_cannot_hide_a_missing_second_order_term() {
+        let samples = residuals(|t| t.powi(2) + 625.0 * t.powi(4));
+        let all: Vec<_> = samples.iter().map(|&(t, y, _)| (t, y)).collect();
+        assert!((slope(&all) - 3.0).abs() < 0.03);
+        for len in 3..=samples.len() {
+            let out = judge_residuals("e", &[q(1, 1)], 2, None, samples[..len].to_vec());
+            assert_eq!(out.status, RayStatus::Fail, "{}", out.note);
+            assert_eq!(out.first_bad_order, Some(2));
+            assert!(
+                out.coefficient_coverage(None)
+                    .iter()
+                    .all(|c| c.verdict != RayStatus::Pass)
+            );
+        }
+    }
+
+    #[test]
+    fn competing_orders_cannot_certify_a_conflicting_small_t_window() {
+        // Pairwise extrapolations agree within 30%, but even the smallest
+        // pair contradicts third-order scaling.
+        let samples =
+            [0.01_f64, 0.0125, 0.016, 0.020].map(|t| (t, t.powi(2) + 50.0 * t.powi(3), 1e-28));
+        let out = judge_residuals("e", &[q(1, 1)], 2, None, samples.to_vec());
+        assert_eq!(out.status, RayStatus::Inconclusive, "{}", out.note);
+        assert!(out.note.contains("sample smaller t"));
+
+        // Genuine cancellation: close to the origin the slope recovers,
+        // and the normalized residual is linear.
+        let samples = residuals(|t| t.powi(3) * (1.0 - 20.0 * t));
+        let out = judge_residuals("e", &[q(1, 1)], 2, None, samples);
+        assert_eq!(out.status, RayStatus::Pass, "{}", out.note);
+        assert!(out.note.contains("compete"));
     }
 
     #[test]

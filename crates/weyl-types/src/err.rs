@@ -7,6 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use smol_str::SmolStr;
+use weyl_num::Rational;
 
 /// Ordered variable set defining the ambient polynomial ring for a monomial ideal.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -495,6 +496,22 @@ impl Trunc {
         self.substitute_zero(var)
     }
 
+    /// Lowest total degree of any remainder generator involving `var`.
+    ///
+    /// For a total-order ideal $O((x_1, \dots)^n)$ this is `n`; for a box or mixed
+    /// ideal such as $O(t^5, h^2)$ this returns `5` for `t` rather than `2`.
+    pub fn order_of(&self, var: &str) -> Option<u32> {
+        let idx = self.vars.index_of(var)?;
+        if let Some(n) = self.total {
+            return Some(n);
+        }
+        self.generators
+            .iter()
+            .filter(|g| g.0[idx] > 0)
+            .map(ExponentVector::total_degree)
+            .min()
+    }
+
     /// True iff this ideal is the unit ideal $\langle 1 \rangle$ (contains the constant monomial $1$).
     pub fn is_unit(&self) -> bool {
         self.generators
@@ -634,6 +651,16 @@ fn enumerate_compositions(
 /// Epistemic uncertainty source tag (static type component).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EpiSource {
+    ExternalInference {
+        backend: String,
+        seed: u64,
+        samples: u64,
+    },
+    ObservableMapping {
+        mapping: String,
+        conditions: String,
+        errors: String,
+    },
     PadeSpread {
         family: String,
     },
@@ -659,6 +686,39 @@ pub enum EpiSource {
     },
     /// Continuum extrapolation without a proof of convergence.
     ScalingLimit,
+    /// Physical interaction or idealization explicitly omitted by the model
+    /// (e.g. interchain coupling, phonons, spin-orbit coupling).
+    ModelOmission(ModelOmission),
+}
+
+/// A physical interaction or idealization a model leaves out.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ModelOmission {
+    pub name: SmolStr,
+    pub detail: String,
+    /// Its nominal size, in the units of the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Rational>,
+}
+
+impl ModelOmission {
+    pub fn budget_entry(&self) -> BudgetEntry {
+        let Self {
+            name,
+            detail,
+            scale,
+        } = self;
+        BudgetEntry {
+            source: BudgetSource::ModelAssumption,
+            detail: match scale {
+                Some(s) => format!("{name} ({detail}, nominal scale {s})"),
+                None => format!("{name} ({detail})"),
+            },
+            standing: scale.as_ref().map_or(BudgetStanding::Formal, |s| {
+                BudgetStanding::Diagnostic(s.to_f64())
+            }),
+        }
+    }
 }
 
 /// Static propagation strategy for epistemic uncertainties.
@@ -744,10 +804,28 @@ impl fmt::Display for EpiKind {
                     max_occupation,
                 } => format!("BosonTruncation({field} ≤ {max_occupation})"),
                 EpiSource::ScalingLimit => "ScalingLimit".to_string(),
+                EpiSource::ModelOmission(ModelOmission {
+                    name,
+                    detail,
+                    scale,
+                }) => match scale {
+                    Some(s) => format!("ModelOmission({name}: {detail}, scale ~ {s})"),
+                    None => format!("ModelOmission({name}: {detail})"),
+                },
                 EpiSource::FloatingPoint {
                     input,
                     accumulation,
                 } => format!("Roundoff({input},{accumulation})"),
+                EpiSource::ExternalInference {
+                    backend,
+                    seed,
+                    samples,
+                } => format!("ExternalInference({backend}, seed={seed}, samples={samples})"),
+                EpiSource::ObservableMapping {
+                    mapping,
+                    conditions,
+                    errors,
+                } => format!("{mapping} ({conditions}, {errors})"),
                 EpiSource::External(name) => name.clone(),
             })
             .collect();
@@ -819,23 +897,27 @@ impl fmt::Display for Err {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetSource {
+    ObservableMapping,
     Truncation,
     FiniteCluster,
     Extrapolation,
     Sampling,
     Backend,
     Input,
+    ModelAssumption,
 }
 
 impl fmt::Display for BudgetSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::ObservableMapping => "observable mapping",
             Self::Truncation => "truncation",
             Self::FiniteCluster => "finite cluster",
             Self::Extrapolation => "extrapolation",
             Self::Sampling => "sampling",
             Self::Backend => "numerical back end",
             Self::Input => "input",
+            Self::ModelAssumption => "model assumption",
         })
     }
 }
@@ -873,54 +955,82 @@ impl fmt::Display for BudgetEntry {
 }
 
 impl Err {
-    /// The sources of error the tag records, one entry each. A tag carries no numbers, so
-    /// every entry stands as [`BudgetStanding::Formal`].
+    /// The sources of error the tag records, one entry each. A tag carries no numbers other
+    /// than declared scales, so every other entry stands as [`BudgetStanding::Formal`].
     pub fn budget(&self) -> Vec<BudgetEntry> {
+        let truncation = (!self.trunc.is_exact()).then(|| BudgetEntry {
+            source: BudgetSource::Truncation,
+            detail: self.trunc.to_string(),
+            standing: BudgetStanding::Formal,
+        });
+        truncation
+            .into_iter()
+            .chain(self.epi.sources.iter().map(EpiSource::budget_entry))
+            .collect()
+    }
+}
+
+impl EpiSource {
+    /// Whether the source is an idealization of the model itself, which every result of the
+    /// model shares, and not a step of the derivation.
+    pub fn idealizes_model(&self) -> bool {
+        matches!(self, Self::ModelOmission(_) | Self::BosonTruncation { .. })
+    }
+
+    pub fn budget_entry(&self) -> BudgetEntry {
         let formal = |source, detail: String| BudgetEntry {
             source,
             detail,
             standing: BudgetStanding::Formal,
         };
-        let mut entries = Vec::new();
-        if !self.trunc.is_exact() {
-            entries.push(formal(BudgetSource::Truncation, self.trunc.to_string()));
+        match self {
+            EpiSource::ExternalInference {
+                backend,
+                seed,
+                samples,
+            } => formal(
+                BudgetSource::Backend,
+                format!("{backend} seed={seed} samples={samples}"),
+            ),
+            EpiSource::ObservableMapping {
+                mapping,
+                conditions,
+                errors,
+            } => formal(
+                BudgetSource::ObservableMapping,
+                format!("{mapping}: {conditions}, {errors}"),
+            ),
+            EpiSource::PadeSpread { family } => formal(BudgetSource::Extrapolation, family.clone()),
+            EpiSource::BosonTruncation {
+                field,
+                max_occupation,
+            } => formal(
+                BudgetSource::Truncation,
+                format!("boson occupation truncation {field} ≤ {max_occupation}"),
+            ),
+            EpiSource::ScalingLimit => {
+                formal(BudgetSource::Extrapolation, "scaling limit".to_string())
+            }
+            EpiSource::ModelOmission(omission) => omission.budget_entry(),
+            EpiSource::TruncationAt { var, order } => formal(
+                BudgetSource::Truncation,
+                format!("of the input series at {var}^{order}"),
+            ),
+            EpiSource::MonteCarlo { samples } => {
+                formal(BudgetSource::Sampling, format!("{samples} samples"))
+            }
+            EpiSource::NeuralPotential { model } => {
+                formal(BudgetSource::Backend, format!("neural potential {model}"))
+            }
+            EpiSource::FloatingPoint {
+                input,
+                accumulation,
+            } => formal(
+                BudgetSource::Backend,
+                format!("roundoff, input {input}, accumulation {accumulation}"),
+            ),
+            EpiSource::External(name) => formal(BudgetSource::Backend, name.clone()),
         }
-        for s in &self.epi.sources {
-            entries.push(match s {
-                EpiSource::PadeSpread { family } => {
-                    formal(BudgetSource::Extrapolation, family.clone())
-                }
-                EpiSource::BosonTruncation {
-                    field,
-                    max_occupation,
-                } => formal(
-                    BudgetSource::Truncation,
-                    format!("boson occupation truncation {field} ≤ {max_occupation}"),
-                ),
-                EpiSource::ScalingLimit => {
-                    formal(BudgetSource::Extrapolation, "scaling limit".to_string())
-                }
-                EpiSource::TruncationAt { var, order } => formal(
-                    BudgetSource::Truncation,
-                    format!("of the input series at {var}^{order}"),
-                ),
-                EpiSource::MonteCarlo { samples } => {
-                    formal(BudgetSource::Sampling, format!("{samples} samples"))
-                }
-                EpiSource::NeuralPotential { model } => {
-                    formal(BudgetSource::Backend, format!("neural potential {model}"))
-                }
-                EpiSource::FloatingPoint {
-                    input,
-                    accumulation,
-                } => formal(
-                    BudgetSource::Backend,
-                    format!("roundoff, input {input}, accumulation {accumulation}"),
-                ),
-                EpiSource::External(name) => formal(BudgetSource::Backend, name.clone()),
-            });
-        }
-        entries
     }
 }
 
@@ -1296,4 +1406,22 @@ pub fn div_err(a: &ValueInfo, b: &ValueInfo) -> Err {
     let term3 = term1.mul_ideal(&b_rel);
     let trunc = term1.join(&term2).join(&term3);
     Err { trunc, epi }
+}
+
+#[cfg(test)]
+mod order_of_tests {
+    use super::*;
+
+    #[test]
+    fn order_of_isolates_the_requested_variable() {
+        let box_ideal = Trunc::box_trunc(&[("t", 5), ("h", 2)]);
+        assert_eq!(box_ideal.order_of("t"), Some(5));
+        assert_eq!(box_ideal.order_of("h"), Some(2));
+        assert_eq!(box_ideal.order_of("g"), None);
+
+        let total = Trunc::total_trunc(&["t", "h"], 4);
+        assert_eq!(total.order_of("t"), Some(4));
+        assert_eq!(total.order_of("h"), Some(4));
+        assert_eq!(total.order_of("g"), None);
+    }
 }

@@ -208,6 +208,21 @@ impl Default for RatExp {
 impl RatExp {
     pub const ZERO: Self = Self { num: 0, den: 1 };
 
+    /// `self + sign · rhs` in lowest terms; `None` on overflow.
+    fn checked_sum(self, rhs: Self, sign: i128) -> Option<Self> {
+        let num = i128::from(self.num) * i128::from(rhs.den)
+            + sign * i128::from(rhs.num) * i128::from(self.den);
+        if num == 0 {
+            return Some(Self::ZERO);
+        }
+        let den = u128::from(self.den) * u128::from(rhs.den);
+        let g = num_integer::gcd(num.unsigned_abs(), den);
+        Some(Self {
+            num: i32::try_from(num / (g as i128)).ok()?,
+            den: u32::try_from(den / g).ok()?,
+        })
+    }
+
     pub fn new(num: i32, den: u32) -> Self {
         assert!(den > 0, "RatExp denominator must be positive");
         if num == 0 {
@@ -399,18 +414,7 @@ impl DimVec {
         for i in 0..n {
             exps.push(self.get(i).checked_add(rhs.get(i))?);
         }
-        let num = i128::from(self.eps.num) * i128::from(rhs.eps.den)
-            + i128::from(rhs.eps.num) * i128::from(self.eps.den);
-        let den = u128::from(self.eps.den) * u128::from(rhs.eps.den);
-        let eps = if num == 0 {
-            RatExp::ZERO
-        } else {
-            let g = num_integer::gcd(num.unsigned_abs(), den);
-            RatExp {
-                num: i32::try_from(num / (g as i128)).ok()?,
-                den: u32::try_from(den / g).ok()?,
-            }
-        };
+        let eps = self.eps.checked_sum(rhs.eps, 1)?;
         Some(Self { exps, eps })
     }
 
@@ -421,18 +425,7 @@ impl DimVec {
             let diff = i64::from(self.get(i)) - i64::from(rhs.get(i));
             exps.push(i16::try_from(diff).ok()?);
         }
-        let num = i128::from(self.eps.num) * i128::from(rhs.eps.den)
-            - i128::from(rhs.eps.num) * i128::from(self.eps.den);
-        let den = u128::from(self.eps.den) * u128::from(rhs.eps.den);
-        let eps = if num == 0 {
-            RatExp::ZERO
-        } else {
-            let g = num_integer::gcd(num.unsigned_abs(), den);
-            RatExp {
-                num: i32::try_from(num / (g as i128)).ok()?,
-                den: u32::try_from(den / g).ok()?,
-            }
-        };
+        let eps = self.eps.checked_sum(rhs.eps, -1)?;
         Some(Self { exps, eps })
     }
 

@@ -16,10 +16,22 @@ use weyl_syntax::sha256_hex;
 
 pub const REPLAY_SCHEMA: &str = "weyl.replay";
 
+/// Shape of the canonical result hashed by the writer. Older logs do not
+/// bind SW observables, projected models or spectral errors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultFormat {
+    #[default]
+    Legacy,
+    V2,
+}
+
 /// First line of a log: what the session was started on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayHeader {
     pub schema: String,
+    #[serde(default)]
+    pub result_format: ResultFormat,
     pub source_name: String,
     pub source: String,
     pub source_sha256: String,
@@ -32,6 +44,7 @@ impl ReplayHeader {
     pub fn new(source_name: &str, source: &str, session_budget: SessionBudget) -> Self {
         Self {
             schema: REPLAY_SCHEMA.to_string(),
+            result_format: ResultFormat::V2,
             source_name: source_name.to_string(),
             source: source.to_string(),
             source_sha256: sha256_hex(source.as_bytes()),
@@ -49,6 +62,9 @@ impl ReplayHeader {
 /// One accepted action.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplayEntry {
+    /// Deterministic order decisions and external numerical provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction_trace: Option<serde_json::Value>,
     pub seq: u64,
     /// Milliseconds since the Unix epoch when the action was accepted.
     pub unix_ms: u64,
@@ -159,6 +175,7 @@ mod tests {
         let mut buf = Vec::new();
         let mut w = ReplayWriter::start(&mut buf, &header).unwrap();
         let entry = ReplayEntry {
+            prediction_trace: None,
             seq: 1,
             unix_ms: 7,
             input_sha256: input_hash(&header.source_sha256, "", &action(), None),

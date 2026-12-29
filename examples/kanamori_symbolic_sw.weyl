@@ -1,0 +1,26 @@
+model  Kanamori exchange with symbolic repulsion and Hund coupling
+
+given  Λ : open chain of 2 sites
+given  a↑, a↓, b↑, b↓ : fermion on vertices(Λ)
+given  U, J : real
+given  t_a, t_b : small parameter
+given  𝒮 : spin rotations of (a↑, a↓, b↑, b↓)
+
+define H_U ≔ U Σ_i (a↑†_i a↑_i a↓†_i a↓_i + b↑†_i b↑_i b↓†_i b↓_i)
+define H_same ≔ (U − 3 J) Σ_i (a↑†_i a↑_i b↑†_i b↑_i + a↓†_i a↓_i b↓†_i b↓_i)
+define H_cross ≔ (U − 2 J) Σ_i (a↑†_i a↑_i b↓†_i b↓_i + a↓†_i a↓_i b↑†_i b↑_i)
+define H_flip ≔ − J Σ_i (a↑†_i a↓_i b↓†_i b↑_i + a↓†_i a↑_i b↑†_i b↓_i)
+define H_pair ≔ J Σ_i (a↑†_i a↓†_i b↓_i b↑_i + b↑†_i b↓†_i a↓_i a↑_i)
+define H₀ ≔ H_U + H_same + H_cross + H_flip + H_pair
+
+define V ≔ − t_a Σ_i (a↑†_i a↑_{i+1} + a↑†_{i+1} a↑_i + a↓†_i a↓_{i+1} + a↓†_{i+1} a↓_i) − t_b Σ_i (b↑†_i b↑_{i+1} + b↑†_{i+1} b↑_i + b↓†_i b↓_{i+1} + b↓†_{i+1} b↓_i)
+define H ≔ H₀ + V
+
+claim  H : Hermitian
+claim  H : invariant under 𝒮
+
+expand H_eff ≔ SW of H around H₀ to total order 2 in (t_a, t_b)
+
+define M ≔ spin_manifold(H_eff, 4, J, 1, U, 4)
+define J20 ≔ spin_dot(M, 1, 2, 0)
+claim  J20 = 1/(U + J)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::sir::{FermiSwModel, SwEffective, SwModel, SymRatFunc};
 
 // ---------------------------------------------------------------------------------------
 // Concrete clusters: the fermion model handed to a Schrieffer–Wolff expansion
@@ -29,6 +30,12 @@ pub(in crate::elaborate) struct Cluster {
 }
 
 impl Cluster {
+    /// The boson fields with a declared occupation cutoff.
+    pub(in crate::elaborate) fn occupation_cutoffs(&self) -> impl Iterator<Item = (&SmolStr, u16)> {
+        let caps = self.boson_caps.iter().copied();
+        self.bosons.iter().zip(caps).filter(|(_, cap)| *cap > 0)
+    }
+
     /// A periodic box of `side` cells in each direction of a translation-invariant
     /// lattice whose extents are symbols (or left out on a plane): a periodic chain, a
     /// torus or a plane.
@@ -158,13 +165,10 @@ impl Cluster {
             | ClusterShape::Dimer
             | ClusterShape::Trimer
             | ClusterShape::Tetramer => {
-                let named = match shape {
-                    ClusterShape::Dimer => Some(2),
-                    ClusterShape::Trimer => Some(3),
-                    ClusterShape::Tetramer => Some(4),
-                    _ => None,
-                };
-                let n = size.as_ref().and_then(|(n, _)| fixed(n)).or(named)?;
+                let n = size
+                    .as_ref()
+                    .and_then(|(n, _)| fixed(n))
+                    .or(shape.named_sites())?;
                 (None, (n, 1), (periodic_both, false))
             }
             ClusterShape::Patch
@@ -406,8 +410,7 @@ fn terms_of(poly: &SymFermi) -> Result<Vec<crate::sir::FermiTerm>, String> {
                 );
             }
             Ok(crate::sir::FermiTerm {
-                re: c.re.clone(),
-                im: c.im.clone(),
+                coeff: c.clone(),
                 create: word.creators().to_vec(),
                 annihilate: word.annihilators().to_vec(),
                 bose: bose
@@ -431,6 +434,351 @@ fn terms_of(poly: &SymFermi) -> Result<Vec<crate::sir::FermiTerm>, String> {
             })
         })
         .collect()
+}
+
+/// The normal form of a term list on a cluster with `spins`; `None` when a term names a
+/// spin or a weight the cluster does not have.
+fn lift_terms(
+    terms: &[crate::sir::FermiTerm],
+    spins: &[crate::sir::SpinSite],
+    caps: &[u16],
+) -> Option<SymFermi> {
+    let poly = crate::sir::mixed_poly_with_bose_caps(terms, spins, caps)?;
+    Some(SymFermi::from_terms(poly.terms().map(
+        |(Tensor(fermi, Tensor(bose, spin)), c)| {
+            let word = Tensor(
+                fermi.clone(),
+                Tensor(bose.clone(), Tensor(spin.clone(), ParaWord::identity())),
+            );
+            (Tensor(ParamWord::identity(), word), c.clone())
+        },
+    )))
+}
+
+fn check_same_cluster(model: &SwModel, cluster: &Cluster) -> Result<(), String> {
+    let name = model.name();
+    if model.lattice().is_some() || cluster.lattice.is_some() {
+        return Err(format!(
+            "`{name}` mixes a finite cluster with a lattice of symbolic size"
+        ));
+    }
+    if *model.modes() != cluster.mode_names()
+        || *model.bose_modes() != cluster.boson_names()
+        || *model.spins() != cluster.spin_sites()
+    {
+        return Err(format!("`{name}` is expanded on another cluster"));
+    }
+    Ok(())
+}
+
+/// The coefficient fields of a cluster model, read back into a normal form.
+trait ScaleCoefficient: Sized {
+    fn lift(
+        terms: &[crate::sir::FermiTerm<Self>],
+        model: &SwModel,
+        h0_params: &[SmolStr],
+        table: &mut ModeTable,
+    ) -> Result<SymFermi, String>;
+}
+
+fn lift_on(terms: &[crate::sir::FermiTerm], model: &SwModel) -> Result<SymFermi, String> {
+    lift_terms(terms, model.spins(), model.bose_max_occ())
+        .ok_or_else(|| format!("`{}` names a spin its cluster does not have", model.name()))
+}
+
+impl ScaleCoefficient for CRational {
+    fn lift(
+        terms: &[crate::sir::FermiTerm],
+        model: &SwModel,
+        _: &[SmolStr],
+        _: &mut ModeTable,
+    ) -> Result<SymFermi, String> {
+        lift_on(terms, model)
+    }
+}
+
+impl ScaleCoefficient for SymRatFunc {
+    fn lift(
+        terms: &[crate::sir::FermiTerm<Self>],
+        model: &SwModel,
+        h0_params: &[SmolStr],
+        table: &mut ModeTable,
+    ) -> Result<SymFermi, String> {
+        let mut total = SymFermi::zero();
+        for term in terms {
+            let unit = lift_on(&[term.with_coeff(CRational::one())], model)?;
+            let scale = scale_nf(&term.coeff, h0_params, table)?;
+            let op = bounded_mul(&scale, &unit).ok_or(OVER_BUDGET)?;
+            total = within_nf(total.add(&op)).ok_or(OVER_BUDGET)?;
+        }
+        Ok(total)
+    }
+}
+
+/// A rational function of the energy scales as a normal form: every linear denominator is
+/// an indeterminate of its own.
+fn scale_nf(
+    coeff: &SymRatFunc,
+    h0_params: &[SmolStr],
+    table: &mut ModeTable,
+) -> Result<SymFermi, String> {
+    let param = |id: u32| {
+        SymFermi::monomial(
+            Tensor(ParamWord::var(id), Monomial::identity()),
+            CRational::one(),
+        )
+    };
+    let mut out = SymFermi::zero();
+    for (exponent, c) in &coeff.num.terms {
+        let mut product = scalar(c.clone());
+        for (name, &power) in h0_params.iter().zip(exponent) {
+            let x = bounded_pow(&param(table.param(name)), u32::from(power)).ok_or(OVER_BUDGET)?;
+            product = bounded_mul(&product, &x).ok_or(OVER_BUDGET)?;
+        }
+        out = within_nf(out.add(&product)).ok_or(OVER_BUDGET)?;
+    }
+    for (form, &power) in &coeff.den {
+        // The same form may have been made monic in a different variable
+        // order upstream. Reorder its support and keep the change of scale.
+        let mut support: Vec<_> = h0_params
+            .iter()
+            .zip(&form.coeffs)
+            .filter(|(_, c)| !c.is_zero())
+            .collect();
+        support.sort_unstable_by_key(|(name, _)| *name);
+        let (vars, coeffs): (Vec<_>, Vec<_>) = support
+            .into_iter()
+            .map(|(n, c)| (n.clone(), c.clone()))
+            .unzip();
+        let (lead, monic) =
+            crate::sir::LinearForm::normalize(&coeffs).ok_or("invalid symbolic denominator")?;
+        let atom = SmolStr::new(format!("__inv({})", monic.format_with_vars(&vars)));
+        table
+            .sym_rat_atoms
+            .entry(atom.clone())
+            .or_insert((vars, monic));
+        let inv = CRational::real(lead)
+            .inv()
+            .ok_or("zero symbolic denominator")?;
+        let factor = param(table.param(&atom)).scale(&inv);
+        let x = bounded_pow(&factor, power).ok_or(OVER_BUDGET)?;
+        out = bounded_mul(&out, &x).ok_or(OVER_BUDGET)?;
+    }
+    Ok(out)
+}
+
+/// A product of energy scales and of inverse linear forms in them, as a rational function;
+/// `None` when it carries another parameter.
+fn scale_of(word: &ParamWord, h0_params: &[SmolStr], table: &ModeTable) -> Option<SymRatFunc> {
+    let position = |name: &SmolStr| h0_params.iter().position(|p| p == name);
+    let mut scale = SymRatFunc::constant(CRational::one());
+    for &(var, power) in word.powers() {
+        let name = &table.params[var as usize];
+        if let Some((vars, form)) = table.sym_rat_atoms.get(name) {
+            let mut linear = vec![weyl_num::Rational::zero(); h0_params.len()];
+            for (var, c) in vars.iter().zip(&form.coeffs) {
+                if !c.is_zero() {
+                    let at = position(var)?;
+                    linear[at] = &linear[at] + c;
+                }
+            }
+            for _ in 0..power {
+                scale = scale.div_linear(&linear)?;
+            }
+        } else {
+            let x = SymRatFunc::var(position(name)?);
+            for _ in 0..power {
+                scale = scale.checked_mul(&x)?;
+            }
+        }
+    }
+    Some(scale)
+}
+
+/// Recombine inverse atoms with their scales before testing operator identities
+/// or deciding which variables remain in a downstream expansion. Keep distinct
+/// field words and powers of unrelated couplings separate.
+fn reduce_scales(op: SymFermi, table: &mut ModeTable) -> Result<SymFermi, String> {
+    if table.sym_rat_atoms.is_empty() || op.is_zero() {
+        return Ok(op);
+    }
+    let vars: Vec<_> = table
+        .sym_rat_atoms
+        .values()
+        .flat_map(|(vars, _)| vars.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut sums = BTreeMap::new();
+    for (Tensor(params, word), c) in op.terms() {
+        let (scale, rest) = params.partition(|id| {
+            let name = &table.params[id as usize];
+            vars.binary_search(name).is_ok() || table.sym_rat_atoms.contains_key(name)
+        });
+        let coeff = scale_of(&scale, &vars, table).ok_or(OVER_BUDGET)?.scale(c);
+        let sum: &mut SymRatFunc = sums.entry(Tensor(rest, word.clone())).or_default();
+        *sum = sum.checked_add(&coeff).ok_or(OVER_BUDGET)?;
+    }
+    let mut out = SymFermi::zero();
+    for (word, coeff) in sums {
+        if !coeff.is_zero() {
+            let scale = scale_nf(&coeff, &vars, table)?;
+            let term = SymFermi::monomial(word, CRational::one());
+            let product = bounded_mul(&scale, &term).ok_or(OVER_BUDGET)?;
+            if out.n_terms() + product.n_terms() > MAX_NF_TERMS {
+                return Err(OVER_BUDGET.into());
+            }
+            for (term, coeff) in product.terms() {
+                out.add_term(term.clone(), coeff);
+            }
+        }
+    }
+    within_nf(out).ok_or_else(|| OVER_BUDGET.into())
+}
+
+/// The terms of an operator whose parameters are all energy scales.
+fn scaled_terms(
+    op: &SymFermi,
+    h0_params: &[SmolStr],
+    table: &ModeTable,
+) -> Result<Vec<crate::sir::FermiTerm<SymRatFunc>>, String> {
+    let mut by_word: BTreeMap<FieldWord, SymRatFunc> = BTreeMap::new();
+    for (Tensor(params, word), c) in op.terms() {
+        let scale = scale_of(params, h0_params, table)
+            .ok_or("a coefficient is not a rational function of the energy scales of H₀")?
+            .scale(c);
+        let sum = by_word.entry(word.clone()).or_default();
+        *sum = sum.checked_add(&scale).ok_or(OVER_BUDGET)?;
+    }
+    let mut out = Vec::new();
+    for (word, coeff) in by_word {
+        if !coeff.is_zero() {
+            let unit = SymFermi::monomial(Tensor(ParamWord::identity(), word), CRational::one());
+            out.extend(terms_of(&unit)?.iter().map(|t| t.with_coeff(coeff.clone())));
+        }
+    }
+    Ok(out)
+}
+
+impl crate::hir::HirModule {
+    /// Validate the projected sector and bind its reference point consistently
+    /// for both static spin invariance and evaluation.
+    pub fn spin_manifold_request(
+        &self,
+        args: &[ExprId],
+    ) -> Result<(&SwModel, u32, Vec<weyl_num::Rational>), String> {
+        use crate::hir::HirModule;
+        use weyl_num::Rational as Q;
+        fn name(hir: &HirModule, id: ExprId) -> Option<&str> {
+            match &hir.exprs[id] {
+                Expr::Ref { name, indices, .. } if indices.is_empty() => Some(name),
+                Expr::ScalarRef(name) => Some(name),
+                _ => None,
+            }
+        }
+        fn rational(hir: &HirModule, id: ExprId) -> Result<Q, String> {
+            match hir.exprs[id] {
+                Expr::Number(n) => Ok(Q::from_i64(n)),
+                Expr::Neg(v) => Ok(-rational(hir, v)?),
+                Expr::Div(a, b) => {
+                    let d = rational(hir, b)?;
+                    if d.is_zero() {
+                        return Err("zero reference denominator".into());
+                    }
+                    Ok(rational(hir, a)? / d)
+                }
+                _ => Err("expected a rational reference point".into()),
+            }
+        }
+
+        let Some((&first, rest)) = args.split_first() else {
+            return Err("spin_manifold expects (expansion, N, reference values…)".into());
+        };
+        let model = name(self, first)
+            .and_then(|n| self.sw_model(n))
+            .ok_or("spin_manifold needs a named SW expansion")?;
+        let (spin, params) = match model {
+            SwModel::Numeric(m) => (&m.spin, &[][..]),
+            SwModel::Symbolic(m) => (&m.data.spin, m.h0_params.as_slice()),
+        };
+        if model.lattice().is_some()
+            || !model.spins().is_empty()
+            || !model.bose_modes().is_empty()
+            || spin.is_none()
+        {
+            return Err("spin_manifold needs a finite fermionic SW cluster with a verified spin rotation action".into());
+        }
+        let Some((&charge, bindings)) = rest.split_first() else {
+            return Err("spin_manifold requires the particle number".into());
+        };
+        let Expr::Number(n) = self.exprs[charge] else {
+            return Err("expected a nonnegative integer index".into());
+        };
+        let n = u32::try_from(n).map_err(|_| "expected a nonnegative integer index")?;
+        if n as usize > model.modes().len() {
+            return Err("particle number exceeds the available modes".into());
+        }
+        let mut values = vec![None; params.len()];
+        if bindings.len() != params.len() * 2 {
+            return Err(format!(
+                "bind each H₀ scale by name after N, as in spin_manifold(H_eff, 4, U, 4, J, 1); expected ({})",
+                params.join(", ")
+            ));
+        }
+        for pair in bindings.as_chunks::<2>().0 {
+            let key = name(self, pair[0]).ok_or("expected an H₀ parameter name")?;
+            let i = params
+                .iter()
+                .position(|p| p == key)
+                .ok_or_else(|| format!("unknown H₀ parameter {key}"))?;
+            if values[i].replace(rational(self, pair[1])?).is_some() {
+                return Err(format!("duplicate reference value for {key}"));
+            }
+        }
+        Ok((model, n, values.into_iter().flatten().collect()))
+    }
+}
+
+/// The largest order of a pCUT expansion that is computed at operator level.
+const MAX_PCUT_OPERATOR_ORDER: u32 = 8;
+
+/// A cluster model with the cluster it lives on.
+struct BuiltModel {
+    model: SwModel,
+    cluster: Cluster,
+    warnings: Vec<weyl_syntax::Diagnostic>,
+}
+
+/// Why an expansion has no cluster model.
+struct Rejection {
+    diagnostic: Box<weyl_syntax::Diagnostic>,
+    /// The cause is a failed expansion that is itself reported.
+    reported: bool,
+}
+
+/// `layout`, a model without terms, with the operators `(H₀, linear, higher)` written as terms by `terms`.
+fn with_terms<C: weyl_canonical::Coefficient>(
+    layout: &FermiSwModel,
+    h0: &SymFermi,
+    linear: &[(SmolStr, SymFermi)],
+    higher: &[(Vec<u8>, SymFermi)],
+    terms: impl Fn(&SymFermi) -> Result<Vec<crate::sir::FermiTerm<C>>, String>,
+) -> Result<FermiSwModel<C>, String> {
+    let layout = layout
+        .try_map(&|_| None)
+        .ok_or("the layout of a cluster model carries terms")?;
+    Ok(FermiSwModel {
+        h0: terms(h0)?,
+        perturbations: linear
+            .iter()
+            .map(|(var, op)| Ok((var.clone(), terms(op)?)))
+            .collect::<Result<_, String>>()?,
+        higher: higher
+            .iter()
+            .map(|(exponent, op)| Ok((exponent.clone(), terms(op)?)))
+            .collect::<Result<_, String>>()?,
+        ..layout
+    })
 }
 
 /// The largest number of uncapped (`max_occ == 0`) boson operators in a term.
@@ -649,7 +997,7 @@ impl Elaborator {
                 }
             }
             Expr::Number(n) => scalar(CRational::from_i64(*n)),
-            Expr::ScalarRef(_) if self.is_imaginary_ref(id) => scalar(table.imaginary()),
+            Expr::ScalarRef(_) if self.module.is_imaginary_unit(id) => scalar(table.imaginary()),
             Expr::ScalarRef(name) => match env.iter().rev().find(|(v, _)| v == name) {
                 Some(&(_, at)) => scalar(CRational::from_i64(at)),
                 None => self.cluster_param(name, table)?,
@@ -789,6 +1137,11 @@ impl Elaborator {
                 if let Some((obs_name, exp_name)) = self.dressed_defs.get(name) {
                     return self.dressed_nf(obs_name, exp_name, cluster, table);
                 }
+                if let Some((root, crate::hir::FourierDirection::ToReal)) =
+                    self.module.expansion_fourier.get(name)
+                {
+                    return self.effective_nf(root, cluster, table);
+                }
                 let Some(&body) = self.define_exprs.get(name) else {
                     return self.effective_nf(name, cluster, table);
                 };
@@ -813,7 +1166,11 @@ impl Elaborator {
     pub(in crate::elaborate) fn reads_expansion(&self, id: ExprId) -> Option<SmolStr> {
         let found = std::cell::RefCell::new(None);
         let expansion = |name: &str, _: Option<&CompIdx>| {
-            let name = SmolStr::new(name);
+            let name = self
+                .module
+                .expansion_fourier
+                .get(name)
+                .map_or_else(|| SmolStr::new(name), |(root, _)| root.clone());
             let read = self.expansion_roots(&name).is_some();
             if read {
                 found.borrow_mut().get_or_insert(name);
@@ -825,66 +1182,265 @@ impl Elaborator {
     }
 
     /// The effective Hamiltonian of the expansion `name` as an operator on `cluster`:
-    /// `H₀ + Σ_e x^e · terms[e]`, truncated at the order of the expansion. The host
-    /// computes the terms, once for each expansion.
+    /// `H₀ + Σ_e x^e · terms[e]`, truncated at the order of the expansion. Supports finite
+    /// clusters (numeric and symbolic `H₀`), periodic lattices (SW and pCUT), and pCUT
+    /// operator expansions.
     fn effective_nf(
         &self,
         name: &SmolStr,
         cluster: &Cluster,
         table: &mut ModeTable,
     ) -> Result<SymFermi, String> {
-        let model = self
-            .module
-            .sw_models
-            .iter()
-            .find(|m| m.name == *name)
-            .ok_or_else(|| match self.expansion_roots(name) {
-                Some(_) => format!(
-                    "`{name}` is expanded by pCUT, whose result is a series for each quantity and not an operator"
-                ),
-                None => format!("`{name}` is not defined"),
+        let model = self.module.operator_model(name).ok_or_else(|| {
+            match (
+                self.unavailable_operators.get(name),
+                self.expansion_roots(name),
+            ) {
+                (Some(reason), _) => {
+                    format!("the pCUT expansion `{name}` cannot be read as an operator: {reason}")
+                }
+                (None, Some(_)) => format!("the expansion `{name}` was rejected"),
+                (None, None) => format!("`{name}` is not defined"),
+            }
+        })?;
+        let effective = self.expansion_of(model)?;
+
+        if let (Some(model_lat), Some(target_lat)) = (*model.lattice(), cluster.lattice) {
+            let Ok(effective) = effective.numeric() else {
+                return Err(format!(
+                    "`{name}` has symbolic energy denominators on a lattice"
+                ));
+            };
+            let cell = effective.cell.as_ref().ok_or_else(|| {
+                format!("lattice expansion `{name}` did not produce per-cell operator templates")
             })?;
-        if model.lattice.is_some() || cluster.lattice.is_some() {
-            return Err(format!(
-                "`{name}` is expanded on a lattice of symbolic size, where it is a sum over cells and not an operator on one cluster"
-            ));
+            if model_lat.per_cell != target_lat.per_cell {
+                return Err(format!(
+                    "`{name}` is expanded on a lattice with a different unit cell"
+                ));
+            }
+            let (_, h0_expr) = self
+                .expansion_roots(name)
+                .ok_or_else(|| format!("missing unperturbed root for `{name}`"))?;
+            let mut total = self.cluster_nf(h0_expr, &mut Vec::new(), cluster, table, 0)?;
+            let (lx, ly) = (target_lat.dims.0 as i32, target_lat.dims.1 as i32);
+            let per_cell = target_lat.per_cell;
+            let nf = cluster.species.len() as u32;
+            let nb = cluster.bosons.len() as u32;
+            let ns = cluster.spins.len() as u32;
+            let target_spins = cluster.spin_sites();
+            let target_caps = cluster.boson_max_occ();
+
+            let map_mode =
+                |coord: (i32, i32, u32, u32), cx: i32, cy: i32, per_site: u32| -> Option<u32> {
+                    let (dx, dy, sub, spec) = coord;
+                    if sub >= per_cell || spec >= per_site {
+                        return None;
+                    }
+                    let x = (cx + dx).rem_euclid(lx) as u32;
+                    let y = (cy + dy).rem_euclid(ly) as u32;
+                    let site0 = per_cell * (x + target_lat.dims.0 * y) + sub;
+                    Some(site0 * per_site + spec)
+                };
+
+            for (exponent, terms) in &effective.terms {
+                let mut tiled_terms = Vec::with_capacity(terms.len() * (lx * ly) as usize);
+                for t in terms {
+                    let mut min_x = i32::MAX;
+                    let mut max_x = i32::MIN;
+                    let mut min_y = i32::MAX;
+                    let mut max_y = i32::MIN;
+                    let mut touch = |(dx, dy, _, _): (i32, i32, u32, u32)| {
+                        min_x = min_x.min(dx);
+                        max_x = max_x.max(dx);
+                        min_y = min_y.min(dy);
+                        max_y = max_y.max(dy);
+                    };
+                    for &m in t.create.iter().chain(&t.annihilate) {
+                        let coord = *cell.fermion_at.get(m as usize).ok_or_else(|| {
+                            format!("`{name}` fermion mode {m} out of cell bounds")
+                        })?;
+                        touch(coord);
+                    }
+                    for b in &t.bose {
+                        let coord = *cell.boson_at.get(b.mode as usize).ok_or_else(|| {
+                            format!("`{name}` boson mode {} out of cell bounds", b.mode)
+                        })?;
+                        touch(coord);
+                    }
+                    for s in &t.spin {
+                        let coord = *cell.spin_at.get(s.spin as usize).ok_or_else(|| {
+                            format!("`{name}` spin {} out of cell bounds", s.spin)
+                        })?;
+                        touch(coord);
+                    }
+                    if min_x <= max_x && (max_x - min_x >= lx || max_y - min_y >= ly) {
+                        return Err(format!(
+                            "`{name}` contains an operator spanning {}×{} unit cells that wraps around the target {}×{} periodic box",
+                            max_x - min_x + 1,
+                            max_y - min_y + 1,
+                            lx,
+                            ly
+                        ));
+                    }
+                }
+                for cy in 0..ly {
+                    for cx in 0..lx {
+                        for t in terms {
+                            let mut create = Vec::with_capacity(t.create.len());
+                            for &m in &t.create {
+                                let coord = *cell.fermion_at.get(m as usize).ok_or_else(|| {
+                                    format!("`{name}` fermion mode {m} out of cell bounds")
+                                })?;
+                                create.push(map_mode(coord, cx, cy, nf).ok_or_else(|| {
+                                    format!("`{name}` is expanded on a different fermion field")
+                                })?);
+                            }
+                            let mut annihilate = Vec::with_capacity(t.annihilate.len());
+                            for &m in &t.annihilate {
+                                let coord = *cell.fermion_at.get(m as usize).ok_or_else(|| {
+                                    format!("`{name}` fermion mode {m} out of cell bounds")
+                                })?;
+                                annihilate.push(map_mode(coord, cx, cy, nf).ok_or_else(|| {
+                                    format!("`{name}` is expanded on a different fermion field")
+                                })?);
+                            }
+                            let mut bose = Vec::with_capacity(t.bose.len());
+                            for b in &t.bose {
+                                let coord =
+                                    *cell.boson_at.get(b.mode as usize).ok_or_else(|| {
+                                        format!("`{name}` boson mode {} out of cell bounds", b.mode)
+                                    })?;
+                                bose.push(crate::sir::BosePower {
+                                    mode: map_mode(coord, cx, cy, nb).ok_or_else(|| {
+                                        format!("`{name}` is expanded on a different boson field")
+                                    })?,
+                                    create: b.create,
+                                    annihilate: b.annihilate,
+                                });
+                            }
+                            let mut spin = Vec::with_capacity(t.spin.len());
+                            for s in &t.spin {
+                                let coord =
+                                    *cell.spin_at.get(s.spin as usize).ok_or_else(|| {
+                                        format!("`{name}` spin {} out of cell bounds", s.spin)
+                                    })?;
+                                spin.push(crate::sir::SpinPower {
+                                    spin: map_mode(coord, cx, cy, ns).ok_or_else(|| {
+                                        format!("`{name}` is expanded on a different spin field")
+                                    })?,
+                                    shift: s.shift,
+                                    m2: s.m2,
+                                });
+                            }
+                            let mut f_sign_odd = false;
+                            let mut sort_modes = |modes: &mut [u32]| {
+                                for i in 1..modes.len() {
+                                    let mut j = i;
+                                    while j > 0 && modes[j - 1] > modes[j] {
+                                        modes.swap(j - 1, j);
+                                        f_sign_odd = !f_sign_odd;
+                                        j -= 1;
+                                    }
+                                }
+                            };
+                            sort_modes(&mut create);
+                            sort_modes(&mut annihilate);
+                            bose.sort_by_key(|b| b.mode);
+                            spin.sort_by_key(|s| s.spin);
+                            if bose.windows(2).any(|w| w[0].mode == w[1].mode)
+                                || spin.windows(2).any(|w| w[0].spin == w[1].spin)
+                            {
+                                return Err(format!(
+                                    "`{name}` wrapped two distinct cell operators onto the same site in the {}×{} periodic box",
+                                    lx, ly
+                                ));
+                            }
+                            let coeff = if f_sign_odd {
+                                -&t.coeff
+                            } else {
+                                t.coeff.clone()
+                            };
+                            tiled_terms.push(crate::sir::FermiTerm {
+                                create,
+                                annihilate,
+                                bose,
+                                spin,
+                                coeff,
+                            });
+                        }
+                    }
+                }
+                let term =
+                    lift_terms(&tiled_terms, &target_spins, &target_caps).ok_or_else(|| {
+                        format!("`{name}` names a spin its lattice cluster does not have")
+                    })?;
+                let term = self.at_order(term, &effective.vars, exponent, table)?;
+                total = within_nf(total.add(&term)).ok_or(OVER_BUDGET)?;
+            }
+            return Ok(total);
         }
-        if model.modes != cluster.mode_names()
-            || model.bose_modes != cluster.boson_names()
-            || model.spins != cluster.spin_sites()
-        {
-            return Err(format!("`{name}` is expanded on another cluster"));
+
+        check_same_cluster(model, cluster)?;
+        match (model, &effective) {
+            (SwModel::Numeric(m), SwEffective::Numeric(e)) => {
+                let h0 = [(Vec::new(), m.h0.clone())];
+                self.series_nf(model, &[], &e.vars, h0.iter().chain(&e.terms), table)
+            }
+            (SwModel::Symbolic(m), SwEffective::Symbolic(e)) => {
+                let h0 = [(Vec::new(), m.data.h0.clone())];
+                let series = h0.iter().chain(&e.data.terms);
+                self.series_nf(model, &m.h0_params, &e.data.vars, series, table)
+            }
+            _ => Err(format!(
+                "`{name}` is expanded over another coefficient field"
+            )),
         }
-        let (_, effective) = self
-            .effective
+    }
+
+    /// The effective Hamiltonian the host computes for `model`, computed once.
+    fn expansion_of(&self, model: &SwModel) -> Result<SwEffective, String> {
+        self.effective
             .borrow_mut()
-            .entry(name.clone())
+            .entry(model.name().clone())
             .or_insert_with(|| (self.host.expand)(model).map(|eff| (model.clone(), eff)))
             .clone()
-            .map_err(|d| d.message)?;
-        let lift = |terms: &[crate::sir::FermiTerm]| {
-            let poly =
-                crate::sir::mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
-                    .ok_or_else(|| format!("`{name}` names a spin its cluster does not have"))?;
-            Ok::<_, String>(SymFermi::from_terms(poly.terms().map(
-                |(Tensor(fermi, Tensor(bose, spin)), c)| {
-                    let word = Tensor(
-                        fermi.clone(),
-                        Tensor(bose.clone(), Tensor(spin.clone(), ParaWord::identity())),
-                    );
-                    (Tensor(ParamWord::identity(), word), c.clone())
-                },
-            )))
-        };
-        let mut total = lift(&model.h0)?;
-        for (exponent, terms) in &effective.terms {
-            let mut term = lift(terms)?;
-            for (var, power) in effective.vars.iter().zip(exponent) {
-                let x = bounded_pow(&self.cluster_param(var, table)?, u32::from(*power))
-                    .ok_or(OVER_BUDGET)?;
-                term = bounded_mul(&x, &term).ok_or(OVER_BUDGET)?;
-            }
-            total = within_nf(total.add(&term)).ok_or(OVER_BUDGET)?;
+            .map(|(_, effective)| effective)
+            .map_err(|d| d.message)
+    }
+
+    /// `x^exponent · op`.
+    fn at_order(
+        &self,
+        op: SymFermi,
+        vars: &[SmolStr],
+        exponent: &[u8],
+        table: &mut ModeTable,
+    ) -> Result<SymFermi, String> {
+        let mut out = op;
+        for (var, power) in vars.iter().zip(exponent) {
+            let x = bounded_pow(&self.cluster_param(var, table)?, u32::from(*power))
+                .ok_or(OVER_BUDGET)?;
+            out = bounded_mul(&x, &out).ok_or(OVER_BUDGET)?;
+        }
+        Ok(out)
+    }
+
+    /// `Σ_e x^e op_e` for a series of term lists on the cluster of `model`, whose
+    /// coefficients are functions of `h0_params`.
+    fn series_nf<'a, C: ScaleCoefficient + 'a>(
+        &self,
+        model: &SwModel,
+        h0_params: &[SmolStr],
+        vars: &[SmolStr],
+        series: impl Iterator<Item = &'a (Vec<u8>, Vec<crate::sir::FermiTerm<C>>)>,
+        table: &mut ModeTable,
+    ) -> Result<SymFermi, String> {
+        let mut total = SymFermi::zero();
+        for (exponent, terms) in series {
+            let op = C::lift(terms, model, h0_params, table)?;
+            let op = self.at_order(op, vars, exponent, table)?;
+            total = within_nf(total.add(&op)).ok_or(OVER_BUDGET)?;
         }
         Ok(total)
     }
@@ -898,60 +1454,21 @@ impl Elaborator {
     ) -> Result<SymFermi, String> {
         let model = self
             .module
-            .sw_models
-            .iter()
-            .find(|m| m.name == *expansion)
+            .sw_model(expansion)
             .ok_or_else(|| format!("`{expansion}` is not a Schrieffer–Wolff expansion"))?;
-        if model.lattice.is_some() || cluster.lattice.is_some() {
-            return Err(format!(
-                "`{expansion}` is expanded on a lattice of symbolic size; dressed operator normal form requires a finite cluster"
-            ));
-        }
-        if model.modes != cluster.mode_names()
-            || model.bose_modes != cluster.boson_names()
-            || model.spins != cluster.spin_sites()
-        {
-            return Err(format!("`{expansion}` is expanded on another cluster"));
-        }
-        let (_, effective) = self
-            .effective
-            .borrow_mut()
-            .entry(expansion.clone())
-            .or_insert_with(|| (self.host.expand)(model).map(|eff| (model.clone(), eff)))
-            .clone()
-            .map_err(|d| d.message)?;
-        let Some(series) = effective.dressed.get(observable) else {
-            return Err(format!(
-                "dressed observable `{observable}` was not computed for `{expansion}`"
-            ));
-        };
-        let lift = |terms: &[crate::sir::FermiTerm]| {
-            let poly =
-                crate::sir::mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
-                    .ok_or_else(|| {
-                        format!("`{expansion}` names a spin its cluster does not have")
-                    })?;
-            Ok::<_, String>(SymFermi::from_terms(poly.terms().map(
-                |(Tensor(fermi, Tensor(bose, spin)), c)| {
-                    let word = Tensor(
-                        fermi.clone(),
-                        Tensor(bose.clone(), Tensor(spin.clone(), ParaWord::identity())),
-                    );
-                    (Tensor(ParamWord::identity(), word), c.clone())
-                },
-            )))
-        };
-        let mut total = SymFermi::zero();
-        for (exponent, terms) in series {
-            let mut term = lift(terms)?;
-            for (var, power) in effective.vars.iter().zip(exponent) {
-                let x = bounded_pow(&self.cluster_param(var, table)?, u32::from(*power))
-                    .ok_or(OVER_BUDGET)?;
-                term = bounded_mul(&x, &term).ok_or(OVER_BUDGET)?;
+        check_same_cluster(model, cluster)?;
+        let missing =
+            || format!("dressed observable `{observable}` was not computed for `{expansion}`");
+        match self.expansion_of(model)? {
+            SwEffective::Numeric(e) => {
+                let series = e.dressed.get(observable).ok_or_else(missing)?;
+                self.series_nf(model, &[], &e.vars, series.iter(), table)
             }
-            total = within_nf(total.add(&term)).ok_or(OVER_BUDGET)?;
+            SwEffective::Symbolic(e) => {
+                let series = e.data.dressed.get(observable).ok_or_else(missing)?;
+                self.series_nf(model, &e.h0_params, &e.data.vars, series.iter(), table)
+            }
         }
-        Ok(total)
     }
 
     fn resolve_named_op_nf(
@@ -969,6 +1486,11 @@ impl Elaborator {
         if let Some((obs_name, exp_name)) = self.dressed_defs.get(name) {
             return self.dressed_nf(obs_name, exp_name, cluster, table);
         }
+        if let Some((root, crate::hir::FourierDirection::ToReal)) =
+            self.module.expansion_fourier.get(name)
+        {
+            return self.effective_nf(root, cluster, table);
+        }
         if let Some(&body) = self.define_exprs.get(name) {
             self.cluster_nf(body, &mut Vec::new(), cluster, table, depth + 1)
         } else {
@@ -977,7 +1499,7 @@ impl Elaborator {
     }
 
     fn doublet_pairs(&self, cluster: &Cluster) -> Option<Vec<(u32, u32)>> {
-        for (group, _, _) in &self.spin_rotations {
+        for (group, _) in &self.spin_rotations {
             if let Some(Ok(doublets)) = self.spin_doublets(group, cluster) {
                 return Some(doublets.0);
             }
@@ -1168,13 +1690,17 @@ impl Elaborator {
             ));
             return;
         }
-        // Follow chained `project` definitions back to the underlying expression or SW roots.
+        // Follow chained `project` / `dress` definitions back to the underlying expression or SW roots.
         let mut root_op = operator;
         let mut hops = 0usize;
-        while let Some((inner, _)) = self.projected_defs.get(root_op) {
-            root_op = inner;
-            hops += 1;
-            if hops > 64 {
+        while hops <= 64 {
+            if let Some((inner, _)) = self.projected_defs.get(root_op) {
+                root_op = inner;
+                hops += 1;
+            } else if let Some((_, exp)) = self.dressed_defs.get(root_op) {
+                root_op = exp;
+                hops += 1;
+            } else {
                 break;
             }
         }
@@ -1247,7 +1773,15 @@ impl Elaborator {
                 return;
             }
         };
-        if !h.commutator(&p).is_zero() {
+        let commutator = match reduce_scales(h.commutator(&p), &mut table) {
+            Ok(op) => op,
+            Err(msg) => {
+                self.diagnostics
+                    .push(fail(DiagCode::E0412, msg, "cannot check projection", ""));
+                return;
+            }
+        };
+        if !commutator.is_zero() {
             self.diagnostics.push(fail(
                 DiagCode::E0305,
                 format!(
@@ -1317,6 +1851,17 @@ impl Elaborator {
             ));
             return;
         };
+        if cluster.lattice.is_some() {
+            self.diagnostics.push(fail(
+                DiagCode::E0412,
+                format!(
+                    "`{name}`: `dress {observable} in {of}` is only supported on finite clusters; `{of}` is a periodic lattice expansion"
+                ),
+                "lattice dress unsupported",
+                "for translation-invariant lattice observables, use `one-particle weight of M in H_eff` or `structure factor of M in H_eff`",
+            ));
+            return;
+        }
         let Some(obs_typed) = self.module.types.named_types.get(observable).cloned() else {
             self.diagnostics.push(fail(
                 DiagCode::E0101,
@@ -1373,7 +1918,12 @@ impl Elaborator {
             }
         };
 
-        let Some(model_idx) = self.module.sw_models.iter().position(|m| m.name == *of) else {
+        let Some(model_idx) = self
+            .module
+            .operator_models
+            .iter()
+            .position(|m| m.name() == of)
+        else {
             self.diagnostics.push(fail(
                 DiagCode::E0412,
                 format!("`{name}`: internal: missing SW model for `{of}`"),
@@ -1382,11 +1932,7 @@ impl Elaborator {
             ));
             return;
         };
-        let vars: Vec<SmolStr> = self.module.sw_models[model_idx]
-            .perturbations
-            .iter()
-            .map(|(v, _)| v.clone())
-            .collect();
+        let vars = self.module.operator_models[model_idx].vars();
         let n_vars = vars.len();
         let mut by_exp: BTreeMap<Vec<u8>, SymFermi> = BTreeMap::new();
         for (Tensor(param, word), coeff) in nf.terms() {
@@ -1454,9 +2000,9 @@ impl Elaborator {
             poly_terms.push((vec![0u8; n_vars], Vec::new()));
         }
 
-        let model = &mut self.module.sw_models[model_idx];
-        if !model.dressed_probes.iter().any(|(n, _)| n == observable) {
-            model.dressed_probes.push((observable.clone(), poly_terms));
+        let probes = self.module.operator_models[model_idx].dressed_probes_mut();
+        if !probes.iter().any(|(n, _)| n == observable) {
+            probes.push((observable.clone(), poly_terms));
             // Invalidate cached expansion so downstream checks recompute with this probe.
             self.effective.borrow_mut().remove(of);
         }
@@ -1486,15 +2032,28 @@ impl Elaborator {
         self.module.types.set_expr(body_id, dressed_ty);
     }
 
-    /// Decide an exact operator equality `lhs = rhs` on a finite cluster when either side
-    /// references a projected, dressed, or expanded finite-cluster operator.
+    /// Decide an exact operator equality `lhs = rhs` on a finite cluster or periodic lattice
+    /// box when either side references a projected, dressed, or expanded operator.
     pub(in crate::elaborate) fn decide_cluster_equation(
         &self,
         lhs: ExprId,
         rhs: ExprId,
     ) -> Option<bool> {
-        let cluster = self.cluster_in(&[lhs, rhs], None).ok()?;
-        if cluster.lattice.is_some() || cluster.check_modes().is_err() {
+        let cluster = match self.cluster_in(&[lhs, rhs], None) {
+            Ok(c) => c,
+            Err(_) => {
+                let exp_name = self
+                    .reads_expansion(lhs)
+                    .or_else(|| self.reads_expansion(rhs))?;
+                let model = self.module.operator_model(&exp_name)?;
+                let lat = (*model.lattice())?;
+                // `host_box` multiplies `side` by bond range; pass the unscaled expansion reach
+                // so NNN/extended lattices do not double-scale the periodic box.
+                let unscaled_side = i64::from((model.order() + 2).min(lat.dims.0));
+                self.cluster_in(&[lhs, rhs], Some(unscaled_side)).ok()?
+            }
+        };
+        if cluster.lattice.is_none() && cluster.check_modes().is_err() {
             return None;
         }
         let mut table = ModeTable::default();
@@ -1504,7 +2063,7 @@ impl Elaborator {
         let r = self
             .cluster_nf(rhs, &mut Vec::new(), &cluster, &mut table, 0)
             .ok()?;
-        Some(l.sub(&r).is_zero())
+        Some(reduce_scales(l.sub(&r), &mut table).ok()?.is_zero())
     }
 
     /// `expand X ≔ SW of H around H₀ to O(…)`: check the premises of the expansion
@@ -1524,6 +2083,75 @@ impl Elaborator {
         trunc: &weyl_types::Trunc,
         span: weyl_syntax::Span,
     ) {
+        let kind = crate::sir::SwExpansionKind::SchriefferWolff;
+        match self.operator_model(name, target, around, trunc, span, kind) {
+            Ok(built) => {
+                self.diagnostics.extend(built.warnings);
+                // Spin-orbit coupling can break SU(2) while the local basis
+                // remains well defined. Keep the declaration independent
+                // of whether the Hamiltonian commutes with its generators.
+                if built.cluster.majoranas.is_empty()
+                    && self
+                        .spin_rotations
+                        .iter()
+                        .any(|(_, fields)| fields == &built.cluster.species)
+                {
+                    self.module.local_spin_bases.insert(name.clone());
+                }
+                self.module.operator_models.push(built.model);
+                self.sw_clusters.insert(name.clone(), built.cluster);
+            }
+            Err(rejection) if rejection.reported => {}
+            Err(rejection) => self.diagnostics.push(*rejection.diagnostic),
+        }
+    }
+
+    /// The operator-level model of a pCUT expansion, so that its effective Hamiltonian can
+    /// be read as an operator. A pCUT series does not need it, so a failure is not an
+    /// error of the expansion: it is kept for the statement that reads the operator.
+    pub(in crate::elaborate) fn pcut_operator_model(
+        &self,
+        decl: &crate::hir::ExpandDecl,
+        span: weyl_syntax::Span,
+    ) -> Result<SwModel, String> {
+        let order = decl
+            .primary_trunc
+            .minimum_degree()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let restricted = decl.sector.is_some()
+            || !decl.point.is_empty()
+            || !decl.zeroed.is_empty()
+            || !decl.integers.is_empty();
+        let built = if restricted {
+            Err("it is restricted to a sector or to special values of the parameters".to_owned())
+        } else if !(1..=MAX_PCUT_OPERATOR_ORDER).contains(&order) {
+            Err(format!(
+                "its order {order} is outside 1 to {MAX_PCUT_OPERATOR_ORDER}, the orders computed at operator level"
+            ))
+        } else {
+            self.operator_model(
+                &decl.name,
+                decl.target,
+                decl.around,
+                &decl.primary_trunc,
+                span,
+                crate::sir::SwExpansionKind::Pcut,
+            )
+            .map_err(|rejection| rejection.diagnostic.message)
+        };
+        built.map(|built| built.model)
+    }
+
+    fn operator_model(
+        &self,
+        name: &SmolStr,
+        target: ExprId,
+        around: ExprId,
+        trunc: &weyl_types::Trunc,
+        span: weyl_syntax::Span,
+        kind: crate::sir::SwExpansionKind,
+    ) -> Result<BuiltModel, Rejection> {
         use weyl_syntax::{DiagCode, Diagnostic};
         let fail = |code: DiagCode, message: String, label: &str, help: &str| {
             let mut d = if code == DiagCode::E0343 {
@@ -1540,15 +2168,26 @@ impl Elaborator {
             if !help.is_empty() {
                 d = d.with_help(help);
             }
-            d
+            Rejection {
+                diagnostic: Box::new(d),
+                reported: false,
+            }
         };
-        // On a lattice of symbolic size the model is written on a periodic box that no
-        // linked cluster of the requested order wraps around: a cluster of `n` terms of
-        // reach `r` spans at most `n r + 1` cells.
-        let reach = self
+        let mut warnings = Vec::new();
+        let mut reach = self
             .site_reach(target, &mut HashMap::new(), 0)
             .max(self.site_reach(around, &mut HashMap::new(), 0))
             .max(1);
+        if let Some(upstream) = self.reads_expansion(target)
+            && let Some((up_target, up_around)) = self.expansion_roots(&upstream)
+            && let Some(up_model) = self.module.operator_model(&upstream)
+        {
+            let up_reach = self
+                .site_reach(up_target, &mut HashMap::new(), 0)
+                .max(self.site_reach(up_around, &mut HashMap::new(), 0))
+                .max(1);
+            reach = reach.max(up_reach.saturating_mul(i64::from((*up_model.order()).max(1))));
+        }
         let steps = i64::from(trunc.minimum_degree().unwrap_or(3).saturating_sub(1).max(2));
         let cluster = match self.cluster_in(
             &[target, around],
@@ -1556,17 +2195,14 @@ impl Elaborator {
         ) {
             Ok(c) => c,
             Err(reason) => {
-                self.diagnostics.push(fail(
+                return Err(fail(
                     DiagCode::E0412,
                     reason,
                     "invalid SW cluster",
                     "use fields on one finite cluster, e.g. `given Λ : open chain of 2 sites`, or on a periodic chain, a torus or a plane of symbolic size",
                 ));
-                return;
             }
         };
-        // Fermion configurations are 64-bit words in the expansion's ground-space bound and
-        // in the oracle; boson modes and spins are numbered the same way.
         let count = |fields: usize| i128::from(cluster.n_sites) * fields as i128;
         let (n_fermi, n_bose, n_spin) = (
             count(cluster.species.len()),
@@ -1575,7 +2211,7 @@ impl Elaborator {
         );
         let over = |n: i128| cluster.lattice.is_none() && n > 64;
         if n_fermi + n_bose + n_spin == 0 || over(n_fermi) || over(n_bose) || over(n_spin) {
-            self.diagnostics.push(fail(
+            return Err(fail(
                 DiagCode::E0412,
                 format!(
                     "the cluster has {n_fermi} fermion modes, {n_bose} boson modes and {n_spin} spins; the expansion supports up to 64 of each and at least one in all"
@@ -1583,7 +2219,6 @@ impl Elaborator {
                 "cluster size out of range",
                 "",
             ));
-            return;
         }
         let mut table = ModeTable::default();
         {
@@ -1619,15 +2254,15 @@ impl Elaborator {
                     .borrow()
                     .values()
                     .any(|res| matches!(res, Err(diag) if diag.message == msg));
-                if !reported_by_host {
-                    self.diagnostics.push(fail(
+                return Err(Rejection {
+                    reported: reported_by_host,
+                    ..fail(
                         DiagCode::E0412,
                         format!("the Hamiltonian cannot be written on the cluster: {msg}"),
                         "no exact cluster normal form",
                         "supply polynomial matrix elements on the declared sites",
-                    ));
-                }
-                return;
+                    )
+                });
             }
         };
         let orders = self
@@ -1641,17 +2276,21 @@ impl Elaborator {
                 .into_iter()
                 .all(|(id, op)| eval(id, &mut table).is_ok_and(|image| image == *op))
             {
-                self.diagnostics.push(fail(
+                return Err(fail(
                     DiagCode::E0305,
                     format!("the cluster Hamiltonian must preserve ℤ_{n} charge"),
                     "charge neutrality failed",
                     "pair generators with their adjoints",
                 ));
-                return;
             }
         }
         table.charge_action = None;
-        let v = h.sub(&h0);
+        let mut reduce = |op| {
+            reduce_scales(op, &mut table)
+                .map_err(|msg| fail(DiagCode::E0412, msg, "cannot reduce symbolic scales", ""))
+        };
+        let v = reduce(h.sub(&h0))?;
+        let h0 = reduce(h0)?;
         let mixed = !cluster.bosons.is_empty() || !cluster.spins.is_empty();
 
         for (label, op) in [
@@ -1661,9 +2300,11 @@ impl Elaborator {
             if !op.is_hermitian()
                 || (!orders.contains(&2) && op.grade() != Some(weyl_canonical::Grade::Even))
             {
-                self.diagnostics.push(fail(
+                return Err(fail(
                     DiagCode::E0301,
-                    format!("{label} of `{name}` is not a Hermitian, parity-even operator on the cluster"),
+                    format!(
+                        "{label} of `{name}` is not a Hermitian, parity-even operator on the cluster"
+                    ),
                     "Schrieffer–Wolff needs Hermitian H₀ and V",
                     if self.index_i_is_a_factor(target, false, 0) {
                         "a factor `i` under `Σ_i` is the summation index, not the imaginary unit; name the index differently, e.g. `Σ_j`"
@@ -1671,36 +2312,96 @@ impl Elaborator {
                         ""
                     },
                 ));
-                return;
             }
         }
-        // H₀ must be numeric: its level spacings are the energy denominators.
-        let symbolic: Vec<&str> = h0
-            .terms()
-            .flat_map(|(Tensor(p, _), _)| {
-                p.powers()
-                    .iter()
-                    .map(|(v, _)| table.params[*v as usize].as_str())
-            })
-            .collect();
-        if let Some(first) = symbolic.first() {
-            self.diagnostics.push(fail(
-                DiagCode::E0412,
-                format!("the unperturbed Hamiltonian depends on the symbolic parameter `{first}`; its level spacings must be rational numbers"),
-                "symbolic energy denominator",
-                &format!("choose it as the unit of energy (`units {first} = 1`) or write a number"),
-            ));
-            return;
+
+        let mut h0_params: Vec<SmolStr> = Vec::new();
+        let mut push_h0_param = |p: &SmolStr| {
+            if !h0_params.contains(p) {
+                h0_params.push(p.clone());
+            }
+        };
+        for (Tensor(p, _), _) in h0.terms() {
+            for (v_idx, _) in p.powers() {
+                let pname = &table.params[*v_idx as usize];
+                if let Some((atom_vars, _)) = table.sym_rat_atoms.get(pname) {
+                    for av in atom_vars {
+                        push_h0_param(av);
+                    }
+                } else {
+                    push_h0_param(pname);
+                }
+            }
         }
-        // V = Σ_j x_j V_j + Σ_e x^e V_e: the terms linear in one parameter, and on a
-        // finite cluster the terms of higher degree, which a Hamiltonian that is itself
-        // the result of an expansion has.
+        // The table also contains denominators of terms that cancelled.
+        for (Tensor(params, _), _) in v.terms() {
+            for &(id, _) in params.powers() {
+                if let Some((vars, _)) = table.sym_rat_atoms.get(&table.params[id as usize]) {
+                    for var in vars {
+                        push_h0_param(var);
+                    }
+                }
+            }
+        }
+
+        if !h0_params.is_empty() {
+            if cluster.lattice.is_some() || kind == crate::sir::SwExpansionKind::Pcut {
+                return Err(fail(
+                    DiagCode::E0412,
+                    format!(
+                        "symbolic energy denominators in `{}` are supported for finite-cluster Schrieffer–Wolff expansions",
+                        h0_params[0]
+                    ),
+                    "symbolic energy denominator",
+                    &format!(
+                        "choose `{}` as the unit of energy (`units {} = 1`) or expand on a finite cluster",
+                        h0_params[0], h0_params[0]
+                    ),
+                ));
+            }
+            // The energies are rational functions of the scales only if H₀ splits into
+            // commuting operators, one for each function that multiplies them.
+            let mut groups: Vec<(SymRatFunc, SymFermi)> = Vec::new();
+            for (Tensor(params, word), coeff) in h0.terms() {
+                let Some(scale) = scale_of(params, &h0_params, &table) else {
+                    return Err(fail(
+                        DiagCode::E0412,
+                        "failed to factor symbolic H₀ scale".into(),
+                        "symbolic energy denominator",
+                        "",
+                    ));
+                };
+                let op =
+                    SymFermi::monomial(Tensor(ParamWord::identity(), word.clone()), coeff.clone());
+                match groups.iter_mut().find(|(s, _)| *s == scale) {
+                    Some((_, sum)) => *sum = sum.add(&op),
+                    None => groups.push((scale, op)),
+                }
+            }
+            let commute = |a: &SymFermi, b: &SymFermi| {
+                bounded_bracket(a, b, false).is_some_and(|c| c.is_zero())
+            };
+            if !(1..groups.len()).all(|j| (0..j).all(|i| commute(&groups[i].1, &groups[j].1))) {
+                return Err(fail(
+                    DiagCode::E0412,
+                    "the symbolic components of H₀ do not mutually commute; energy denominators are not rational functions of the symbolic parameters".into(),
+                    "non-commuting symbolic H₀",
+                    "use commuting symbolic terms in H₀ or substitute numeric values",
+                ));
+            }
+        }
+
+        // The energy scales stay in the operators, the small parameters come out of them.
+        let is_scale = |var: u32| {
+            let name = &table.params[var as usize];
+            h0_params.contains(name) || table.sym_rat_atoms.contains_key(name)
+        };
         let mut perturbations: Vec<(SmolStr, SymFermi)> = Vec::new();
-        let mut products: Vec<(&[(u32, u16)], SymFermi)> = Vec::new();
+        let mut products: Vec<(Vec<(u32, u16)>, SymFermi)> = Vec::new();
         for (Tensor(params, word), coeff) in v.terms() {
-            let term =
-                SymFermi::monomial(Tensor(ParamWord::identity(), word.clone()), coeff.clone());
-            match params.powers() {
+            let (scale, small) = params.partition(is_scale);
+            let term = SymFermi::monomial(Tensor(scale, word.clone()), coeff.clone());
+            match small.powers() {
                 [(var, 1)] => {
                     let var_name = table.params[*var as usize].clone();
                     match perturbations.iter_mut().find(|(n, _)| *n == var_name) {
@@ -1708,34 +2409,24 @@ impl Elaborator {
                         None => perturbations.push((var_name, term)),
                     }
                 }
-                powers if !powers.is_empty() && cluster.lattice.is_none() => {
-                    match products.iter_mut().find(|(p, _)| *p == powers) {
+                powers if !powers.is_empty() => {
+                    match products.iter_mut().find(|(p, _)| p == powers) {
                         Some((_, op)) => *op = op.add(&term),
-                        None => products.push((powers, term)),
+                        None => products.push((powers.to_vec(), term)),
                     }
                 }
-                powers => {
-                    let (message, label, help) = if powers.is_empty() {
-                        (
-                            "a term of the perturbation carries no small parameter",
-                            "no small parameter",
-                            "terms without a parameter belong to H₀",
-                        )
-                    } else {
-                        (
-                            "on a lattice of symbolic size every term of the perturbation must be linear in exactly one small parameter",
-                            "not linear in a small parameter",
-                            "expand a Hamiltonian with products of parameters on a finite cluster",
-                        )
-                    };
-                    self.diagnostics
-                        .push(fail(DiagCode::E0412, message.into(), label, help));
-                    return;
+                _ => {
+                    return Err(fail(
+                        DiagCode::E0412,
+                        "a term of the perturbation carries no small parameter".into(),
+                        "no small parameter",
+                        "terms without a parameter belong to H₀",
+                    ));
                 }
             }
         }
         for (powers, _) in &products {
-            for (var, _) in *powers {
+            for (var, _) in powers {
                 let var_name = &table.params[*var as usize];
                 if !perturbations.iter().any(|(n, _)| n == var_name) {
                     perturbations.push((var_name.clone(), SymFermi::zero()));
@@ -1746,13 +2437,13 @@ impl Elaborator {
         for (powers, op) in products {
             let mut exponent = vec![0u8; perturbations.len()];
             for (var, power) in powers {
-                let var_name = &table.params[*var as usize];
+                let var_name = &table.params[var as usize];
                 let at = perturbations
                     .iter()
                     .position(|(n, _)| n == var_name)
                     .expect("every parameter of a product is listed");
-                let Ok(power) = u8::try_from(*power) else {
-                    self.diagnostics.push(fail(
+                let Ok(power) = u8::try_from(power) else {
+                    return Err(fail(
                         DiagCode::E0412,
                         format!(
                             "`{name}`: the perturbation carries `{var_name}` to the power {power}"
@@ -1760,20 +2451,20 @@ impl Elaborator {
                         "power of a small parameter out of range",
                         "",
                     ));
-                    return;
                 };
                 exponent[at] = power;
             }
             higher.push((exponent, op));
         }
         if perturbations.is_empty() {
-            self.diagnostics.push(fail(
+            return Err(fail(
                 DiagCode::E0412,
-                format!("`{name}`: the Hamiltonian equals its unperturbed part, there is nothing to expand in"),
+                format!(
+                    "`{name}`: the Hamiltonian equals its unperturbed part, there is nothing to expand in"
+                ),
                 "no perturbation",
                 "",
             ));
-            return;
         }
         let var_of = |exponent: &[u8]| {
             exponent
@@ -1792,13 +2483,14 @@ impl Elaborator {
                     .and_then(|(e, _)| var_of(e))
             })
         {
-            self.diagnostics.push(fail(
+            return Err(fail(
                 DiagCode::E0412,
-                format!("`{name}`: the energy that the perturbation in `{var}` transfers under the unperturbed Hamiltonian depends on a boson occupation, so it takes infinitely many values and the energy denominators are not numbers"),
+                format!(
+                    "`{name}`: the energy that the perturbation in `{var}` transfers under the unperturbed Hamiltonian depends on a boson occupation, so it takes infinitely many values and the energy denominators are not numbers"
+                ),
                 "unbounded energy transfer",
                 "keep H₀ at most quadratic in every boson mode the perturbation changes, with no coupling of that mode's occupation to an operator the perturbation changes",
             ));
-            return;
         }
         if !trunc.vars.is_empty() {
             let missing: Vec<&str> = perturbations
@@ -1827,18 +2519,17 @@ impl Elaborator {
                         extra.join(", ")
                     ));
                 }
-                self.diagnostics.push(fail(
+                return Err(fail(
                     DiagCode::E0412,
                     format!("`{name}`: {}", detail.join("; ")),
                     "mismatched expansion parameter",
                     "expand to a remainder ideal over the same small parameters that appear in V",
                 ));
-                return;
             }
         }
         let min_rem_degree = trunc.minimum_degree().unwrap_or(3);
         if min_rem_degree <= 1 {
-            self.diagnostics.push(fail(
+            return Err(fail(
                 DiagCode::E0412,
                 format!(
                     "`{name}`: Schrieffer–Wolff expansion requires a truncation remainder of order at least 2 (got {min_rem_degree})"
@@ -1846,17 +2537,20 @@ impl Elaborator {
                 "truncation order too low",
                 "specify a remainder of order at least 2, such as `to O(t²)`",
             ));
-            return;
         }
         let order = min_rem_degree - 1;
-        let unreduced = mixed || cluster.lattice.is_some() || !higher.is_empty();
-        // A declared symmetry of H₀ under which every V_j transforms by a one-dimensional
-        // representation χ_j grades the expansion: the order-e term transforms by Π χ_j^{e_j},
-        // so H_eff can be reduced onto the operators of those characters.
+        let unreduced = mixed
+            || !h0_params.is_empty()
+            || cluster.lattice.is_some()
+            || !higher.is_empty()
+            || kind == crate::sir::SwExpansionKind::Pcut;
         let mut symmetry = None;
         let mut broken = Vec::new();
-        if mixed && !self.symmetry_actions.is_empty() {
-            self.diagnostics.push(
+        if kind == crate::sir::SwExpansionKind::SchriefferWolff
+            && mixed
+            && !self.symmetry_actions.is_empty()
+        {
+            warnings.push(
                 Diagnostic::warning(
                     DiagCode::E0343,
                     format!(
@@ -1869,7 +2563,7 @@ impl Elaborator {
         for raw in self.symmetry_actions.iter().filter(|_| !unreduced) {
             let (group, data) = match self.resolve_action(raw, &cluster) {
                 Ok(x) => x,
-                Err(_) => continue, // reported by the invariance claim, if any
+                Err(_) => continue,
             };
             let h0_invariant = split_by_params(&h0)
                 .is_some_and(|ps| ps.iter().all(|p| weyl_rep::is_invariant(&group, p)));
@@ -1893,7 +2587,7 @@ impl Elaborator {
             broken.push(&raw.group);
         }
         if symmetry.is_none() && !broken.is_empty() {
-            self.diagnostics.push(
+            warnings.push(
                 Diagnostic::warning(
                     DiagCode::E0520,
                     format!(
@@ -1904,9 +2598,12 @@ impl Elaborator {
                 .with_primary_label(span, "no symmetry to reduce by"),
             );
         }
-        // Spin rotations commuting with H₀ and every V_j bound the couplings on P₀ further.
         let mut spin = None;
-        for (group, _, _) in self.spin_rotations.iter().filter(|_| !mixed) {
+        for (group, _) in self
+            .spin_rotations
+            .iter()
+            .filter(|_| !mixed && kind == crate::sir::SwExpansionKind::SchriefferWolff)
+        {
             let Some(Ok(doublets)) = self.spin_doublets(group, &cluster) else {
                 continue;
             };
@@ -1923,38 +2620,16 @@ impl Elaborator {
                 break;
             }
         }
-        let terms = terms_of(&h0).and_then(|h0| {
-            let perturbations = perturbations
-                .iter()
-                .map(|(n, op)| Ok((n.clone(), terms_of(op)?)))
-                .collect::<Result<Vec<_>, String>>()?;
-            let higher = higher
-                .iter()
-                .map(|(e, op)| Ok((e.clone(), terms_of(op)?)))
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok((h0, perturbations, higher))
-        });
-        let (h0, perturbations, higher) = match terms {
-            Ok(t) => t,
-            Err(msg) => {
-                self.diagnostics.push(fail(
-                    DiagCode::E0343,
-                    format!("`{name}`: {msg}"),
-                    "SW requires a representable energy decomposition",
-                    "supply an exact representation over ℚ(i)",
-                ));
-                return;
-            }
-        };
-        self.module.sw_models.push(crate::sir::FermiSwModel {
-            physical: table.physical,
+        let layout: FermiSwModel = FermiSwModel {
+            physical: table.physical.clone(),
+            kind,
             symmetry,
             spin,
             name: name.clone(),
             modes: cluster.mode_names(),
-            h0,
-            perturbations,
-            higher,
+            h0: Vec::new(),
+            perturbations: Vec::new(),
+            higher: Vec::new(),
             order,
             bose_modes: cluster.boson_names(),
             bose_max_occ: cluster.boson_max_occ(),
@@ -1964,8 +2639,33 @@ impl Elaborator {
             lattice: cluster.lattice,
             probes: Vec::new(),
             dressed_probes: Vec::new(),
-        });
-        self.sw_clusters.insert(name.clone(), cluster);
+        };
+        let model = if h0_params.is_empty() {
+            with_terms(&layout, &h0, &perturbations, &higher, terms_of).map(SwModel::Numeric)
+        } else {
+            with_terms(&layout, &h0, &perturbations, &higher, |op| {
+                scaled_terms(op, &h0_params, &table)
+            })
+            .map(|data| {
+                SwModel::Symbolic(crate::sir::Symbolic {
+                    h0_params: h0_params.clone(),
+                    data,
+                })
+            })
+        };
+        let model = model.map_err(|msg| {
+            fail(
+                DiagCode::E0343,
+                format!("`{name}`: {msg}"),
+                "SW requires a representable energy decomposition",
+                "supply an exact representation over ℚ(i)",
+            )
+        })?;
+        Ok(BuiltModel {
+            model,
+            cluster,
+            warnings,
+        })
     }
 
     /// `I(k) ≔ one-particle weight of M in X`: write the observable `M` on the cluster of
@@ -2027,10 +2727,14 @@ impl Elaborator {
                 return;
             }
         };
-        if let Some(model) = self.module.sw_models.iter_mut().find(|m| m.name == *of)
-            && !model.probes.iter().any(|(name, _)| name == observable)
+        if let Some(model) = self
+            .module
+            .operator_models
+            .iter_mut()
+            .find(|m| m.name() == of)
+            && !model.probes().iter().any(|(name, _)| name == observable)
         {
-            model.probes.push((observable.clone(), terms));
+            model.probes_mut().push((observable.clone(), terms));
         }
     }
 
@@ -2415,12 +3119,27 @@ impl Elaborator {
         cluster: &Cluster,
     ) -> Option<Result<weyl_rep::spin::Doublets, (weyl_syntax::ClaimCause, String)>> {
         use weyl_syntax::ClaimCause;
-        let (_, up, down) = self.spin_rotations.iter().find(|(n, _, _)| n == name)?;
+        let (_, fields) = self.spin_rotations.iter().find(|(n, _)| n == name)?;
         if let Err(err) = cluster.check_modes() {
             return Some(Err((ClaimCause::ResourceLimit, err)));
         }
+        if fields.iter().any(|field| cluster.majoranas.contains(field)) {
+            return Some(Err((
+                ClaimCause::InvalidAction,
+                format!("spin doublets of `{name}` cannot contain Majorana fields"),
+            )));
+        }
         let pairs: Option<Vec<(u32, u32)>> = (1..=cluster.n_sites)
-            .map(|site| Some((cluster.mode(up, site)?, cluster.mode(down, site)?)))
+            .flat_map(|site| {
+                fields
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(move |pair| (site, pair))
+            })
+            .map(|(site, pair)| {
+                Some((cluster.mode(&pair[0], site)?, cluster.mode(&pair[1], site)?))
+            })
             .collect();
         Some(match pairs {
             // On the periodic box of a lattice the doublets are distinct by construction and
@@ -2434,9 +3153,87 @@ impl Elaborator {
             }
             None => Err((
                 ClaimCause::Unsupported,
-                format!("`{up}` and `{down}` must both be fermion fields on the cluster"),
+                format!("all spin doublets of `{name}` must be fermion fields on the cluster"),
             )),
         })
+    }
+
+    /// Prove invariance of each density before summing its translates. The two
+    /// site labels below are formal distinct modes for the ends of a bond.
+    /// Never infer an infinite-lattice identity from a periodic spectrum.
+    fn invariant_densities(&self, target: ExprId, sym: &str) -> Option<()> {
+        let cluster = self.cluster_in(&[target], Some(3)).ok()?;
+        cluster.lattice.as_ref()?;
+        let rotations = self.spin_doublets(sym, &cluster)?.ok()?;
+        let mut table = ModeTable::default();
+        let mut pending = vec![(target, false)];
+        let mut seen = std::collections::HashSet::new();
+        while let Some((id, inside)) = pending.pop() {
+            if !seen.insert((id, inside)) {
+                continue;
+            }
+            match &self.module.exprs[id] {
+                Expr::Ref { name, indices, .. } if !inside && indices.is_empty() => {
+                    if self.projected_defs.contains_key(name)
+                        || self.dressed_defs.contains_key(name)
+                    {
+                        return None;
+                    }
+                    pending.push((*self.define_exprs.get(name)?, false));
+                }
+                Expr::Sum {
+                    binder,
+                    domain,
+                    body,
+                } if !inside => {
+                    let mut env = vec![(binder.clone(), 1)];
+                    if let crate::DomainExpr::Bonds { partner } = domain {
+                        if partner == binder {
+                            return None;
+                        }
+                        env.push((partner.clone(), 2));
+                    }
+                    // Site indices must occur only as mode labels. A numerical
+                    // coefficient such as (i - 1) could vanish at the chosen label.
+                    let mut names = std::collections::BTreeSet::new();
+                    crate::query::collect_refs(&self.module, *body, &mut names);
+                    if env.iter().any(|(var, _)| names.contains(var)) {
+                        return None;
+                    }
+                    let op = self
+                        .cluster_nf(*body, &mut env, &cluster, &mut table, 0)
+                        .ok()?;
+                    if !split_by_params(&op)?
+                        .iter()
+                        .all(|piece| rotations.commutes(piece))
+                    {
+                        return None;
+                    }
+                    pending.push((*body, true));
+                }
+                Expr::Gen {
+                    site: SiteExpr::Var(v) | SiteExpr::Raw(v),
+                    ..
+                } if inside && v.parse::<i64>().is_err() => {}
+                Expr::Number(_) | Expr::ScalarRef(_) => {}
+                Expr::Neg(a) | Expr::Adjoint(a) => pending.push((*a, inside)),
+                Expr::Scale(s, a) => {
+                    let mut scalar = s;
+                    while let ScalarExpr::Neg(inner) = scalar {
+                        scalar = inner;
+                    }
+                    if let ScalarExpr::Expr(e) = scalar {
+                        pending.push((*e, inside));
+                    }
+                    pending.push((*a, inside));
+                }
+                Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
+                    pending.extend([(*a, inside), (*b, inside)]);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
     }
 
     /// `claim H : invariant under 𝒮` for spin rotations: `H` commutes with `S⁺`, `S⁻` and
@@ -2448,7 +3245,36 @@ impl Elaborator {
         span: weyl_syntax::Span,
     ) -> Option<weyl_syntax::ClaimDecision> {
         use weyl_syntax::{ClaimFailure, DiagCode};
-        let cluster = self.cluster(&[target]).ok()?;
+        // A fixed-charge spectral subspace of invariant H₀ is invariant.
+        // The source model records only actions checked on every input
+        // coefficient. The SW pass additionally reconstructs every ladder.
+        let mut body = target;
+        let mut seen = BTreeSet::new();
+        while let Expr::Ref { name, indices, .. } = &self.module.exprs[body]
+            && indices.is_empty()
+            && let Some(&next) = self.define_exprs.get(name)
+        {
+            if !seen.insert(body) {
+                return None;
+            }
+            body = next;
+        }
+        if let Expr::Call { callee, args } = &self.module.exprs[body]
+            && callee == "spin_manifold"
+        {
+            let (model, _, _) = self.module.spin_manifold_request(args).ok()?;
+            let rotation = match model {
+                SwModel::Numeric(m) => &m.spin,
+                SwModel::Symbolic(m) => &m.data.spin,
+            };
+            return rotation
+                .as_ref()
+                .filter(|s| s.group == sym_name)
+                .map(|_| Ok(()));
+        }
+        let Ok(cluster) = self.cluster(&[target]) else {
+            return self.invariant_densities(target, sym_name).map(Ok);
+        };
         let doublets = match self.spin_doublets(sym_name, &cluster)? {
             Ok(d) => d,
             Err((cause, err)) => {
@@ -2465,6 +3291,7 @@ impl Elaborator {
         let op = self
             .cluster_nf(target, &mut Vec::new(), &cluster, &mut table, 0)
             .ok()?;
+        let op = reduce_scales(op, &mut table).ok()?;
         let pieces = split_by_params(&op)?;
         for (piece, params) in pieces.iter().zip(param_labels(&op, &table)) {
             if doublets.commutes(piece) {
@@ -2579,6 +3406,7 @@ impl Elaborator {
         let op = self
             .cluster_nf(target, &mut Vec::new(), &cluster, &mut table, 0)
             .ok()?;
+        let op = reduce_scales(op, &mut table).ok()?;
         let pieces = split_by_params(&op)?;
         let names = cluster.mode_names();
         let show = |p: &FermiPoly| {
@@ -2678,6 +3506,84 @@ fn param_labels(op: &SymFermi, table: &ModeTable) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inverse_forms_cancel_in_operator_coefficients() {
+        use weyl_num::Rational as Q;
+        let mut table = ModeTable::default();
+        let vars = ["U".into(), "J".into()];
+        let one = SymRatFunc::constant(CRational::one());
+        let inv = one.div_linear(&[Q::one(), Q::from_i64(2)]).unwrap();
+        let reversed = one.div_linear(&[Q::from_i64(2), Q::one()]).unwrap();
+        let a = scale_nf(&inv, &vars, &mut table).unwrap();
+        let b = scale_nf(&reversed, &["J".into(), "U".into()], &mut table).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(table.sym_rat_atoms.len(), 1);
+        let u = scale_nf(&SymRatFunc::var(0), &vars, &mut table).unwrap();
+        let j = scale_nf(&SymRatFunc::var(1), &vars, &mut table).unwrap();
+        let form = u.add(&j.scale(&CRational::from_i64(2)));
+        let identity = form.mul(&a).sub(&scalar(CRational::one()));
+        assert!(reduce_scales(identity, &mut table).unwrap().is_zero());
+        assert!(
+            !reduce_scales(u.mul(&a).sub(&scalar(CRational::one())), &mut table)
+                .unwrap()
+                .is_zero()
+        );
+
+        let inv_u = one.div_linear(&[Q::zero(), Q::one()]).unwrap();
+        let inv_u = scale_nf(&inv_u, &["J".into(), "U".into()], &mut table).unwrap();
+        assert_eq!(table.sym_rat_atoms["__inv(U)"].0, ["U"]);
+        // 1/U - 1/(U+2J) = 2J/(U(U+2J)).
+        let diff = inv_u
+            .sub(&a)
+            .sub(&j.mul(&inv_u).mul(&a).scale(&CRational::from_i64(2)));
+        assert!(reduce_scales(diff, &mut table).unwrap().is_zero());
+    }
+
+    #[test]
+    fn majorana_fields_do_not_form_complex_spin_doublets() {
+        use weyl_syntax::FileId;
+        let src = "
+given Λ : open chain of 2 sites
+given ξ, η : Majorana on vertices(Λ)
+given 𝒮 : spin rotations of (ξ, η)
+define H ≔ ξ_1 ξ_1 + η_1 η_1
+claim H : invariant under 𝒮
+";
+        let parsed = weyl_syntax::parse(src, FileId(0));
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let result = crate::elaborate(&parsed.syntax(), FileId(0));
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.is_error() && d.message.contains("Majorana")),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn spin_claims_follow_manifold_aliases_and_check_sector_arguments() {
+        use weyl_syntax::FileId;
+        let src = include_str!("../../../../../examples/spin_manifold_sw.weyl")
+            .replace("claim  M : invariant", "define R ≔ M\nclaim  R : invariant");
+        for (args, valid) in [("3", true), ("7", false), ("3, t, 2", false)] {
+            let source = src.replace(
+                "spin_manifold(H_eff, 3)",
+                &format!("spin_manifold(H_eff, {args})"),
+            );
+            let parsed = weyl_syntax::parse(&source, FileId(0));
+            assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+            let result = crate::elaborate(&parsed.syntax(), FileId(0));
+            assert_eq!(
+                !result.diagnostics.iter().any(|d| d.is_error()),
+                valid,
+                "{:?}",
+                result.diagnostics
+            );
+        }
+    }
 
     #[test]
     fn a_written_out_sum_ranges_over_its_own_lattice_only() {

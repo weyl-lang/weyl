@@ -135,6 +135,7 @@ impl ProofLog {
 }
 
 /// A proof attempt on one statement.
+#[derive(Clone)]
 pub struct Sandbox {
     project: LeanProject,
     theorem: String,

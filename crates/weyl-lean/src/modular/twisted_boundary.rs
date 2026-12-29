@@ -3,8 +3,13 @@
 //! via induction, the relative tensor product and all branching ranks.
 //! For other pointed boundaries it checks braided subgroup multiplication
 //! and computes the same data in the category of modules over that algebra.
+mod duality;
+mod intertwiner;
 mod lift;
+mod matrix;
 mod monomial;
+mod monomial_lift;
+mod stabilizer;
 mod subgroup;
 use super::{Certificate, Fact, ModularCategory, ModularClaim, Witnesses, entries};
 use std::fmt::Write;
@@ -31,10 +36,50 @@ fn packed(values: &[impl std::fmt::LowerHex]) -> String {
     format!("fun i : Nat => Nat.shiftRight 0x{digits} (i * {bits}) % (2 ^ {bits})")
 }
 
+#[derive(Clone, Copy)]
+enum Presentation<'a> {
+    Monomial(&'a monomial::MonomialTable),
+    Matrix(&'a [matrix::InducedObject]),
+}
+
+impl<'a> From<&'a monomial::MonomialTable> for Presentation<'a> {
+    fn from(table: &'a monomial::MonomialTable) -> Self {
+        Self::Monomial(table)
+    }
+}
+
+impl Presentation<'_> {
+    fn fluxes(&self, i: usize) -> &[u32] {
+        match self {
+            Self::Monomial(t) => &t.fluxes[t.offsets[i]..][..t.dims[i] as usize],
+            Self::Matrix(t) => &t[i].fluxes,
+        }
+    }
+}
+
+fn is_permutation(p: &[usize], rank: usize) -> bool {
+    let mut seen = vec![false; rank];
+    p.len() == rank
+        && p.iter()
+            .all(|&j| j < rank && !std::mem::replace(&mut seen[j], true))
+}
+
 pub(super) fn with_rows(
     category: &ModularCategory,
     claims: &[&ModularClaim],
     witnesses: &Witnesses,
+) -> Result<Vec<Certificate>, String> {
+    certificate(category, claims, witnesses, false)
+}
+
+/// Monomial charges are used whenever every simple object has an inducing line.
+/// `matrices` skips that search, so the matrix presentation can also be checked
+/// on a double small enough for the kernel.
+fn certificate(
+    category: &ModularCategory,
+    claims: &[&ModularClaim],
+    witnesses: &Witnesses,
+    matrices: bool,
 ) -> Result<Vec<Certificate>, String> {
     let ModularOrigin::Twisted(d) = &category.origin else {
         return Ok(vec![]);
@@ -44,7 +89,8 @@ pub(super) fn with_rows(
     let size = d.group.order;
     let rank = d.n_anyons();
     let n = category.n;
-    if (pointed && rank != size as usize * size as usize)
+    if n != d.n
+        || (pointed && rank != size as usize * size as usize)
         || category.total_dim != Cyclotomic::from_i64(n, size.into())
         || category.dims.len() != rank
         || category
@@ -81,6 +127,9 @@ def spins : Array Value := {}"#,
     let mut fluxes = Vec::new();
     let mut characters = Vec::new();
     let mut products = Vec::new();
+    let mut monomial_table = None;
+    let mut use_matrix = false;
+    let mut objects = Vec::new();
     if pointed {
         let ribbons = &witnesses.double_characters()?.ribbons;
         for (i, a) in d.anyons.iter().enumerate() {
@@ -114,41 +163,93 @@ def data : PointedData Label I where
             n / d.omega.den
         )
         .unwrap();
-    } else if !monomial::append(d, rows, &roots, &mut source)? {
-        return Ok(vec![]);
+    } else if !matrices && let Some(table) = monomial::append(d, rows, &roots, &mut source)? {
+        monomial_table = Some(table);
+    } else {
+        objects = matrix::append(d, rows, &mut source)?;
+        source.insert_str(0, "import WeylLib.TwistedMatrix\n");
+        use_matrix = true;
     }
+    let symmetry_only = !pointed
+        && !claims.is_empty()
+        && claims
+            .iter()
+            .all(|c| matches!(c, ModularClaim::Symmetry(_) | ModularClaim::NotSymmetry(_)));
     let checks = if pointed {
         "constructor <;> decide +kernel"
+    } else if use_matrix {
+        source.push_str("set_option Elab.async false\n");
+        matrix::check_rows(&mut source, rank, size, n, !symmetry_only);
+        "⟨by decide, by decide +kernel, cocycleAll, objRows, distinctRows, linkRows⟩"
     } else {
         source.push_str("set_option Elab.async false\n");
-        monomial::check_rows(&mut source, rank, n);
+        monomial::check_rows(&mut source, rank, n, !symmetry_only);
         "constructor <;> first | exact linkRows | decide +kernel"
     };
-    writeln!(
-        source,
-        r#"theorem valid : data.Valid {n} phi := by
+    if use_matrix {
+        writeln!(
+            source,
+            r#"theorem valid : data.Valid labelEquiv {n} phi := {checks}
+def zeta := Units.mk0 z (Complex.exp_ne_zero _)
+theorem primitive : IsPrimitiveRoot (zeta:ℂ) {n} := Complex.isPrimitiveRoot_exp {n} (by decide)
+theorem pos : 0 < phi.length := by decide +kernel
+abbrev w := valid.twist primitive
+abbrev X : I → TwistedDouble w := valid.X primitive relation pos
+"#
+        )
+        .unwrap();
+        if symmetry_only {
+            source.insert_str(0, "import WeylLib.TwistedMatrixLift\n");
+            source.push_str(
+                r#"theorem realized : data.Spectrum z X :=
+  valid.spectrum primitive relation pos (by
+    rw [← Fintype.card_congr labelEquiv]; decide +kernel)
+"#,
+            );
+        } else {
+            source.push_str(
+                r#"theorem realized : data.Realization z X fusion :=
+  valid.realized primitive relation pos (by
+    rw [← Fintype.card_congr labelEquiv]; decide +kernel) fusion rankRows
+"#,
+            );
+        }
+    } else {
+        writeln!(
+            source,
+            r#"theorem valid : data.Valid {n} phi := by
   {checks}
 def zeta := Units.mk0 z (Complex.exp_ne_zero _)
 theorem primitive : IsPrimitiveRoot (zeta:ℂ) {n} := Complex.isPrimitiveRoot_exp {n} (by decide)
 theorem pos : 0 < phi.length := by decide +kernel
 abbrev w := valid.twist primitive
 abbrev X : I → TwistedDouble w := valid.X primitive"#
-    )
-    .unwrap();
-    if pointed {
-        source.push_str(
-            r#"theorem realized : data.Realization z X :=
+        )
+        .unwrap();
+        if pointed {
+            source.push_str(
+                r#"theorem realized : data.Realization z X :=
   valid.realized primitive relation pos (by
     rw [← Fintype.card_congr labelEquiv]; decide +kernel)
 "#,
-        );
-    } else {
-        source.push_str(
-            r#"theorem realized : data.Realization z X fusion :=
+            );
+        } else if symmetry_only {
+            source.insert_str(0, "import WeylLib.TwistedMonomialSpectrum\n");
+            writeln!(
+                source,
+                r#"theorem realized : data.Realization z X (fun i j k => data.rank {n} i j k) :=
+  valid.intrinsic primitive relation pos (by
+    rw [← Fintype.card_congr labelEquiv]; decide +kernel)"#
+            )
+            .unwrap();
+        } else {
+            source.push_str(
+                r#"theorem realized : data.Realization z X fusion :=
   valid.realized primitive relation pos (by
     rw [← Fintype.card_congr labelEquiv]; decide +kernel) fusion rankRows
 "#,
-        );
+            );
+        }
     }
     source.push_str("#print axioms realized\n");
     let mut names = vec!["realized".into()];
@@ -179,11 +280,16 @@ abbrev X : I → TwistedDouble w := valid.X primitive"#
             }
             continue;
         }
+        let electric_proof = if use_matrix {
+            format!("valid.electric primitive relation pos mult{i} (by decide +kernel)")
+        } else {
+            format!("valid.electric primitive mult{i} (by decide +kernel)")
+        };
         writeln!(
             source,
             r#"def mult{i} (j : I) := (#{:?} : Array Nat)[j.val]!
 theorem electric{i} : ∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X) = mult{i} j :=
-  valid.electric primitive mult{i} (by decide +kernel)
+  {electric_proof}
 #print axioms electric{i}"#,
             a.multiplicities
         )
@@ -200,6 +306,15 @@ theorem electric{i} : ∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X)
             source.insert_str(0, "import WeylLib.TwistedBoundaryMonoidal\n");
         }
         let (branches, rules) = boundary_tables(a, size as usize)?;
+        let boundary_proof = if use_matrix {
+            format!(
+                "(valid.boundary primitive relation pos branch{i} fusion{i} (by decide +kernel) (by decide +kernel)).concrete"
+            )
+        } else {
+            format!(
+                "(valid.boundary primitive branch{i} fusion{i} (by decide +kernel) (by decide +kernel)).concrete"
+            )
+        };
         writeln!(
             source,
             r#"def branch{i} (j : I) (g : Label) : Nat :=
@@ -207,7 +322,7 @@ theorem electric{i} : ∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X)
 def fusion{i} (g h k : Label) : Nat :=
   (#{rules:?} : Array Nat)[(g.id.val * {size} + h.id.val) * {size} + k.id.val]!
 theorem modules{i} : Electric.Concrete X branch{i} fusion{i} :=
-  (valid.boundary primitive branch{i} fusion{i} (by decide +kernel) (by decide +kernel)).concrete
+  {boundary_proof}
 #print axioms modules{i}"#
         )
         .unwrap();
@@ -215,7 +330,7 @@ theorem modules{i} : Electric.Concrete X branch{i} fusion{i} :=
         facts.push((i, Fact::Modules));
         facts.push((i, Fact::Branching));
     }
-    super::identities(rank, claims, &mut source, &mut names, &mut facts);
+    super::identities(category, claims, &mut source, &mut names, &mut facts);
     if pointed {
         lift::Chart {
             d,
@@ -227,7 +342,38 @@ theorem modules{i} : Electric.Concrete X branch{i} fusion{i} :=
         .append(claims, &mut source, &mut names, &mut facts)?;
         super::obstruction::twisted(category, claims, &mut source, &mut names, &mut facts)?;
     } else {
-        super::obstruction::monomial(category, claims, rows, &mut source, &mut names, &mut facts)?;
+        let table = monomial_table
+            .as_ref()
+            .map(Presentation::Monomial)
+            .unwrap_or(Presentation::Matrix(&objects));
+        monomial_lift::append(
+            d,
+            category,
+            table,
+            claims,
+            &mut source,
+            &mut names,
+            &mut facts,
+        )?;
+        stabilizer::append(d, table, claims, &mut source, &mut names, &mut facts);
+        duality::append(
+            d,
+            category,
+            table,
+            claims,
+            &mut source,
+            &mut names,
+            &mut facts,
+        )?;
+        super::obstruction::monomial(
+            category,
+            claims,
+            rows,
+            use_matrix,
+            &mut source,
+            &mut names,
+            &mut facts,
+        )?;
     }
     super::restriction::append(category, claims, &mut source, &mut names, &mut facts)?;
     source.push_str("end\n");
@@ -276,6 +422,113 @@ mod tests {
     use super::*;
     use crate::lean::LeanProject;
     use weyl_group::FinGroup;
+
+    #[test]
+    fn mismatched_twisted_order_is_rejected_before_encoding() {
+        use super::super::Table;
+        let mut cat = ModularCategory::from_twisted_double(FinGroup::cyclic(2), &[1]).unwrap();
+        let witnesses = Witnesses::new(&cat, &Table::of_category(&cat)).unwrap();
+        cat.n += 1;
+        assert!(
+            matches!(with_rows(&cat, &[], &witnesses), Err(err) if err.contains("inconsistent twisted double"))
+        );
+    }
+
+    #[test]
+    fn stabilizer_emits_only_complete_refusals() {
+        use super::super::Table;
+        let cat = ModularCategory::from_twisted_double(FinGroup::symmetric(3), &[1]).unwrap();
+        let ModularOrigin::Twisted(d) = &cat.origin else {
+            unreachable!()
+        };
+        let rows = Table::of_category(&cat).rows().unwrap();
+        let roots = (0..d.n)
+            .map(|k| Cyclotomic::root(d.n, i64::from(k)))
+            .collect::<Vec<_>>();
+        let table = monomial::append(d, &rows, &roots, &mut String::new())
+            .unwrap()
+            .unwrap();
+        let rank = d.n_anyons();
+        let mut p = (0..rank).collect::<Vec<_>>();
+        let id = ModularClaim::NotSymmetry(p.clone());
+        let mut source = String::new();
+        let mut names = vec![];
+        let mut facts = vec![];
+        stabilizer::append(
+            d,
+            (&table).into(),
+            &[&id],
+            &mut source,
+            &mut names,
+            &mut facts,
+        );
+        assert!(source.is_empty() && names.is_empty() && facts.is_empty());
+        let invalid = ModularClaim::Symmetry(vec![0; rank]);
+        monomial_lift::append(
+            d,
+            &cat,
+            (&table).into(),
+            &[&invalid],
+            &mut source,
+            &mut names,
+            &mut facts,
+        )
+        .unwrap();
+        assert!(source.is_empty() && names.is_empty() && facts.is_empty());
+        // No automorphism can exchange transpositions and three-cycles.
+        let index = |class| d.anyons.iter().position(|a| a.class == class).unwrap();
+        p.swap(index(1), index(2));
+        let negative = ModularClaim::NotSymmetry(p);
+        stabilizer::append(
+            d,
+            (&table).into(),
+            &[&id, &negative],
+            &mut source,
+            &mut names,
+            &mut facts,
+        );
+        assert_eq!(source.matches("theorem spells").count(), 1);
+        assert_eq!(names, ["Refused1.excluded"]);
+        assert_eq!(facts, [(1, Fact::Restriction)]);
+        let cert = proofs(&cat, &[&negative]).unwrap().remove(0);
+        assert!(cert.source.contains("namespace Refused0"));
+        assert!(!cert.source.contains("theorem notInduced0"));
+    }
+
+    /// The transposition fixes every flux sector. At the identity automorphism
+    /// every unchanged one-dimensional charge has shift zero, so an exclusion
+    /// requires a comparison involving the two-dimensional pure charge.
+    #[test]
+    fn stabilizer_uses_higher_dimensional_trace() {
+        let cat = ModularCategory::from_twisted_double(FinGroup::symmetric(3), &[1]).unwrap();
+        let ModularOrigin::Twisted(d) = &cat.origin else {
+            unreachable!()
+        };
+        let mut p = (0..d.n_anyons()).collect::<Vec<_>>();
+        let two = d
+            .anyons
+            .iter()
+            .position(|a| a.class == 0 && a.dim == 2)
+            .unwrap();
+        let sign = d
+            .anyons
+            .iter()
+            .enumerate()
+            .find(|(i, a)| *i != 0 && a.class == 0 && a.dim == 1)
+            .unwrap()
+            .0;
+        p.swap(sign, two);
+        let claim = ModularClaim::NotSymmetry(p);
+        let cert = proofs(&cat, &[&claim]).unwrap().remove(0);
+        assert!(cert.names.contains(&"Refused0.excluded".into()));
+        assert!(cert.facts.contains(&(0, Fact::Restriction)));
+        let lean = LeanProject::discover();
+        if let Some(reason) = lean.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        lean.certify(&cert.source, &cert.names).unwrap();
+    }
 
     #[test]
     fn double_semion_traces_and_electric_algebra() {
@@ -401,6 +654,415 @@ mod tests {
         let group = FinGroup::direct_product(&z, &z);
         let cat = ModularCategory::from_twisted_double(group, &[1, 0, 0]).unwrap();
         let cert = subgroup_proof(&cat);
+        let lean = LeanProject::discover();
+        if let Some(reason) = lean.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        lean.certify(&cert.source, &cert.names).unwrap();
+    }
+
+    fn nontrivial_st_symmetries(cat: &ModularCategory, limit: usize) -> Vec<Vec<usize>> {
+        fn dfs(
+            cat: &ModularCategory,
+            i: usize,
+            limit: usize,
+            perm: &mut Vec<usize>,
+            used: &mut Vec<bool>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            if out.len() >= limit {
+                return;
+            }
+            let rank = cat.t.len();
+            if i == rank {
+                if perm.iter().enumerate().any(|(a, &b)| a != b) {
+                    out.push(perm.clone());
+                }
+                return;
+            }
+            for j in 0..rank {
+                if used[j] || cat.t[i] != cat.t[j] || cat.dims[i] != cat.dims[j] {
+                    continue;
+                }
+                if (0..i).any(|k| cat.s[i][k] != cat.s[j][perm[k]]) || cat.s[i][i] != cat.s[j][j] {
+                    continue;
+                }
+                used[j] = true;
+                perm[i] = j;
+                dfs(cat, i + 1, limit, perm, used, out);
+                used[j] = false;
+                if out.len() >= limit {
+                    return;
+                }
+            }
+        }
+        let rank = cat.t.len();
+        let mut perm = vec![0; rank];
+        let mut used = vec![false; rank];
+        used[0] = true;
+        let mut out = Vec::new();
+        dfs(cat, 1, limit, &mut perm, &mut used, &mut out);
+        out
+    }
+
+    fn matrix_actions(group: FinGroup, class: &[u32], expected: [usize; 3]) {
+        let cat = ModularCategory::from_twisted_double(group, class).unwrap();
+        let claims: Vec<_> = nontrivial_st_symmetries(&cat, usize::MAX)
+            .into_iter()
+            .map(ModularClaim::Symmetry)
+            .collect();
+        let rows = Witnesses::new(&cat, &super::super::Table::of_category(&cat)).unwrap();
+        let cert = certificate(&cat, &claims.iter().collect::<Vec<_>>(), &rows, true)
+            .unwrap()
+            .remove(0);
+        assert!(cert.source.contains("def data : MatrixData"));
+        let mut counts = [0; 3];
+        for i in 0..claims.len() {
+            let dual = cert.names.contains(&format!("Duality{i}.onSimples"));
+            let gauge = cert.names.contains(&format!("Exchange{i}.onSimples"));
+            let refused = cert.names.contains(&format!("Refused{i}.excluded"));
+            assert_eq!(u8::from(dual) + u8::from(gauge) + u8::from(refused), 1);
+            assert_eq!(cert.facts.contains(&(i, Fact::Lift)), dual || gauge);
+            assert_eq!(cert.facts.contains(&(i, Fact::Transport)), dual || gauge);
+            assert_eq!(cert.facts.contains(&(i, Fact::Restriction)), refused);
+            counts[if gauge {
+                0
+            } else if dual {
+                1
+            } else {
+                2
+            }] += 1;
+        }
+        assert_eq!(counts, expected);
+        let lean = LeanProject::discover();
+        if let Some(reason) = lean.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let start = std::time::Instant::now();
+        lean.certify(&cert.source, &cert.names).unwrap();
+        eprintln!("certified matrix {class:?} {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn matrix_actions_s3() {
+        matrix_actions(FinGroup::symmetric(3), &[3], [0, 1, 0]);
+    }
+
+    #[test]
+    fn matrix_actions_a4() {
+        matrix_actions(FinGroup::alternating(4), &[1], [3, 0, 4]);
+    }
+
+    #[test]
+    fn lagrangian_and_matrix_axioms() {
+        let lean = LeanProject::discover();
+        if let Some(reason) = lean.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let mut source = String::from(
+            "import WeylLib.TwistedElectricOrbit\nimport WeylLib.TwistedMonomialSpectrum\nimport WeylLib.TwistedMatrixDuality\n",
+        );
+        let names = [
+            "inverse_linear_monoidal",
+            "moduleEquivalence_of_image",
+            "image_of_free_lift",
+            "inductionLift_equivalence",
+            "full_of_detection",
+            "equivalence_of_full",
+            "image_of_moduleEquivalence",
+            "electric_orbit_iff",
+            "MonomialData.Valid.intrinsic",
+            "Electric.moduleEquivalence",
+            "Electric.recognize",
+            "electric_of_free_lift",
+            "MatrixObjectData.timesRoot_eval",
+            "inverse_sends_electric",
+            "gauge_difference",
+            "MonomialData.Diagonal.trace_eval",
+            "MonomialData.Refusal.not_gauge",
+            "MonomialData.Diagonal.excluded",
+            "MonomialData.excluded",
+            "MatrixData.excluded",
+            "MatrixData.Valid.spectrum",
+            "MatrixData.turn_eval",
+            "MatrixData.GaugeLift.onSimples",
+            "MatrixData.Duality.onSimples",
+        ]
+        .map(|name| format!("WeylLib.Cohomology.TwistedDouble.{name}"));
+        let mut names = names.to_vec();
+        names.extend(
+            [
+                "CondensableAlgebra.mono_of_unit_ne_zero",
+                "CondensableAlgebra.constrain_swap",
+                "CondensableAlgebra.insert_swap",
+                "CondensableAlgebra.cross_generator",
+                "CondensableAlgebra.swap_natural",
+                "CondensableAlgebra.insert_natural",
+                "CondensableAlgebra.detect",
+                "Central.swap_mu",
+                "Central.loop_unit",
+                "Central.pull_loop",
+                "FusionCategory.chain_eq",
+                "FusionCategory.chain_nat",
+                "FusionCategory.full_of_unit",
+            ]
+            .map(|name| format!("WeylLib.Topo.{name}")),
+        );
+        names.extend(
+            [
+                "from_image",
+                "to_image",
+                "cross_natural",
+                "on_image",
+                "forward_image",
+                "forward",
+                "cross_map",
+                "swap_comp",
+                "check",
+                "tensor_on_image",
+                "unit_on_image",
+            ]
+            .map(|name| format!("WeylLib.Topo.Central.Presentation.{name}")),
+        );
+        names.extend(
+            [
+                "tensor_hom",
+                "unit_eq",
+                "action_natural",
+                "assoc_eq",
+                "assoc_tensor",
+                "unit_iff",
+                "assoc_iff",
+                "linear_iff",
+                "right",
+                "move_right",
+                "move_left",
+                "balanced",
+                "factor",
+                "lift_factor",
+                "quotient_epi",
+                "linear",
+                "tensor_factor",
+                "factorPost",
+                "comparison_assoc",
+            ]
+            .map(|name| format!("WeylLib.Topo.CondensableAlgebra.Transport.{name}")),
+        );
+        for name in &names {
+            writeln!(source, "#print axioms {name}").unwrap();
+        }
+        lean.certify(&source, &names).unwrap();
+    }
+
+    #[test]
+    fn order_eight_twisted_census() {
+        let lean = LeanProject::discover();
+        let unavailable = lean.unavailable();
+        if let Some(reason) = &unavailable {
+            eprintln!("kernel skipped: {reason}");
+        }
+        for group in [FinGroup::dihedral(4), FinGroup::quaternion()] {
+            let h3 = weyl_topo::GroupCohomology::compute(&group, 3).unwrap();
+            let orders = h3.invariants();
+            let count = orders.iter().product::<u32>();
+            assert_eq!(count, if orders.len() == 3 { 16 } else { 8 });
+            for mut code in (1..count).chain([0]) {
+                let class: Vec<_> = orders
+                    .iter()
+                    .map(|m| {
+                        let digit = code % m;
+                        code /= m;
+                        digit
+                    })
+                    .collect();
+                let cat = ModularCategory::from_twisted_double(group.clone(), &class).unwrap();
+                let claims: Vec<_> = nontrivial_st_symmetries(&cat, usize::MAX)
+                    .into_iter()
+                    .map(ModularClaim::Symmetry)
+                    .collect();
+                let refs = claims.iter().collect::<Vec<_>>();
+                let cert = proofs(&cat, &refs).unwrap().remove(0);
+                let mut counts = [0; 4];
+                for (i, claim) in claims.iter().enumerate() {
+                    let lifted = cert.facts.contains(&(i, Fact::Lift));
+                    let refused = cert.facts.contains(&(i, Fact::Restriction));
+                    assert!(!(lifted && refused));
+                    // At zero twist the ordinary double uses words. Classify
+                    // their net action by preservation of the electric sector.
+                    let dual = match (&cat.origin, claim) {
+                        (ModularOrigin::Double(d), ModularClaim::Symmetry(p)) => p
+                            .iter()
+                            .enumerate()
+                            .any(|(a, &b)| d.anyons[a].class == 0 && d.anyons[b].class != 0),
+                        _ => cert.names.contains(&format!("Duality{i}.onSimples")),
+                    };
+                    assert!(!dual || lifted);
+                    counts[if dual {
+                        1
+                    } else if lifted {
+                        0
+                    } else if refused {
+                        2
+                    } else {
+                        3
+                    }] += 1;
+                }
+                eprintln!("census {class:?} {} {counts:?}", claims.len());
+                assert_eq!(counts[3], 0, "open action at {class:?}");
+                assert!(!claims.is_empty());
+                if unavailable.is_none() {
+                    let start = std::time::Instant::now();
+                    lean.certify(&cert.source, &cert.names)
+                        .unwrap_or_else(|err| panic!("class {class:?}: {err}"));
+                    eprintln!("certified {class:?} {:?}", start.elapsed());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_pointed_twisted_double_gauge_lift_and_transport() {
+        let a4 = ModularCategory::from_twisted_double(FinGroup::alternating(4), &[1]).unwrap();
+        assert!(!a4.is_pointed());
+        assert_eq!(a4.lagrangians.len(), 1);
+        let a4_syms = nontrivial_st_symmetries(&a4, 32);
+        assert!(
+            !a4_syms.is_empty(),
+            "expected nontrivial S,T symmetry of D^omega(A_4)"
+        );
+        let a4_claims: Vec<_> = a4_syms
+            .iter()
+            .map(|p| ModularClaim::Symmetry(p.clone()))
+            .collect();
+        let a4_refs: Vec<_> = a4_claims.iter().collect();
+        let all_a4 = proofs(&a4, &a4_refs).unwrap().remove(0);
+        let a4_lifted: Vec<_> = (0..a4_syms.len())
+            .filter(|&i| all_a4.facts.contains(&(i, Fact::Lift)))
+            .collect();
+        eprintln!(
+            "A4: lifted {}/{} symmetries ({a4_lifted:?})",
+            a4_lifted.len(),
+            a4_syms.len()
+        );
+        assert!(
+            !a4_lifted.is_empty(),
+            "A4 lifted 0/{}: {:?}",
+            a4_syms.len(),
+            all_a4.facts
+        );
+        assert_eq!(a4_lifted.len(), 3);
+        for &i in &a4_lifted {
+            assert!(all_a4.facts.contains(&(i, Fact::Transport)));
+        }
+        let refused = |cert: &Certificate, count: usize| -> Vec<usize> {
+            (0..count)
+                .filter(|&i| cert.facts.contains(&(i, Fact::Restriction)))
+                .collect()
+        };
+        // Every remaining permutation is refuted by the stabilizer theorem.
+        let a4_refused = refused(&all_a4, a4_syms.len());
+        eprintln!("A4: refuted {a4_refused:?}");
+        assert_eq!(a4_refused.len(), 4);
+        assert!(a4_refused.iter().all(|i| !a4_lifted.contains(i)));
+
+        let d4 = ModularCategory::from_twisted_double(FinGroup::dihedral(4), &[1, 0, 0]).unwrap();
+        assert!(!d4.is_pointed());
+        assert_eq!(d4.lagrangians.len(), 1);
+        let d4_syms = nontrivial_st_symmetries(&d4, 32);
+        assert!(
+            !d4_syms.is_empty(),
+            "expected nontrivial S,T symmetry of D^omega(D_4)"
+        );
+        let d4_claims: Vec<_> = d4_syms
+            .iter()
+            .map(|p| ModularClaim::Symmetry(p.clone()))
+            .collect();
+        let d4_refs: Vec<_> = d4_claims.iter().collect();
+        let d4_cert = proofs(&d4, &d4_refs).unwrap().remove(0);
+        let d4_lifted: Vec<_> = (0..d4_syms.len())
+            .filter(|&i| d4_cert.facts.contains(&(i, Fact::Lift)))
+            .collect();
+        let d4_transported: Vec<_> = (0..d4_syms.len())
+            .filter(|&i| d4_cert.facts.contains(&(i, Fact::Transport)))
+            .collect();
+        eprintln!("D4: lifted {d4_lifted:?} of {} symmetries", d4_syms.len());
+        assert!(!d4_lifted.is_empty());
+        assert_eq!(d4_lifted, d4_transported);
+        // The other two exchange a pure charge with an object of nontrivial flux, so
+        // they do not fix the electric algebra. They come from bimodule categories whose
+        // kernel is the center.
+        assert_eq!((d4_syms.len(), d4_lifted.len()), (3, 3));
+        for name in ["Duality1.onSimples", "Duality2.onSimples"] {
+            assert!(d4_cert.names.iter().any(|n| n == name));
+        }
+        assert!(refused(&d4_cert, d4_syms.len()).is_empty());
+        for cert in [&all_a4, &d4_cert] {
+            assert!(cert.names.iter().any(|n| n == "listedElectric"));
+        }
+
+        let lean = LeanProject::discover();
+        if let Some(reason) = lean.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        lean.certify(&d4_cert.source, &d4_cert.names).unwrap();
+        // The three gauge lifts of `D^ω(A₄)` and the four refutations, in one file with the realization at n = 36.
+        lean.certify(&all_a4.source, &all_a4.names).unwrap();
+    }
+
+    /// `D^ω(S₃)` with `ω` pulled back from `ℤ₂` has two Lagrangian algebras. No gauge
+    /// automorphism exchanges them, but a bimodule category over `ℤ₂` with the self-dual
+    /// kernel `ℤ₃` does.
+    #[test]
+    fn non_pointed_twisted_double_boundary_exchange() {
+        let cat = ModularCategory::from_twisted_double(FinGroup::symmetric(3), &[3]).unwrap();
+        assert!(!cat.is_pointed());
+        let syms = nontrivial_st_symmetries(&cat, 32);
+        assert_eq!(syms.len(), 1);
+        let electric = &cat.lagrangians[0].multiplicities;
+        let image: Vec<u32> = (0..cat.t.len())
+            .map(|j| electric[syms[0].iter().position(|&k| k == j).unwrap()])
+            .collect();
+        assert_ne!(electric, &image);
+        let claim = ModularClaim::Symmetry(syms[0].clone());
+        let cert = proofs(&cat, &[&claim]).unwrap().remove(0);
+        assert!(cert.facts.contains(&(0, Fact::Lift)), "{:?}", cert.facts);
+        assert!(cert.facts.contains(&(0, Fact::Transport)));
+        for name in ["braidedLift", "onSimples", "transport"] {
+            assert!(cert.names.contains(&format!("Duality0.{name}")));
+        }
+        let lean = LeanProject::discover();
+        if let Some(reason) = lean.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        lean.certify(&cert.source, &cert.names).unwrap();
+    }
+
+    /// Every nontrivial symmetry of `D^ω(D₅)` with `ω` of order two lifts: one through a gauge
+    /// automorphism and two through bimodule categories.
+    #[test]
+    fn non_pointed_twisted_double_duality_lifts() {
+        let cat = ModularCategory::from_twisted_double(FinGroup::dihedral(5), &[5]).unwrap();
+        assert!(!cat.is_pointed());
+        let syms = nontrivial_st_symmetries(&cat, 64);
+        assert_eq!(syms.len(), 3);
+        let claims: Vec<_> = syms
+            .iter()
+            .map(|p| ModularClaim::Symmetry(p.clone()))
+            .collect();
+        let cert = proofs(&cat, &claims.iter().collect::<Vec<_>>())
+            .unwrap()
+            .remove(0);
+        for i in 0..syms.len() {
+            assert!(cert.facts.contains(&(i, Fact::Lift)), "{:?}", cert.facts);
+        }
+        for name in ["Duality1.onSimples", "Duality2.onSimples"] {
+            assert!(cert.names.iter().any(|n| n == name), "{:?}", cert.names);
+        }
         let lean = LeanProject::discover();
         if let Some(reason) = lean.unavailable() {
             eprintln!("skipped: {reason}");

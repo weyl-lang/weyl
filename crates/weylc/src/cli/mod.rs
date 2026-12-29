@@ -17,6 +17,10 @@ pub fn expansion_plan(order: Option<u32>) -> weylc::PlanOverrides {
             "cluster.eval".into(),
             serde_json::json!({ "order_limit": order }),
         );
+        plan.insert(
+            "pcut.operator".into(),
+            serde_json::json!({ "order": order }),
+        );
         plan.insert("sw.expand".into(), serde_json::json!({ "order": order }));
     }
     plan

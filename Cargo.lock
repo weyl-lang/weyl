@@ -2529,7 +2529,6 @@ dependencies = [
 name = "weyl-lean"
 version = "0.1.0"
 dependencies = [
- "num-integer",
  "serde",
  "serde_json",
  "weyl-canonical",

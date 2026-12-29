@@ -1,18 +1,6 @@
 use super::*;
 
 impl Elaborator {
-    /// Whether scalar reference `id` is the imaginary unit: an `i` the elaborator typed
-    /// complex, not a summation index `i`.
-    pub(super) fn is_imaginary_ref(&self, id: ExprId) -> bool {
-        matches!(&self.module.exprs[id], Expr::ScalarRef(name) if name == "i")
-            && self.module.symbols.get("i").is_none()
-            && self
-                .module
-                .types
-                .get_expr(id)
-                .is_some_and(|t| t.ty == Ty::Scalar(ScalarTy::Complex))
-    }
-
     /// Whether a sum or product over an index named `i` has `i` as a scalar factor, where
     /// it stands for the site and not for the imaginary unit.
     pub(super) fn index_i_is_a_factor(&self, id: ExprId, bound: bool, depth: usize) -> bool {
@@ -191,7 +179,9 @@ impl Elaborator {
             // A summation index used as a weight (`Σ_j j Sᶻ_j`) is the site it stands for
             // while the sum is written out; a symbolic site has no polynomial weight.
             // The elaborator types the imaginary unit complex and a bound `i` real.
-            Expr::ScalarRef(name) if self.is_imaginary_ref(id) => plain(scalar(CRational::i())),
+            Expr::ScalarRef(_) if self.module.is_imaginary_unit(id) => {
+                plain(scalar(CRational::i()))
+            }
             Expr::ScalarRef(name) if table.bound.contains(name) => {
                 plain(scalar(CRational::from_i64(table.bound_number(name)?)))
             }
@@ -1217,8 +1207,13 @@ impl Elaborator {
                 if let Some((_, exp)) = self.dressed_defs.get(root) {
                     root = exp;
                 }
+                if let Some((source, _)) = self.module.expansion_fourier.get(root) {
+                    root = source;
+                }
                 if root != name {
-                    if let Some(&(target, around)) = self.expansion_roots.get(root) {
+                    if wanted(root, None) {
+                        true
+                    } else if let Some(&(target, around)) = self.expansion_roots.get(root) {
                         any(&[target, around])
                     } else if let Some(&body) = self.define_exprs.get(root) {
                         any(&[body])

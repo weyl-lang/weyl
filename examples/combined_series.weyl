@@ -1,0 +1,18 @@
+model  Ising chain: combining two momenta from independent methods
+
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+
+define H₀ ≔ − Σ_i σᶻ_i
+define H ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand First ≔ SW of H around H₀ to O(J⁵)
+expand Other ≔ pCUT of H around H₀ to O(J⁶)
+define ω(k) ≔ one-particle dispersion of First
+define ν(k) ≔ one-particle dispersion of Other
+define A ≔ ω(0)
+define B ≔ ν(π)
+define Sum ≔ (3 A − B) / 2
+given D : data from "combined_series.dat" with columns J, Δ ± σ
+compare Sum with Δ of D
+estimate (x_c, zν) from Sum by dlog-Padé in J

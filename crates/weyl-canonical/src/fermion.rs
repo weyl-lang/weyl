@@ -347,7 +347,33 @@ impl Poly<FermiWord> {
     pub fn hop(to: u32, from: u32) -> Self {
         Self::create(to).mul(&Self::annihilate(from))
     }
+}
 
+/// `Π c†_create Π c_annihilate |state⟩ = ± |image⟩` in the occupation basis with
+/// `|n⟩ = Π_{m ascending} (c†_m)^{n_m} |0⟩`: the image and whether the sign is minus, or
+/// `None` if the word annihilates the state. Modes must be below 64.
+pub fn fock_action(create: &[u32], annihilate: &[u32], state: u64) -> Option<(u64, bool)> {
+    let mut s = state;
+    let mut negative = false;
+    // Rightmost factor acts first.
+    for &m in annihilate.iter().rev() {
+        if s >> m & 1 == 0 {
+            return None;
+        }
+        negative ^= (s & ((1u64 << m) - 1)).count_ones() % 2 == 1;
+        s &= !(1u64 << m);
+    }
+    for &m in create.iter().rev() {
+        if s >> m & 1 == 1 {
+            return None;
+        }
+        negative ^= (s & ((1u64 << m) - 1)).count_ones() % 2 == 1;
+        s |= 1u64 << m;
+    }
+    Some((s, negative))
+}
+
+impl<C: crate::Coefficient> Poly<FermiWord, C> {
     /// Whether every term changes the charge `Σ charge(mode) n_mode` by zero, i.e. the
     /// operator commutes with that charge.
     pub fn conserves(&self, charge: impl Fn(u32) -> i64) -> bool {
@@ -361,9 +387,9 @@ impl Poly<FermiWord> {
     ///
     /// # Panics
     /// If a mode is 64 or more, which a `u64` state cannot hold.
-    pub fn apply(&self, state: u64) -> Vec<(u64, CRational)> {
+    pub fn apply(&self, state: u64) -> Vec<(u64, C)> {
         let mut out = Vec::new();
-        'terms: for (word, coeff) in self.terms() {
+        for (word, coeff) in self.terms() {
             assert!(
                 word.annihilators()
                     .iter()
@@ -371,28 +397,16 @@ impl Poly<FermiWord> {
                     .all(|&m| m < 64),
                 "a u64 occupation state holds modes 0..64 only"
             );
-            let mut s = state;
-            let mut neg = false;
-            // Rightmost factor acts first.
-            for &m in word.annihilators().iter().rev() {
-                if s >> m & 1 == 0 {
-                    continue 'terms;
-                }
-                neg ^= (s & ((1u64 << m) - 1)).count_ones() % 2 == 1;
-                s &= !(1u64 << m);
-            }
-            for &m in word.creators().iter().rev() {
-                if s >> m & 1 == 1 {
-                    continue 'terms;
-                }
-                neg ^= (s & ((1u64 << m) - 1)).count_ones() % 2 == 1;
-                s |= 1u64 << m;
-            }
-            out.push((s, if neg { -coeff } else { coeff.clone() }));
+            let Some((s, neg)) = fock_action(word.creators(), word.annihilators(), state) else {
+                continue;
+            };
+            out.push((s, if neg { coeff.negated() } else { coeff.clone() }));
         }
         out
     }
+}
 
+impl Poly<FermiWord> {
     /// The `2ⁿ × 2ⁿ` matrix on the Fock space of modes `0..n_modes`, `m[row][col]`.
     pub fn fock_matrix(&self, n_modes: u32) -> Vec<Vec<CRational>> {
         assert!(

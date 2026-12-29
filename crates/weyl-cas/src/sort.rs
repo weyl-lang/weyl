@@ -113,6 +113,26 @@ const SMALL_BUCKET: usize = 48;
 const PARALLEL_MIN_TERMS: usize = 1 << 12;
 const HEADER_BYTES: usize = 8;
 
+/// Fill `dst`, exactly one record long, with a header, the coefficient words and the
+/// monomial; the padding stays as it is.
+#[inline(always)]
+fn fill_record(dst: &mut [u8], flag: u16, words: impl ExactSizeIterator<Item = u64>, mono: &[u8]) {
+    let len = dst.len() as u32;
+    dst[0..4].copy_from_slice(&len.to_le_bytes());
+    dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
+    dst[6..8].copy_from_slice(&flag.to_le_bytes());
+    let m_start = HEADER_BYTES + words.len() * 8;
+    for (slot, w) in dst[HEADER_BYTES..m_start]
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(words)
+    {
+        *slot = w.to_le_bytes();
+    }
+    dst[m_start..m_start + mono.len()].copy_from_slice(mono);
+}
+
 fn record_len(k: usize, mono_len: usize) -> usize {
     (HEADER_BYTES + 8 * k + mono_len + 7) & !7
 }
@@ -166,19 +186,9 @@ struct SortEntry {
 
 #[inline(always)]
 fn write_record(out: &mut Vec<u8>, flag: u16, coeff: &[u64], mono: &[u8]) {
-    let len = record_len(coeff.len(), mono.len());
     let start = out.len();
-    out.resize(start + len, 0);
-    let dst = &mut out[start..start + len];
-    dst[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-    dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
-    dst[6..8].copy_from_slice(&flag.to_le_bytes());
-    for (i, &c) in coeff.iter().enumerate() {
-        let off = HEADER_BYTES + i * 8;
-        dst[off..off + 8].copy_from_slice(&c.to_le_bytes());
-    }
-    let m_start = HEADER_BYTES + coeff.len() * 8;
-    dst[m_start..m_start + mono.len()].copy_from_slice(mono);
+    out.resize(start + record_len(coeff.len(), mono.len()), 0);
+    fill_record(&mut out[start..], flag, coeff.iter().copied(), mono);
 }
 
 #[inline(always)]
@@ -972,16 +982,12 @@ impl<F: WireCoeff> SortingSink<F> {
                 off: start as u32,
             });
             self.buf.resize(start + len, 0);
-            let dst = &mut self.buf[start..start + len];
-            dst[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-            dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
-            dst[6..8].copy_from_slice(&flag.to_le_bytes());
-            for (i, c) in coeff.iter().enumerate() {
-                let off = HEADER_BYTES + i * 8;
-                dst[off..off + 8].copy_from_slice(&c.to_word().to_le_bytes());
-            }
-            let m_start = HEADER_BYTES + coeff.len() * 8;
-            dst[m_start..m_start + mono.len()].copy_from_slice(mono);
+            fill_record(
+                &mut self.buf[start..start + len],
+                flag,
+                coeff.iter().map(|c| c.to_word()),
+                mono,
+            );
             self.stats.terms_in += 1;
             return Ok(());
         }
@@ -995,16 +1001,12 @@ impl<F: WireCoeff> SortingSink<F> {
             off: start as u32,
         });
         self.buf.resize(start + len, 0);
-        let dst = &mut self.buf[start..start + len];
-        dst[0..4].copy_from_slice(&(len as u32).to_le_bytes());
-        dst[4..6].copy_from_slice(&(mono.len() as u16).to_le_bytes());
-        dst[6..8].copy_from_slice(&flag.to_le_bytes());
-        for (i, c) in coeff.iter().enumerate() {
-            let off = HEADER_BYTES + i * 8;
-            dst[off..off + 8].copy_from_slice(&c.to_word().to_le_bytes());
-        }
-        let m_start = HEADER_BYTES + coeff.len() * 8;
-        dst[m_start..m_start + mono.len()].copy_from_slice(mono);
+        fill_record(
+            &mut self.buf[start..start + len],
+            flag,
+            coeff.iter().map(|c| c.to_word()),
+            mono,
+        );
         self.stats.terms_in += 1;
         Ok(())
     }
@@ -1335,18 +1337,7 @@ impl<F: WireCoeff> SortingSink<F> {
                 self.stats,
             ));
         }
-        self.flush()?;
-        self.buf = Vec::new();
-        self.entries = Vec::new();
-        self.scratch = Vec::new();
-        self.ht = Vec::new();
-        while self.runs.len() > FAN_IN {
-            let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
-            let merged = self.merge_to_run(&group)?;
-            drop(group);
-            self.runs.push(merged);
-            self.stats.merge_passes += 1;
-        }
+        self.reduce_runs()?;
         let mut ctx = self.ctx.clone();
         let est_records = self
             .runs
@@ -1380,6 +1371,23 @@ impl<F: WireCoeff> SortingSink<F> {
         ))
     }
 
+    /// Flush and free the ingest buffers, then merge until one final pass can take all runs.
+    fn reduce_runs(&mut self) -> Result<(), CasError> {
+        self.flush()?;
+        self.buf = Vec::new();
+        self.entries = Vec::new();
+        self.scratch = Vec::new();
+        self.ht = Vec::new();
+        while self.runs.len() > FAN_IN {
+            let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
+            let merged = self.merge_to_run(&group)?;
+            drop(group);
+            self.runs.push(merged);
+            self.stats.merge_passes += 1;
+        }
+        Ok(())
+    }
+
     /// Merge all runs and stream normalized [`TermRecord`]s directly to `emit` without
     /// materializing the full output in memory.
     pub fn finish_to_callback(
@@ -1389,17 +1397,7 @@ impl<F: WireCoeff> SortingSink<F> {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
-        self.flush()?;
-        self.buf = Vec::new();
-        self.entries = Vec::new();
-        self.scratch = Vec::new();
-        while self.runs.len() > FAN_IN {
-            let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
-            let merged = self.merge_to_run(&group)?;
-            drop(group);
-            self.runs.push(merged);
-            self.stats.merge_passes += 1;
-        }
+        self.reduce_runs()?;
         let mut ctx = self.ctx.clone();
         let mut count = 0u64;
         merge_runs::<F>(&self.runs, &mut ctx, &mut |flag, coeff, mono, cur_ctx| {
@@ -1424,17 +1422,7 @@ impl<F: WireCoeff> SortingSink<F> {
         if let Some(e) = self.error.take() {
             return Err(e);
         }
-        self.flush()?;
-        self.buf = Vec::new();
-        self.entries = Vec::new();
-        self.scratch = Vec::new();
-        while self.runs.len() > FAN_IN {
-            let group: Vec<Run> = self.runs.drain(..FAN_IN).collect();
-            let merged = self.merge_to_run(&group)?;
-            drop(group);
-            self.runs.push(merged);
-            self.stats.merge_passes += 1;
-        }
+        self.reduce_runs()?;
 
         let mut ctx = self.ctx.clone();
         let mut terms_out = 0u64;

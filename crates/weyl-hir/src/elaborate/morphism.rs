@@ -124,13 +124,35 @@ impl Elaborator {
         input_err: &Err,
         span: Span,
     ) -> Err {
-        self.build_sw_model(
-            &decl.name,
-            decl.target,
-            decl.around,
-            &decl.primary_trunc,
-            span,
-        );
+        // The solver emits complete total orders. Stop before the first unknown
+        // input coefficient, including when this model is read by a later SW.
+        // If a previous effective Hamiltonian becomes H₀, its parameters
+        // enter the new energy denominators. The second perturbation is a
+        // series at fixed scales, conditional on that truncated H₀.
+        let mut input = input_err.clone();
+        if self.reads_expansion(decl.around).is_some()
+            && let Some(around) = self.module.types.get_expr(decl.around)
+        {
+            for scale in &around.err.trunc.vars.vars {
+                if decl.primary_trunc.vars.index_of(scale).is_none() {
+                    let order = input
+                        .trunc
+                        .order_of(scale)
+                        .or_else(|| input.trunc.minimum_degree())
+                        .unwrap_or_default();
+                    input.trunc = input.trunc.extrapolate_var(scale);
+                    input.epi = input.epi.join(&weyl_types::EpiKind::from_source(
+                        weyl_types::EpiSource::TruncationAt {
+                            var: scale.clone(),
+                            order,
+                        },
+                        weyl_types::EpiMethod::ConservativeBound,
+                    ));
+                }
+            }
+        }
+        let model_trunc = decl.primary_trunc.join(&input.trunc);
+        self.build_sw_model(&decl.name, decl.target, decl.around, &model_trunc, span);
         let sector = match &decl.sector {
             Some(crate::hir::ExpansionSector::Named(name)) => Some(name.clone()),
             _ => None,
@@ -142,25 +164,16 @@ impl Elaborator {
             alt_trunc: decl.alt_trunc.clone(),
             sector,
         };
-        let mut err = map.error_contract(input_err, false);
-        if let Some(model) = self.module.sw_models.iter().find(|m| m.name == decl.name) {
-            let mut recorded = std::collections::BTreeSet::new();
-            for (mode_name, &cap) in model.bose_modes.iter().zip(&model.bose_max_occ) {
-                if cap > 0 {
-                    let field = mode_name
-                        .rsplit_once('_')
-                        .map_or(mode_name.as_str(), |(f, _)| f)
-                        .to_string();
-                    if recorded.insert((field.clone(), cap)) {
-                        err.epi = err.epi.join(&weyl_types::EpiKind::from_source(
-                            weyl_types::EpiSource::BosonTruncation {
-                                field,
-                                max_occupation: cap,
-                            },
-                            weyl_types::EpiMethod::ConservativeBound,
-                        ));
-                    }
-                }
+        let mut err = map.error_contract(&input, false);
+        if let Some(cluster) = self.sw_clusters.get(&decl.name) {
+            for (field, max_occupation) in cluster.occupation_cutoffs() {
+                err.epi = err.epi.join(&weyl_types::EpiKind::from_source(
+                    weyl_types::EpiSource::BosonTruncation {
+                        field: field.to_string(),
+                        max_occupation,
+                    },
+                    weyl_types::EpiMethod::ConservativeBound,
+                ));
             }
         }
         self.module.morphisms.insert(decl.name.clone(), map);
@@ -189,26 +202,59 @@ impl Elaborator {
             .filter(|t| t.ty.is_op())
             .cloned()
             .ok_or_else(invalid)?;
-        match direction {
-            FourierDirection::ToMomentum => {
-                let hops = self
-                    .module
-                    .real_space_hoppings
-                    .get(source)
-                    .ok_or_else(invalid)?;
-                self.module
-                    .band_structures
-                    .insert(name.clone(), hops.to_momentum());
+        // For an effective Hamiltonian the pass computes the one-particle
+        // hoppings order by order. The basis change is exact at each order.
+        let expansion = if let Some((root, previous)) = self.module.expansion_fourier.get(source) {
+            if *previous == direction {
+                return Err(format!(
+                    "`{source}` is already in the requested Fourier basis"
+                ));
             }
-            FourierDirection::ToReal => {
-                let bands = self
-                    .module
-                    .band_structures
-                    .get(source)
-                    .ok_or_else(invalid)?;
-                self.module
-                    .real_space_hoppings
-                    .insert(name.clone(), bands.to_real());
+            Some(root.clone())
+        } else if direction == FourierDirection::ToMomentum
+            && self.expansion_roots.contains_key(source)
+            && !self.geom.open_chain()
+            && self.geom.bulk_orbit()
+            && (self
+                .module
+                .operator_model(source)
+                .is_some_and(|m| m.lattice().is_some())
+                || self.module.items.iter().any(|(_, item)| {
+                    matches!(item, Item::Expand(e)
+                    if e.name == source && e.method == crate::hir::ExpansionMethod::Pcut
+                    && !self.module.operator_pcuts.contains(source))
+                }))
+        {
+            Some(source.into())
+        } else {
+            None
+        };
+        if let Some(root) = expansion {
+            self.module
+                .expansion_fourier
+                .insert(name.clone(), (root, direction));
+        } else {
+            match direction {
+                FourierDirection::ToMomentum => {
+                    let hops = self
+                        .module
+                        .real_space_hoppings
+                        .get(source)
+                        .ok_or_else(invalid)?;
+                    self.module
+                        .band_structures
+                        .insert(name.clone(), hops.to_momentum());
+                }
+                FourierDirection::ToReal => {
+                    let bands = self
+                        .module
+                        .band_structures
+                        .get(source)
+                        .ok_or_else(invalid)?;
+                    self.module
+                        .real_space_hoppings
+                        .insert(name.clone(), bands.to_real());
+                }
             }
         }
         let map = TheoryMorphism::Fourier {
@@ -374,7 +420,7 @@ define K ≔ integrate out H₀ in H_eff to O(λ³)
                     && s == "Low")
             );
             assert!(hir.items.iter().any(|(_, item)| matches!(item, Item::Expand(d) if d.name == "H_eff" && d.primary_trunc == order)));
-            assert_eq!(hir.sw_models.len(), 1);
+            assert_eq!(hir.sw_models().count(), 1);
             let result_type = &hir.types.named_types["H_eff"];
             let src_op = hir.types.named_types["H"].ty.op_in(&hir.interner).unwrap();
             let eff_op = result_type.ty.op_in(&hir.interner).unwrap();

@@ -129,15 +129,15 @@ def algebraIso {X Y : Mon (DoubleRep G)} (e : X.X ≅ Y.X)
   refine Mon.mkIso e ?_ mul
   have left : (η[X.X] ≫ e.hom) ▷ Y.X ≫ μ[Y.X] = (λ_ Y.X).hom := by
     apply (cancel_epi ((𝟙_ (DoubleRep G)) ◁ e.hom)).mp
-    rw [← Category.assoc,← tensorHom_def',
+    rw [← Category.assoc,← MonoidalCategory.tensorHom_def',
       show ((η[X.X] ≫ e.hom) ⊗ₘ e.hom) = η[X.X] ▷ X.X ≫ (e.hom ⊗ₘ e.hom) by
         rw [← tensorHom_id, tensorHom_comp_tensorHom, Category.id_comp],
       Category.assoc,← mul,← Category.assoc,MonObj.one_mul,leftUnitor_naturality]
   apply (cancel_epi (λ_ (𝟙_ (DoubleRep G))).hom).mp
   calc
     _ = ((η[X.X] ≫ e.hom) ⊗ₘ η[Y.X]) ≫ μ[Y.X] := by
-      rw [tensorHom_def, Category.assoc, MonObj.mul_one, rightUnitor_naturality, unitors_equal]
-    _ = _ := by rw [tensorHom_def', Category.assoc, left, leftUnitor_naturality]
+      rw [MonoidalCategory.tensorHom_def, Category.assoc, MonObj.mul_one, rightUnitor_naturality, unitors_equal]
+    _ = _ := by rw [MonoidalCategory.tensorHom_def', Category.assoc, left, leftUnitor_naturality]
 
 end
 end WeylLib.Topo.DoubleRep.BoundaryData

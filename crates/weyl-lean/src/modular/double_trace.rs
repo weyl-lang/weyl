@@ -16,6 +16,23 @@ pub(super) fn prelude(source: &mut String, group: &weyl_group::FinGroup, n: u32)
     group_label(source, group);
 }
 
+fn packed_nat(values: &[u32]) -> String {
+    let width = values
+        .iter()
+        .map(|v| format!("{v:x}").len())
+        .max()
+        .unwrap_or(1);
+    let mut digits = String::with_capacity(width * values.len());
+    for value in values.iter().rev() {
+        write!(digits, "{value:0width$x}").unwrap();
+    }
+    if digits.is_empty() {
+        digits.push('0');
+    }
+    let bits = width * 4;
+    format!("fun i : Nat => Nat.shiftRight 0x{digits} (i * {bits}) % (2 ^ {bits})")
+}
+
 pub(super) fn group_label(source: &mut String, group: &weyl_group::FinGroup) {
     let size = group.order;
     writeln!(
@@ -25,12 +42,15 @@ pub(super) fn group_label(source: &mut String, group: &weyl_group::FinGroup) {
   deriving DecidableEq
 def labelEquiv : Fin {size} ≃ Label := ⟨Label.mk, Label.id, fun _ => rfl, fun _ => rfl⟩
 local instance : Fintype Label := Fintype.ofEquiv _ labelEquiv
-def op (x y : Label) : Label := ⟨(#{:?} : Array (Fin {size}))[x.id.val * {size} + y.id.val]!⟩
-def rev (x : Label) : Label := ⟨(#{:?} : Array (Fin {size}))[x.id.val]!⟩
+def opTable := {}
+def revTable := {}
+def op (x y : Label) : Label := ⟨Fin.ofNat {size} (opTable (x.id.val * {size} + y.id.val))⟩
+def rev (x : Label) : Label := ⟨Fin.ofNat {size} (revTable x.id.val)⟩
 local instance : Group Label := @Group.ofLeftAxioms Label ⟨op⟩ ⟨rev⟩ ⟨⟨0⟩⟩
   (by decide +kernel) (by decide +kernel) (by decide +kernel)
 "#,
-        group.mul, group.inv
+        packed_nat(&group.mul),
+        packed_nat(&group.inv)
     )
     .unwrap();
 }

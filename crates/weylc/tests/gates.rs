@@ -269,3 +269,136 @@ fn higher_order_gate_rejudges_ed_without_repeating_eigensolves() {
         );
     }
 }
+
+#[test]
+fn fallback_raises_only_the_gated_expansion_and_preserves_independent_results() {
+    use weylc::{HeuristicScheduler, PassCx};
+    let source = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand A ≔ SW of H around H₀ to O(J⁶)
+define ω(k) ≔ one-particle dispersion of A
+define Δ ≔ ω(0)
+expand B ≔ pCUT of H around H₀ to O(J⁶)
+define v(k) ≔ one-particle dispersion of B
+define D ≔ v(0)
+estimate (x_c, zν) from Δ by dlog-Padé in J
+require uncertainty of x_c < 0 otherwise expand to higher order
+";
+    let session = CompileSession::from_source("fallback.weyl", source);
+    let checked = session.check();
+    assert!(
+        checked.diagnostics.is_empty(),
+        "{}",
+        session.render_diagnostics(&checked.diagnostics)
+    );
+    let (sir, mut graph) = weyl_hir::lower_to_sir(&checked.hir);
+    let mut cx = PassCx::new(checked.hir, sir, Default::default());
+    let nodes: Vec<_> = graph.nodes.iter().map(|(id, _)| id).collect();
+    for id in nodes {
+        let node = &mut graph.nodes[id];
+        match node.pass.as_str() {
+            "sw.expand" | "cluster.eval" => node.params["order"] = 4.into(),
+            "gate.fallback" => {
+                // Overshoot the source ceiling. The retry must stop at order 5.
+                node.params["step"] = 10.into();
+                node.params["max_rounds"] = 1.into();
+            }
+            _ => {}
+        }
+    }
+    let diagnostics = HeuristicScheduler::new()
+        .run_all(&mut graph, &mut cx)
+        .unwrap_err();
+    assert_eq!(diagnostics[0].code, DiagCode::E0331, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].notes.join(" ").contains("ran 1 time(s)"),
+        "{diagnostics:?}"
+    );
+    let attempts = |pass: &str| cx.telemetry.iter().filter(|t| t.node == pass).count();
+    assert_eq!(attempts("sw.expand"), 2);
+    assert_eq!(attempts("cluster.eval"), 1);
+    assert_eq!(attempts("series.dlog_pade"), 2);
+    assert_eq!(cx.effective.len(), 1);
+    assert_eq!(*cx.effective[0].order(), 5);
+    assert_eq!(cx.estimates.len(), 2);
+    for (name, order) in [("Δ", 5), ("D", 4)] {
+        let rows: Vec<_> = cx.series.iter().filter(|s| s.name == name).collect();
+        assert_eq!(rows.len(), 1, "{name}");
+        let weyl_tir::TirKernel::SeriesTable { coeffs, .. } = &rows[0].kernel else {
+            panic!("missing series for {name}");
+        };
+        assert_eq!(coeffs.len(), order + 1, "{name}");
+    }
+}
+
+const CHAIN: &str = "
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+define H₀ ≔ − Σ_i σᶻ_i
+define H  ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand A ≔ SW of H around H₀ to O(J⁵)
+";
+
+#[test]
+fn nested_operator_waits_for_the_order_used_during_elaboration() {
+    for method in ["SW", "pCUT"] {
+        let source = format!("{CHAIN}expand B ≔ {method} of A around H₀ to O(J⁵)\n");
+        let session = CompileSession::from_source("nested.weyl", source);
+        let mut plan = PlanOverrides::new();
+        plan.insert("sw.expand".into(), serde_json::json!({"order": 2}));
+        let report = session
+            .run_pipeline_with(&plan, Default::default())
+            .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+        assert_eq!(report.effective.len(), 1);
+        assert_eq!(report.effective[0].name(), "A");
+        assert_eq!(*report.effective[0].order(), 2);
+        assert!(report.telemetry.iter().any(|r| {
+            r.status == "needs_more"
+                && r.hints
+                    .iter()
+                    .any(|hint| hint.contains("declared operator `A`"))
+        }));
+        let full = session
+            .run_pipeline()
+            .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+        assert_eq!(full.effective.len(), 2);
+        assert_eq!(full.effective[1].name(), "B");
+        assert_eq!(
+            full.effective[0].numeric().unwrap().terms,
+            full.effective[1].numeric().unwrap().terms,
+            "{method} must preserve the already diagonal blocks through degree four"
+        );
+    }
+}
+
+#[test]
+fn an_exact_gap_certificate_belongs_to_its_microscopic_expansion() {
+    for (target, certified) in [("H", true), ("K", false), ("A", false)] {
+        let source = format!(
+            "{CHAIN}
+define K ≔ H₀ − 2 J Σ_i σˣ_i σˣ_{{i+1}}
+expand B ≔ SW of {target} around H₀ to O(J⁵)
+define ω(k) ≔ one-particle dispersion of B
+define Δ ≔ ω(0)
+estimate (x_c, zν) from Δ by dlog-Padé in J
+"
+        );
+        let session = CompileSession::from_source("branch.weyl", source);
+        let report = session
+            .run_pipeline()
+            .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+        assert_eq!(report.estimates.len(), 2, "{target}");
+        for estimate in report.estimates {
+            assert_eq!(
+                estimate.certified_bound.is_some(),
+                certified,
+                "{target}: {estimate:?}"
+            );
+        }
+    }
+}

@@ -1439,6 +1439,30 @@ define E ≔ J + J
     }
 
     #[test]
+    fn incremental_db_drops_removed_ambient_omissions() {
+        let mut db = IncrementalDb::new();
+        let file = FileId(0);
+        let omission = r#"omitted interaction "interchain coupling" on H"#;
+        for (kind, exact) in [
+            (omission, false),
+            ("real number", true),
+            ("positive integer", true),
+            (omission, false),
+        ] {
+            let source = format!("given gap : {kind}\ndefine H ≔ 1\ndefine E ≔ H + H\n");
+            db.set_source(file, source.clone());
+            let warm = db.elaborate_file(file);
+            let cold = elaborate(&parse(&source, file).syntax(), file);
+            assert_eq!(warm.diagnostics, cold.diagnostics);
+            assert!(cold.diagnostics.is_empty(), "{:?}", cold.diagnostics);
+            assert_eq!(warm.module.types.named_types, cold.module.types.named_types);
+            assert_eq!(warm.module.types.named_types["H"].err.is_exact(), exact);
+        }
+        // Changing an unused ordinary parameter still allows definition reuse.
+        assert!(db.stats().item_hits > 0);
+    }
+
+    #[test]
     fn incremental_db_rechecks_scaling_citations_when_the_proof_library_changes() {
         let mut db = IncrementalDb::new();
         let f = FileId(0);

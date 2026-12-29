@@ -59,6 +59,15 @@ fn morphism_add(a: &Morphism, b: &Morphism) -> Option<Morphism> {
     })
 }
 
+/// The basic vertex `dom → cod` of a multiplicity-free channel: a fusion or a splitting.
+fn vertex(data: &FusionData, dom: &[usize], cod: &[usize]) -> Option<Morphism> {
+    match (dom, cod) {
+        (&[a, b], &[c]) if data.multiplicity(a, b, c) == 1 => data.fuse(a, b, c).ok(),
+        (&[c], &[a, b]) if data.multiplicity(a, b, c) == 1 => data.split(c, a, b).ok(),
+        _ => None,
+    }
+}
+
 /// Evaluate a string diagram in the comb basis of the category, or `None` if a part of it is
 /// not one.
 pub(crate) fn eval(
@@ -70,7 +79,7 @@ pub(crate) fn eval(
     if depth > 64 {
         return None;
     }
-    match term {
+    let mut value = match term {
         CoreTerm::Id(obj) => {
             let wires = resolve_fusion_wires(data, obj)?;
             Some(data.identity(&wires))
@@ -119,11 +128,7 @@ pub(crate) fn eval(
             let decl = theory.generators.get(name)?;
             let dom = resolve_fusion_wires(data, &decl.dom)?;
             let cod = resolve_fusion_wires(data, &decl.cod)?;
-            match (dom.as_slice(), cod.as_slice()) {
-                (&[a, b], &[c]) if data.multiplicity(a, b, c) == 1 => data.fuse(a, b, c).ok(),
-                (&[c], &[a, b]) if data.multiplicity(a, b, c) == 1 => data.split(c, a, b).ok(),
-                _ => None,
-            }
+            vertex(data, &dom, &cod)
         }
         CoreTerm::Comp(a, b) => {
             let ma = eval(theory, a, data, depth + 1)?;
@@ -148,11 +153,7 @@ pub(crate) fn eval(
                 let decl = theory.generators.get(name)?;
                 let dom = resolve_fusion_wires(data, &decl.dom)?;
                 let cod = resolve_fusion_wires(data, &decl.cod)?;
-                match (dom.as_slice(), cod.as_slice()) {
-                    (&[a, b], &[c]) if data.multiplicity(a, b, c) == 1 => data.split(c, a, b).ok(),
-                    (&[c], &[a, b]) if data.multiplicity(a, b, c) == 1 => data.fuse(a, b, c).ok(),
-                    _ => None,
-                }
+                vertex(data, &cod, &dom)
             }
             CoreTerm::Braid {
                 left,
@@ -219,5 +220,12 @@ pub(crate) fn eval(
             Some(m)
         }
         _ => None,
-    }
+    }?;
+    // Keep 0 as a simple label for looking up fusion and braid symbols, but
+    // use the empty word for I in every map, as in FusionDiagramCheck.wire.
+    // A unit wire has a unique continuation of the current charge, so deleting
+    // it preserves the order of comb states and the blocks need no permutation.
+    value.dom.retain(|&a| a != 0);
+    value.cod.retain(|&a| a != 0);
+    Some(value)
 }

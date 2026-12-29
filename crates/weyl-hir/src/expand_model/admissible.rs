@@ -8,14 +8,9 @@ impl Expansion {
             .collect()
     }
 
-    /// Map a span of the expanded text back to the user's source.
+    /// Core nodes use source positions. Only parameterized macros change them.
     pub fn remap(&self, span: Span) -> Span {
-        let mapped = remap_span_through(&self.chunks, span);
-        if self.macro_chunks.is_empty() {
-            mapped
-        } else {
-            remap_span_through(&self.macro_chunks, mapped)
-        }
+        remap_span_through(&self.macro_chunks, span)
     }
 
     /// Move every span of a diagnostic from the expansion back to the user's source.
@@ -32,11 +27,24 @@ impl Expansion {
     /// Theorem 6: give every model definition its `Model[…]` type and compare the erased type
     /// with the type the core rules assigned to the expansion.
     pub fn check_admissibility(&self, hir: &mut HirModule, diagnostics: &mut Vec<Diagnostic>) {
+        // A model or Dual-Op whose erasure was never typed cannot pass
+        // Theorem 6. Avoid a secondary diagnostic if core checking already
+        // failed, but never silently discard a missing operator judgement.
+        let checked_op = |name: &str, span: Span, diagnostics: &mut Vec<Diagnostic>| {
+            let op = query::define_body(hir, name).and_then(|b| get_op_ty(hir, b));
+            if op.is_none() && !diagnostics.iter().any(Diagnostic::is_error) {
+                diagnostics.push(
+                    Diagnostic::error(DiagCode::E0001,
+                        format!("internal compiler error: the expansion of `{name}` has no core operator type"))
+                    .with_primary_label(span,"missing core judgement")
+                    .with_reasoning("Theorem-6",Some(span),"the expansion must have an operator type before erasure can be checked".to_string())
+                );
+            }
+            op
+        };
         let mut infos = Vec::new();
         for (name, model, span) in &self.models {
-            let Some(expansion) = query::define_body(hir, name).and_then(|b| get_op_ty(hir, b))
-            else {
-                // The expansion did not type-check; the core diagnostics already say why.
+            let Some(expansion) = checked_op(name, *span, diagnostics) else {
                 continue;
             };
             let mut ty = match model.product_type(*span) {
@@ -62,16 +70,13 @@ impl Expansion {
         }
         // `Dual-Op` concludes an operator type directly; it is checked without erasure.
         for (name, op, span) in &self.ops {
-            let Some(expansion) = query::define_body(hir, name).and_then(|b| get_op_ty(hir, b))
-            else {
+            let Some(expansion) = checked_op(name, *span, diagnostics) else {
                 continue;
             };
             // A core operand is typed only now: the rule is applied to its type here.
             let concluded = match &op.operand_def {
                 Some(src) => {
-                    let Some(operand) =
-                        query::define_body(hir, src).and_then(|b| get_op_ty(hir, b))
-                    else {
+                    let Some(operand) = checked_op(src, *span, diagnostics) else {
                         continue;
                     };
                     match rule_dual_op("dual", true, &operand, *span) {

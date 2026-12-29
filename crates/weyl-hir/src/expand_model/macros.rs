@@ -28,6 +28,7 @@ struct MacroDef {
 }
 
 pub(super) struct MacroExpansion {
+    pub parsed: weyl_syntax::Parse,
     pub source: String,
     pub chunks: Vec<Chunk>,
     pub constructs: Vec<Construct>,
@@ -572,119 +573,119 @@ fn expand_text(
         let tok = &tokens[i];
         if tok.kind == TokenKind::Ident
             && let Some(def) = state.templates.get(tok.text)
+            && let Some(j) = call_paren(&tokens, i)
+            && let Some((end_idx, raw_args)) = parse_call_args(text, &tokens, j)
         {
-            let prev_sig = tokens[..i].iter().rev().find(|t| !t.kind.is_trivia());
-            if !matches!(
-                prev_sig.map(|t| t.kind),
-                Some(TokenKind::Dot | TokenKind::Underscore)
-            ) {
-                let mut j = i + 1;
-                while j < tokens.len() && tokens[j].kind.is_trivia() {
-                    j += 1;
-                }
-                if j < tokens.len()
-                    && tokens[j].kind == TokenKind::LParen
-                    && let Some((end_idx, raw_args)) = parse_call_args(text, &tokens, j)
-                {
-                    if state.visiting.contains(&def.name) {
-                        state.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!(
-                                    "recursive parameterized definition `{}` is not allowed",
-                                    def.name
-                                ),
-                            )
-                            .with_primary_label(origin, "recursive expansion"),
-                        );
-                        out.push_str(&text[tok.start..tokens[end_idx].end()]);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                    if raw_args.len() != def.params.len() {
-                        state.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!(
-                                    "parameterized definition `{}` expects {} argument(s), got {}",
-                                    def.name,
-                                    def.params.len(),
-                                    raw_args.len()
-                                ),
-                            )
-                            .with_primary_label(origin, "wrong number of arguments"),
-                        );
-                        out.push_str(&text[tok.start..tokens[end_idx].end()]);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                    // Expand arguments first, incrementing `depth` so nested calls like
-                    // `F(F(F(...)))` cannot bypass the depth or work budget.
-                    let mut expanded_args = Vec::with_capacity(raw_args.len());
-                    let mut exceeded = false;
-                    for a in &raw_args {
-                        let (exp_a, _) = expand_text(a, state, depth + 1, origin, true);
-                        if exp_a.len() > state.budget {
-                            exceeded = true;
-                            break;
-                        }
-                        expanded_args.push(exp_a);
-                    }
-                    if exceeded {
-                        state.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!(
-                                    "parameterized definition expansion exceeded size limit ({MAX_EXPANSION_BYTES} bytes)"
-                                ),
-                            )
-                            .with_primary_label(origin, "expansion too large"),
-                        );
-                        out.push_str(&text[tok.start..tokens[end_idx].end()]);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                    let Some(substituted) = substitute_body(
-                        def,
-                        &expanded_args,
-                        &mut state.fresh_counter,
-                        &mut state.budget,
-                    ) else {
-                        state.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0101,
-                                format!(
-                                    "parameterized definition expansion exceeded size limit ({MAX_EXPANSION_BYTES} bytes)"
-                                ),
-                            )
-                            .with_primary_label(origin, "expansion too large"),
-                        );
-                        out.push_str(&text[tok.start..tokens[end_idx].end()]);
-                        i = end_idx + 1;
-                        continue;
-                    };
-                    state.visiting.push(def.name.clone());
-                    let (expanded, _) = expand_text(&substituted, state, depth + 1, origin, true);
-                    state.visiting.pop();
-                    let whole_expr = prev_sig.is_none()
-                        && tokens[end_idx + 1..].iter().all(|t| t.kind.is_trivia());
-                    if wrap_result && !whole_expr && !is_atomic_arg(&expanded) {
-                        out.push('(');
-                        out.push_str(expanded.trim());
-                        out.push(')');
-                    } else {
-                        out.push_str(expanded.trim());
-                    }
-                    changed = true;
-                    i = end_idx + 1;
-                    continue;
-                }
+            if state.visiting.contains(&def.name) {
+                state.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!(
+                            "recursive parameterized definition `{}` is not allowed",
+                            def.name
+                        ),
+                    )
+                    .with_primary_label(origin, "recursive expansion"),
+                );
+                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                i = end_idx + 1;
+                continue;
             }
+            if raw_args.len() != def.params.len() {
+                state.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!(
+                            "parameterized definition `{}` expects {} argument(s), got {}",
+                            def.name,
+                            def.params.len(),
+                            raw_args.len()
+                        ),
+                    )
+                    .with_primary_label(origin, "wrong number of arguments"),
+                );
+                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                i = end_idx + 1;
+                continue;
+            }
+            // Expand arguments first, incrementing `depth` so nested calls like
+            // `F(F(F(...)))` cannot bypass the depth or work budget.
+            let mut expanded_args = Vec::with_capacity(raw_args.len());
+            let mut exceeded = false;
+            for a in &raw_args {
+                let (exp_a, _) = expand_text(a, state, depth + 1, origin, true);
+                if exp_a.len() > state.budget {
+                    exceeded = true;
+                    break;
+                }
+                expanded_args.push(exp_a);
+            }
+            if exceeded {
+                state.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!(
+                                    "parameterized definition expansion exceeded size limit ({MAX_EXPANSION_BYTES} bytes)"
+                                ),
+                            )
+                            .with_primary_label(origin, "expansion too large"),
+                        );
+                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                i = end_idx + 1;
+                continue;
+            }
+            let Some(substituted) = substitute_body(
+                def,
+                &expanded_args,
+                &mut state.fresh_counter,
+                &mut state.budget,
+            ) else {
+                state.diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0101,
+                                format!(
+                                    "parameterized definition expansion exceeded size limit ({MAX_EXPANSION_BYTES} bytes)"
+                                ),
+                            )
+                            .with_primary_label(origin, "expansion too large"),
+                        );
+                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                i = end_idx + 1;
+                continue;
+            };
+            state.visiting.push(def.name.clone());
+            let (expanded, _) = expand_text(&substituted, state, depth + 1, origin, true);
+            state.visiting.pop();
+            let whole_expr = tokens[..i].iter().all(|t| t.kind.is_trivia())
+                && tokens[end_idx + 1..].iter().all(|t| t.kind.is_trivia());
+            if wrap_result && !whole_expr && !is_atomic_arg(&expanded) {
+                out.push('(');
+                out.push_str(expanded.trim());
+                out.push(')');
+            } else {
+                out.push_str(expanded.trim());
+            }
+            changed = true;
+            i = end_idx + 1;
+            continue;
         }
         out.push_str(tok.text);
         i += 1;
     }
     (out, changed)
+}
+
+/// The `(` of a call whose head is token `i`; a field or subscript name heads no call.
+fn call_paren(tokens: &[LexToken<'_>], i: usize) -> Option<usize> {
+    let previous = tokens[..i].iter().rev().find(|t| !t.kind.is_trivia());
+    if matches!(
+        previous.map(|t| t.kind),
+        Some(TokenKind::Dot | TokenKind::Underscore)
+    ) {
+        return None;
+    }
+    let next = (i + 1..tokens.len()).find(|&j| !tokens[j].kind.is_trivia())?;
+    (tokens[next].kind == TokenKind::LParen).then_some(next)
 }
 
 /// Collect every function name in `known` called in `text` in a single lexical pass.
@@ -696,20 +697,10 @@ fn called_targets(text: &str, known: &BTreeMap<SmolStr, MacroDef>) -> Vec<SmolSt
     while i < tokens.len() {
         if tokens[i].kind == TokenKind::Ident
             && let Some((key, _)) = known.get_key_value(tokens[i].text)
+            && call_paren(&tokens, i).is_some()
+            && seen.insert(key)
         {
-            let prev_sig = tokens[..i].iter().rev().find(|t| !t.kind.is_trivia());
-            if !matches!(
-                prev_sig.map(|t| t.kind),
-                Some(TokenKind::Dot | TokenKind::Underscore)
-            ) {
-                let mut j = i + 1;
-                while j < tokens.len() && tokens[j].kind.is_trivia() {
-                    j += 1;
-                }
-                if j < tokens.len() && tokens[j].kind == TokenKind::LParen && seen.insert(key) {
-                    out.push(key.clone());
-                }
-            }
+            out.push(key.clone());
         }
         i += 1;
     }
@@ -771,7 +762,7 @@ fn check_function_cycles(
 /// provenance constructs, and any macro diagnostics.
 pub(super) fn expand_macros(
     source: &str,
-    _file: FileId,
+    file: FileId,
     declared: &HirModule,
 ) -> Option<MacroExpansion> {
     let (templates, mut diagnostics, all_functions) = collect_templates(declared);
@@ -913,6 +904,7 @@ pub(super) fn expand_macros(
     }
 
     Some(MacroExpansion {
+        parsed: weyl_syntax::parse(&out, file),
         source: out,
         chunks,
         constructs,

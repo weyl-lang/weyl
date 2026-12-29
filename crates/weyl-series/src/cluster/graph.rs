@@ -691,8 +691,12 @@ fn clusters(
 /// The one-particle band of the box.
 struct Band {
     template: SmolStr,
-    /// One state per unit cell: its position, its `H₀` term and the state itself.
+    /// Number of distinct one-particle states per cell, independent of its geometry.
+    dim: usize,
+    /// Each state's position, its `H₀` term and the state itself.
     members: Vec<(Shift, usize, Key)>,
+    /// Intra-cell index for each member, in H₀ template order.
+    basis: Vec<usize>,
     /// Every state of one quantum with a single violated term.
     one_quantum: Vec<(usize, Key)>,
 }
@@ -723,36 +727,51 @@ impl Band {
                 .iter()
                 .any(|(_, t, _)| dyn_.ops.iter().any(|op| op.affected.contains(t)))
         });
-        let (template, members) = match bands.len() {
-            1 => bands.into_iter().next().expect("one band"),
-            0 => {
-                return Err(ClusterError::Unsupported(format!(
-                    "no unperturbed term that the perturbation toggles has a single violation of energy ε₀ = {} for every value of {:?}; there is no one-particle band",
-                    dyn_.epsilon_0, roles.integers
-                )));
-            }
-            _ => {
-                return Err(ClusterError::Unsupported(format!(
-                    "several one-particle bands of energy ε₀ ({}); the single-band formula does not apply",
-                    bands
-                        .keys()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
+        // Distinct templates can span the same Q=1 eigenspace. Retain all
+        // of them and recover basis indices from the original SIR order.
+        let (template, mut members) = if bands.len() > 1 {
+            let label = bands
+                .keys()
+                .map(SmolStr::as_str)
+                .collect::<Vec<_>>()
+                .join("+");
+            (SmolStr::new(label), bands.into_values().flatten().collect())
+        } else {
+            single_band(bands, dyn_.epsilon_0, roles, |n| format!("`{n}`"))?
         };
-        let cells: std::collections::BTreeSet<Shift> = members.iter().map(|(c, _, _)| *c).collect();
-        let states: std::collections::BTreeSet<&Key> = members.iter().map(|(_, _, k)| k).collect();
-        let expected = frame.size.lc as usize * frame.rows as usize;
-        if members.len() != expected || cells.len() != expected || states.len() != expected {
+        let cells = frame.size.lc as usize * frame.rows as usize;
+        let states = members
+            .iter()
+            .map(|(_, _, k)| k)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        // The SIR instantiates each translated template before the next. Recover
+        // that order explicitly; the tableau need not retain the input ordering.
+        members.sort_by_key(|(_, t, _)| dyn_.terms[*t].term_index);
+        let mut counts = BTreeMap::<Shift, usize>::new();
+        let basis = members
+            .iter()
+            .map(|(pos, _, _)| {
+                let slot = counts.entry(*pos).or_default();
+                *slot += 1;
+                *slot - 1
+            })
+            .collect();
+        let dim = counts.values().next().copied().unwrap_or(0);
+        if dim == 0
+            || counts.len() != cells
+            || counts.values().any(|&n| n != dim)
+            || states != members.len()
+        {
             return Err(ClusterError::Unsupported(format!(
-                "the one-particle band `{template}` does not have exactly one state per unit cell"
+                "the one-particle band `{template}` must have the same number of distinct states in every unit cell"
             )));
         }
         Ok(Self {
             template,
+            dim,
             members,
+            basis,
             one_quantum,
         })
     }
@@ -767,9 +786,10 @@ fn touches(dyn_: &Dynamics, o: usize, t: usize, key: &[u64]) -> bool {
 }
 
 /// What one cluster contributes at one order, by monomial index.
+type HopKey = ([usize; 2], Shift, usize, bool);
 struct Weight {
     vacuum: Vec<Rational>,
-    hops: BTreeMap<(Shift, usize), Rational>,
+    hops: BTreeMap<HopKey, Rational>,
     stats: EvalStats,
 }
 
@@ -822,7 +842,7 @@ impl Evaluation<'_> {
         };
         stats.absorb(&out.stats);
         let vacuum = out.values;
-        let mut hops: BTreeMap<(Shift, usize), Rational> = BTreeMap::new();
+        let mut hops: BTreeMap<HopKey, Rational> = BTreeMap::new();
         let Some(band) = band else {
             return Ok(Some(Weight {
                 vacuum,
@@ -881,22 +901,38 @@ impl Evaluation<'_> {
                     deadline,
                 },
                 starts.len() * n_targets,
+                true,
             )?
             else {
                 return Ok(None);
             };
             stats.absorb(&out.stats);
-            for (j, v) in out.values.iter().enumerate() {
+            for (j, v, imag) in out
+                .values
+                .iter()
+                .enumerate()
+                .map(|(j, v)| (j, v, false))
+                .chain(out.imaginary.iter().map(|(&j, v)| (j, v, true)))
+            {
                 let (slot, mi) = (j / n_mono, j % n_mono);
                 let p = starts[slot / n_targets].0;
                 let q = in_reach[slot % n_targets].0;
-                let v = if q == p { v - &vacuum[mi] } else { v.clone() };
+                let v = if q == p && !imag {
+                    v - &vacuum[mi]
+                } else {
+                    v.clone()
+                };
                 if v.is_zero() {
                     continue;
                 }
                 let (from, to) = (band.members[p].0, band.members[q].0);
                 let entry = hops
-                    .entry(([to[0] - from[0], to[1] - from[1]], mi))
+                    .entry((
+                        [band.basis[p], band.basis[q]],
+                        [to[0] - from[0], to[1] - from[1]],
+                        mi,
+                        imag,
+                    ))
                     .or_insert_with(Rational::zero);
                 *entry = &*entry + &v;
             }
@@ -943,11 +979,13 @@ fn order_sum(
                             *total = &*total + &(v * &mult);
                         }
                     }
-                    for (d, mi) in part.hops.keys().copied().collect::<Vec<_>>() {
-                        let v = &part.hops[&(d, mi)];
+                    for (&(pair, d, mi, imag), v) in &part.hops {
                         for &mat in &orbit.transforms {
                             let td = apply_linear(mat, d);
-                            let entry = sum.hops.entry((td, mi)).or_insert_with(Rational::zero);
+                            let entry = sum
+                                .hops
+                                .entry((pair, td, mi, imag))
+                                .or_insert_with(Rational::zero);
                             *entry = &*entry + v;
                         }
                     }
@@ -1260,14 +1298,27 @@ pub(super) fn hopping(
     let expansion = Expansion::new(sir, lattice, roles, max_order, opts.unreduced)?;
     let dyn_ = &expansion.prep.models[0].1;
     let band = Band::find(&expansion.prep, &expansion.frame, roles)?;
-    let band_group = band_point_group(&expansion.group, &expansion.prep, &expansion.frame, &band);
+    let dim = band.dim;
+    // A crystal symmetry may exchange the basis vertices and add different
+    // translations to the two ends. A linear map of δ alone then does not suffice.
+    let band_group = if dim == 1 {
+        band_point_group(&expansion.group, &expansion.prep, &expansion.frame, &band)
+    } else {
+        Vec::new()
+    };
     let hopping_orbits = build_orbits(&expansion.clusters, &expansion.position, &band_group);
     let mut sum = HoppingSum::new(dyn_.epsilon_0, roles);
+    let mut matrix = vec![vec![BlochEntry::default(); dim]; dim];
+    for (a, row) in matrix.iter_mut().enumerate() {
+        row[a].real = sum.terms.clone();
+    }
     if let Some(old) = prefix.filter(|h| {
         OrderLog::resumable(h.reached, &h.primes_per_order, max_order, opts)
+            && h.dimension() == dim
             && h.band == band.template
             && h.epsilon_0 == dyn_.epsilon_0
     }) {
+        matrix = old.bloch_matrix();
         sum.resume(old);
     }
     for k in sum.log.reached + 1..=max_order {
@@ -1292,16 +1343,48 @@ pub(super) fn hopping(
                 )));
             }
         }
-        for ((d, mi), v) in order.hops {
-            sum.add(k, d, &plan.monomials[mi], v);
+        for (&([a, b], [x, y], mi, imag), v) in &order.hops {
+            let partner = ([b, a], [-x, -y], mi, imag);
+            let expected = if imag {
+                Rational::zero() - v.clone()
+            } else {
+                v.clone()
+            };
+            if order.hops.get(&partner) != Some(&expected) {
+                return Err(ClusterError::Stabilizer(format!(
+                    "non-Hermitian Bloch hopping at order {k}, ({a},{b}), displacement ({x},{y}), monomial {mi}"
+                )));
+            }
+        }
+        for (([a, b], d, mi, imag), v) in order.hops {
+            if a == 0 && b == 0 && !imag {
+                sum.add(k, d, &plan.monomials[mi], v.clone());
+            }
+            let entry = &mut matrix[a][b];
+            let block = if imag {
+                &mut entry.imaginary
+            } else {
+                &mut entry.real
+            };
+            block
+                .entry(d)
+                .or_default()
+                .insert(plan.monomials[mi].clone(), v);
         }
         sum.log.record(k, &plan, t0);
     }
-    sum.finish(
+    let mut result = sum.finish(
         &expansion.prep,
         roles,
         expansion.frame.size,
         max_order,
         (band.template, 0),
-    )
+    )?;
+    let real = matrix.iter().flatten().all(|e| e.imaginary.is_empty());
+    if real && dim == 2 && matrix[0][0] == matrix[1][1] {
+        result.off_diagonal = Some(std::mem::take(&mut matrix[0][1].real));
+    } else if !real || dim > 1 {
+        result.matrix = Some(matrix);
+    }
+    Ok(result)
 }

@@ -1,20 +1,25 @@
 //! Exact spin couplings of SW Hamiltonians: of fermions on the states with one fermion
 //! per site, and of spins 1/2 as they stand.
+pub(crate) mod manifold;
+mod structure;
+pub(crate) mod wave;
 use crate::pass::{Pass, PassCx, PassOutcome};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use weyl_canonical::fermion::fock_action;
+use weyl_canonical::{CRational as C, Coefficient, SymRatFunc as F};
 use weyl_hir::{
-    ClaimKind, EffectiveHamiltonian, Expr, ExprId, FermiTerm, HirModule, Item, NodeState, PassNode,
-    ScalarExpr,
+    ClaimKind, EffectiveHamiltonian, Expr, ExprId, FermiSwModel, FermiTerm, HirModule, Item,
+    NodeState, PassNode, ScalarExpr,
 };
 use weyl_num::Rational as Q;
 use weyl_syntax::{ClaimCause, ClaimFailure, DiagCode, Diagnostic};
 
-/// A site: its place on a finite cluster, or its cell on a lattice.
-type Site = (i32, i32);
-/// A product of Pauli matrices (1, 2, 3 for x, y, z) on distinct sites, sorted by site.
-type PauliString = Vec<(Site, u8)>;
+/// A site, including its sublattice. Differences of i32 coordinates fit in i64.
+type Site = (i64, i64, u32);
+/// Local matrices (4 × orbital label + spin axis) on distinct sites, sorted by site.
+type PauliString = Vec<(Site, usize)>;
 type SpinOperator = BTreeMap<PauliString, Q>;
 
 /// The coefficient functions and the number of sites each takes.
@@ -28,32 +33,41 @@ fn q(n: i64) -> Q {
     Q::from_i64(n)
 }
 
-/// Where each fermion mode sits and whether it is the lower spin of its doublet, and
+/// Where each fermion mode sits and its spin and orbital labels, and
 /// where each spin 1/2 sits; on a lattice the operator is per unit cell and sites are
 /// compared up to translation.
 struct Layout {
-    modes: Vec<(Site, bool)>,
+    modes: Vec<(Site, usize)>,
+    orbitals: usize,
     spins: Vec<Site>,
     per_cell: bool,
 }
 
 impl Layout {
-    fn of(effective: &EffectiveHamiltonian) -> Self {
+    fn of(effective: &EffectiveHamiltonian, orbitals: usize) -> Self {
         match &effective.cell {
             Some(cell) => Self {
+                orbitals,
                 modes: cell
                     .fermion_at
                     .iter()
-                    .map(|&(x, y, _, k)| ((x, y), k == 1))
+                    .map(|&(x, y, s, k)| ((x.into(), y.into(), s), k as usize))
                     .collect(),
-                spins: cell.spin_at.iter().map(|&(x, y, _, _)| (x, y)).collect(),
+                spins: cell
+                    .spin_at
+                    .iter()
+                    .map(|&(x, y, s, _)| (x.into(), y.into(), s))
+                    .collect(),
                 per_cell: true,
             },
             None => Self {
-                modes: (0..effective.modes.len() as i32)
-                    .map(|m| ((m / 2, 0), m % 2 == 1))
+                orbitals,
+                modes: (0..effective.modes.len())
+                    .map(|m| (((m / (2 * orbitals)) as i64, 0, 0), m % (2 * orbitals)))
                     .collect(),
-                spins: (0..effective.spins.len() as i32).map(|i| (i, 0)).collect(),
+                spins: (0..effective.spins.len() as i64)
+                    .map(|i| (i, 0, 0))
+                    .collect(),
                 per_cell: false,
             },
         }
@@ -66,7 +80,8 @@ impl Layout {
             let x = string.iter().map(|(s, _)| s.0).min().unwrap_or(0);
             let y = string.iter().map(|(s, _)| s.1).min().unwrap_or(0);
             for (site, _) in &mut string {
-                *site = (site.0 - x, site.1 - y);
+                site.0 -= x;
+                site.1 -= y;
             }
         }
         string.sort();
@@ -74,13 +89,37 @@ impl Layout {
     }
 }
 
-/// The creation or annihilation operators of a term on one site: the place of each in
-/// the product and whether it carries spin down.
-type Ladders = Vec<(usize, bool)>;
+/// The position in the monomial and the local mode (2 × orbital + spin).
+type Ladders = Vec<(usize, usize)>;
 
-/// One summand of `c†_σ c_σ'` on a site: the Pauli matrix (0 for the identity), its
-/// sign, and whether it carries a factor `i`.
-type Factor = (u8, i64, bool);
+/// Decompose |row⟩⟨col| into an orthogonal Hermitian basis. Label i*d+j
+/// denotes X_ij for i<j, Y_ji for i>j, and diag(1,…,1,−i,0,…) for
+/// i=j>0. Zero denotes identity. At d=2 this is exactly I, X, Y, Z.
+fn matrix_unit(d: usize, row: usize, col: usize) -> Vec<(usize, C)> {
+    if row != col {
+        let (i, j) = (row.min(col), row.max(col));
+        return vec![
+            (i * d + j, C::ratio(1, 2)),
+            (
+                j * d + i,
+                C::new(
+                    Q::zero(),
+                    Q::from_reduced_i64_u64(if row < col { 1 } else { -1 }, 2),
+                ),
+            ),
+        ];
+    }
+    let mut factors = vec![(0, C::ratio(1, d as i64))];
+    for i in row.max(1)..d {
+        let factor = if row == i {
+            C::ratio(-1, (i + 1) as i64)
+        } else {
+            C::ratio(1, (i * (i + 1)) as i64)
+        };
+        factors.push((i * d + i, factor));
+    }
+    factors
+}
 
 /// The restriction of `terms` to the states with one fermion on every site, as a
 /// polynomial in the Pauli matrices of the site spins. A monomial acts there only if it
@@ -88,7 +127,7 @@ type Factor = (u8, i64, bool);
 /// `c†_σ c_σ'` over sites, each of which is `(1 ± σᶻ)/2` or `(σˣ ± iσʸ)/2`. The factors
 /// `Π_↑`, `S⁺` and `S⁻` of a spin 1/2 are the same three operators.
 fn project(terms: &[FermiTerm], layout: &Layout) -> Result<SpinOperator, String> {
-    let mut out: BTreeMap<PauliString, (Q, Q)> = BTreeMap::new();
+    let mut out: BTreeMap<PauliString, C> = BTreeMap::new();
     for term in terms {
         let mut sites: BTreeMap<Site, (Ladders, Ladders)> = BTreeMap::new();
         let place = |m: &u32| {
@@ -99,16 +138,16 @@ fn project(terms: &[FermiTerm], layout: &Layout) -> Result<SpinOperator, String>
                 .ok_or("the effective Hamiltonian names a mode outside its cluster")
         };
         for (at, m) in term.create.iter().enumerate() {
-            let (site, down) = place(m)?;
-            sites.entry(site).or_default().0.push((at, down));
+            let (site, mode) = place(m)?;
+            sites.entry(site).or_default().0.push((at, mode));
         }
         for (at, m) in term.annihilate.iter().enumerate() {
-            let (site, down) = place(m)?;
+            let (site, mode) = place(m)?;
             sites
                 .entry(site)
                 .or_default()
                 .1
-                .push((term.create.len() + at, down));
+                .push((term.create.len() + at, mode));
         }
         if sites.values().any(|(c, a)| c.len() != 1 || a.len() != 1) {
             continue;
@@ -123,71 +162,68 @@ fn project(terms: &[FermiTerm], layout: &Layout) -> Result<SpinOperator, String>
             .flat_map(|i| (i + 1..order.len()).map(move |j| (i, j)))
             .filter(|&(i, j)| order[i] > order[j])
             .count();
-        let scale = Q::from_reduced_i64_u64(
-            if inversions.is_multiple_of(2) { 1 } else { -1 },
-            1u64 << (sites.len() + term.spin.len()),
-        );
-        let (re, im) = (&term.re * &scale, &term.im * &scale);
-        // Each site contributes the identity or `±σᶻ`, or `σˣ` or `±iσʸ`.
-        let mut factors: Vec<(Site, [Factor; 2])> = sites
-            .iter()
-            .map(|(&site, (c, a))| {
-                let choices = match (c[0].1, a[0].1) {
-                    (false, false) => [(0, 1, false), (3, 1, false)],
-                    (true, true) => [(0, 1, false), (3, -1, false)],
-                    (false, true) => [(1, 1, false), (2, 1, true)],
-                    (true, false) => [(1, 1, false), (2, -1, true)],
-                };
-                (site, choices)
-            })
-            .collect();
+        let mut factors = Vec::new();
+        for (&site, (c, a)) in &sites {
+            let (row, col) = (c[0].1, a[0].1);
+            let spin = matrix_unit(2, row % 2, col % 2);
+            let mut choices = Vec::new();
+            for (orbital, amplitude) in matrix_unit(layout.orbitals, row / 2, col / 2) {
+                for (axis, weight) in &spin {
+                    choices.push((4 * orbital + axis, &amplitude * weight));
+                }
+            }
+            factors.push((site, choices));
+        }
         for power in &term.spin {
             let site = layout
                 .spins
                 .get(power.spin as usize)
                 .copied()
                 .ok_or("the effective Hamiltonian names a spin outside its cluster")?;
-            let choices = match (power.shift, power.m2) {
-                (0, 1) => [(0, 1, false), (3, 1, false)],
-                (1, -1) => [(1, 1, false), (2, 1, true)],
-                (-1, 1) => [(1, 1, false), (2, -1, true)],
+            let (row, col) = match (power.shift, power.m2) {
+                (0, 1) => (0, 0),
+                (1, -1) => (0, 1),
+                (-1, 1) => (1, 0),
                 _ => return Err("the effective Hamiltonian acts on a spin above 1/2".into()),
             };
-            factors.push((site, choices));
+            factors.push((site, matrix_unit(2, row, col)));
         }
-        for pick in 0..1usize << factors.len() {
+        let count = factors
+            .iter()
+            .try_fold(1usize, |n, (_, choices)| n.checked_mul(choices.len()))
+            .filter(|&n| n <= 1 << 20)
+            .ok_or("a projected monomial exceeds the limit of 2^20 local basis strings")?;
+        let signed = if inversions.is_multiple_of(2) {
+            term.coeff.clone()
+        } else {
+            -&term.coeff
+        };
+        for mut pick in 0..count {
             let mut string = PauliString::new();
-            let (mut sign, mut quarter_turns) = (1i64, 0u32);
-            for (i, (site, choices)) in factors.iter().enumerate() {
-                let (pauli, s, imaginary) = choices[pick >> i & 1];
-                sign *= s;
-                quarter_turns += u32::from(imaginary);
-                if pauli != 0 {
-                    string.push((*site, pauli));
+            let mut coefficient = signed.clone();
+            for (site, choices) in &factors {
+                let (axis, weight) = &choices[pick % choices.len()];
+                pick /= choices.len();
+                coefficient = &coefficient * weight;
+                if *axis != 0 {
+                    string.push((*site, *axis));
                 }
             }
-            let (mut a, mut b) = (re.clone(), im.clone());
-            for _ in 0..quarter_turns % 4 {
-                (a, b) = (-b, a);
-            }
-            let entry = out
-                .entry(layout.anchored(string))
-                .or_insert_with(|| (Q::zero(), Q::zero()));
-            entry.0 = &entry.0 + &(&a * &q(sign));
-            entry.1 = &entry.1 + &(&b * &q(sign));
+            let entry = out.entry(layout.anchored(string)).or_default();
+            *entry = &*entry + &coefficient;
         }
     }
-    if out.values().any(|(_, im)| !im.is_zero()) {
+    if out.values().any(|c| !c.is_real()) {
         return Err("the projected spin operator is not Hermitian".into());
     }
     Ok(out
         .into_iter()
-        .filter(|(_, (re, _))| !re.is_zero())
-        .map(|(string, (re, _))| (string, re))
+        .filter(|(_, c)| !c.is_zero())
+        .map(|(string, c)| (string, c.re))
         .collect())
 }
 
-const EPSILON: [([u8; 3], i64); 6] = [
+const EPSILON: [([usize; 3], i64); 6] = [
     ([1, 2, 3], 1),
     ([2, 3, 1], 1),
     ([3, 1, 2], 1),
@@ -196,77 +232,40 @@ const EPSILON: [([u8; 3], i64); 6] = [
     ([2, 1, 3], -1),
 ];
 
-/// Check that `operator` is a combination of `1`, `S_i·S_j`, `S_i·(S_j×S_k)` and
-/// `(S_i·S_j)(S_k·S_l)`: the coefficients read off `σˣσˣ`, `σˣσʸσᶻ` and `σˣσˣσʸσʸ`
-/// reproduce every Pauli string of it, with nothing left over.
-fn check_rotation_invariant(operator: &SpinOperator, layout: &Layout) -> Result<(), String> {
-    let mut rebuilt = SpinOperator::new();
-    let mut add = |string: PauliString, c: &Q| {
-        let entry = rebuilt
-            .entry(layout.anchored(string))
-            .or_insert_with(Q::zero);
-        *entry = &*entry + c;
-    };
-    for (string, c) in operator {
-        let kinds: Vec<u8> = string.iter().map(|(_, p)| *p).collect();
-        match kinds[..] {
-            [] => add(Vec::new(), c),
-            [1, 1] => {
-                for p in 1..=3 {
-                    add(string.iter().map(|&(s, _)| (s, p)).collect(), c);
+/// A Pauli polynomial is a rotation scalar exactly when both [Sˣ, H]
+/// and [Sʸ, H] vanish. This also covers higher-rank tensors for which the
+/// products of pair exchanges are linearly dependent. Commutation replaces
+/// one axis in place, so each word keeps its canonical translation.
+fn check_rotation_invariant(operator: &SpinOperator) -> Result<(), String> {
+    for generator in [1, 2] {
+        let mut commutator = SpinOperator::new();
+        for (string, c) in operator {
+            for (i, &(_, axis)) in string.iter().enumerate() {
+                if let Some(&([_, _, image], sign)) = EPSILON
+                    .iter()
+                    .find(|([a, b, _], _)| *a == generator && *b == axis)
+                {
+                    let mut rotated = string.clone();
+                    rotated[i].1 = image;
+                    let entry = commutator.entry(rotated).or_insert_with(Q::zero);
+                    *entry = &*entry + &(c * &q(sign));
                 }
             }
-            [1, 2, 3] => {
-                for (perm, sign) in EPSILON {
-                    add(
-                        string.iter().zip(perm).map(|(&(s, _), p)| (s, p)).collect(),
-                        &(c * &q(sign)),
-                    );
-                }
-            }
-            _ if matches!(kinds.len(), 4 | 6)
-                && kinds[0] == 1
-                && kinds.iter().find(|&&a| a != 1) == Some(&2)
-                && (1..=kinds.len() / 2)
-                    .all(|axis| kinds.iter().filter(|&&a| usize::from(a) == axis).count() == 2) =>
-            {
-                for assignment in 0..3usize.pow((kinds.len() / 2) as u32) {
-                    let axes = [
-                        1 + assignment % 3,
-                        1 + assignment / 3 % 3,
-                        1 + assignment / 9,
-                    ];
-                    add(
-                        string
-                            .iter()
-                            .map(|&(site, p)| (site, axes[usize::from(p) - 1] as u8))
-                            .collect(),
-                        c,
-                    );
-                }
-            }
-            _ => {}
+        }
+        if let Some((word, _)) = commutator.iter().find(|(_, c)| !c.is_zero()) {
+            return Err(format!(
+                "the projected spin operator is not rotation invariant: the commutator with total spin has a term on {} site(s)",
+                word.len()
+            ));
         }
     }
-    rebuilt.retain(|_, c| !c.is_zero());
-    if &rebuilt == operator {
-        return Ok(());
-    }
-    let left = operator
-        .iter()
-        .filter(|(string, c)| rebuilt.get(*string) != Some(c))
-        .map(|(string, _)| string.len())
-        .max()
-        .unwrap_or(0);
-    Err(format!(
-        "the projected spin operator is not a combination of 1, S_i·S_j, S_i·(S_j×S_k) and products of up to three pair exchanges: a term on {left} site(s) is left over"
-    ))
+    Ok(())
 }
 
 /// The coefficient of `S_a·S_b`, of `S_a·(S_b×S_c)` or of `(S_a·S_b)(S_c·S_d)` in an
 /// operator that passed `check_rotation_invariant`.
 fn coefficient(operator: &SpinOperator, layout: &Layout, sites: &[Site]) -> Q {
-    let (kinds, weight): (&[u8], i64) = match sites.len() {
+    let (kinds, weight): (&[usize], i64) = match sites.len() {
         2 => (&[1, 1], 4),
         3 => (&[1, 2, 3], 8),
         4 => (&[1, 1, 2, 2], 16),
@@ -294,7 +293,81 @@ fn name(hir: &HirModule, id: ExprId) -> Option<&str> {
 struct Request {
     target: String,
     sites: Vec<Site>,
+    axes: Option<Vec<usize>>,
+    orbitals: usize,
+    powers: Vec<u8>,
     order: u8,
+}
+
+/// The model of the Schrieffer–Wolff expansion `name`, whose energy scales must be numbers.
+fn numeric_sw_model<'a>(
+    hir: &'a HirModule,
+    name: &str,
+    callee: &str,
+) -> Result<&'a FermiSwModel, String> {
+    hir.sw_model(name)
+        .ok_or_else(|| format!("{callee}: `{name}` is not an SW expansion"))?
+        .numeric()
+        .map_err(|h0_params| {
+            format!(
+                "{callee} requires numeric H₀ energy scales; fix units (e.g. `units {} = 1`)",
+                h0_params.first().map_or("U", smol_str::SmolStr::as_str)
+            )
+        })
+}
+
+/// The computed effective Hamiltonian of the expansion `name`, through at least `order`.
+fn computed<'a>(cx: &'a PassCx, name: &str, order: u8) -> Result<&'a EffectiveHamiltonian, String> {
+    let eff = cx
+        .effective
+        .iter()
+        .find(|e| e.name() == name)
+        .ok_or("SW result has not been computed")?
+        .numeric()
+        .map_err(|_| format!("`{name}` has symbolic energy scales"))?;
+    if u32::from(order) > eff.order {
+        return Err(format!(
+            "`{name}` was computed through order {}, below the requested order {order}",
+            eff.order
+        ));
+    }
+    Ok(eff)
+}
+
+fn triplet_request<'a>(
+    hir: &'a HirModule,
+    callee: &str,
+    args: &[ExprId],
+) -> Result<(&'a str, Vec<u8>, u8), String> {
+    let target = args
+        .first()
+        .and_then(|id| name(hir, *id))
+        .ok_or_else(|| format!("{callee} needs a named SW result"))?;
+    let model = numeric_sw_model(hir, target, callee)?;
+    if !crate::sw_exchange::candidate(model) {
+        return Err(format!(
+            "{callee} requires two sites with two declared spin doublets each"
+        ));
+    }
+    if args.len() != 1 + model.perturbations.len() {
+        return Err(format!("{callee} expects one exponent per small parameter"));
+    }
+    let powers = args[1..]
+        .iter()
+        .map(|id| match hir.exprs[*id] {
+            Expr::Number(n) => u8::try_from(n).ok(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| format!("{callee} requires nonnegative integer exponents"))?;
+    let order: u32 = powers.iter().copied().map(u32::from).sum();
+    if order > model.order {
+        return Err(format!(
+            "{callee} requires total order {order}, above the declared order {}",
+            model.order
+        ));
+    }
+    Ok((target, powers, order as u8))
 }
 
 fn request(hir: &HirModule, callee: &str, args: &[ExprId]) -> Result<Request, String> {
@@ -306,20 +379,29 @@ fn request(hir: &HirModule, callee: &str, args: &[ExprId]) -> Result<Request, St
         .first()
         .and_then(|id| name(hir, *id))
         .ok_or_else(|| format!("{callee} needs a named SW result"))?;
-    let model = hir
-        .sw_models
-        .iter()
-        .find(|m| m.name == target)
-        .ok_or_else(|| format!("`{target}` is not an SW expansion"))?;
+    let model = numeric_sw_model(hir, target, callee)?;
     let planar = model.lattice.is_some_and(|l| l.dims.1 > 1);
-    let per_site = if planar { 2 } else { 1 };
-    if callee == "ring_exchange" && args.len() == 2 + 6 * per_site {
+    let sublattices = model.lattice.map_or(1, |l| l.per_cell);
+    let local = callee == "spin_orbital";
+    let address = 1 + usize::from(planar) + usize::from(sublattices > 1);
+    let per_site = address + if local { 2 } else { 0 };
+    let fixed = 1 + model.perturbations.len();
+    if local {
+        count = args.len().saturating_sub(fixed) / per_site;
+    } else if callee == "ring_exchange" && args.len() == fixed + 6 * per_site {
         count = 6;
     }
-    if args.len() != 2 + count * per_site {
+    if args.len() != fixed + count * per_site {
+        let mut fields = if planar { "x, y" } else { "site" }.to_string();
+        if sublattices > 1 {
+            fields.push_str(", sublattice");
+        }
+        if local {
+            fields.push_str(", orbital, spin");
+        }
         return Err(format!(
-            "{callee} expects (SW result, {}, order)",
-            vec![if planar { "x, y" } else { "site" }; count].join(", ")
+            "{callee} expects (SW result, {}, one exponent per small parameter)",
+            vec![fields; count.max(1)].join(", ")
         ));
     }
     let integer = |id: ExprId| match hir.exprs[id] {
@@ -330,68 +412,111 @@ fn request(hir: &HirModule, callee: &str, args: &[ExprId]) -> Result<Request, St
         },
         _ => Err(format!("{callee} sites and order must be integer literals")),
     };
-    let coordinates = args[1..args.len() - 1]
+    let (coordinates, exponents) = args[1..].split_at(count * per_site);
+    let coordinates = coordinates
         .iter()
         .map(|id| integer(*id))
         .collect::<Result<Vec<_>, _>>()?;
-    let order = integer(args[args.len() - 1])?;
+    let powers = exponents
+        .iter()
+        .map(|&id| {
+            u8::try_from(integer(id)?)
+                .map_err(|_| format!("{callee} requires nonnegative exponents through 255"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let order: u32 = powers.iter().copied().map(u32::from).sum();
     let spins = model.modes.is_empty() && !model.spins.is_empty();
-    let host_sites = if spins {
-        model.spins.len()
-    } else {
-        model.modes.len() / 2
-    };
-    if !model.bose_modes.is_empty() {
-        return Err(format!("{callee} reads a model without boson modes"));
+    let host_sites = model.geometry.sites as usize;
+    let mut orbitals = 1;
+    if !model.bose_modes.is_empty() || host_sites == 0 {
+        return Err(format!(
+            "{callee} reads a model with sites and without boson modes"
+        ));
     }
     if spins {
-        if model.spins.iter().any(|s| s.two_s != 1) {
-            return Err(format!("{callee} reads spins 1/2"));
+        let single_spin_per_site = model.spins.len() == host_sites
+            && model.geometry.spin_site.len() == host_sites
+            && (0..host_sites).all(|s| model.geometry.spin_site[s] == s as u32);
+        if model.spins.iter().any(|s| s.two_s != 1) || !single_spin_per_site {
+            return Err(format!(
+                "{callee} reads one spin 1/2 per site in site order"
+            ));
         }
-    } else if !model.spins.is_empty()
-        || model.spin.as_ref().is_none_or(|s| {
-            s.doublets
-                != (0..host_sites as u32)
-                    .map(|i| (2 * i, 2 * i + 1))
-                    .collect::<Vec<_>>()
-        })
-    {
-        return Err(format!(
-            "{callee} requires one declared spin doublet per site in site order, or a model of spins 1/2"
-        ));
-    }
-    if model.lattice.is_some_and(|l| l.per_cell != 1) {
-        return Err(format!(
-            "{callee} on a lattice requires one site per unit cell"
-        ));
-    }
-    let sites: Vec<Site> = match model.lattice {
-        Some(_) if planar => coordinates
-            .chunks(2)
-            .map(|c| (c[0] as i32, c[1] as i32))
-            .collect(),
-        Some(_) => coordinates.iter().map(|&x| (x as i32, 0)).collect(),
-        None => {
-            if coordinates
+    } else {
+        orbitals = model.modes.len() / (2 * host_sites);
+        if !model.spins.is_empty()
+            || orbitals == 0
+            || (!local && orbitals != 1)
+            || model.modes.len() != 2 * host_sites * orbitals
+            || !model
+                .geometry
+                .fermion_site
                 .iter()
-                .any(|&i| i < 1 || i as usize > host_sites)
-            {
+                .copied()
+                .eq((0..model.geometry.sites)
+                    .flat_map(|site| std::iter::repeat_n(site, 2 * orbitals)))
+            || !hir.local_spin_bases.contains(target)
+        {
+            let requirement = if local {
+                "declared spin doublets"
+            } else {
+                "one declared spin doublet"
+            };
+            return Err(format!(
+                "{callee} requires {requirement} per site in site order, or a model of spins 1/2"
+            ));
+        }
+    }
+    let mut sites = Vec::new();
+    let mut axes = local.then(Vec::new);
+    for c in coordinates.chunks_exact(per_site) {
+        if model.lattice.is_some() {
+            let x = c[0];
+            let y = if planar { c[1] } else { 0 };
+            if i32::try_from(x).is_err() || i32::try_from(y).is_err() {
+                return Err(format!("{callee} expects 32-bit cell coordinates"));
+            }
+            let sub = if sublattices > 1 { c[address - 1] } else { 1 };
+            if !(1..=i64::from(sublattices)).contains(&sub) {
+                return Err(format!(
+                    "{callee} sublattices lie between 1 and {sublattices}"
+                ));
+            }
+            sites.push((x, y, sub as u32 - 1));
+        } else {
+            if !(1..=i64::from(model.geometry.sites)).contains(&c[0]) {
                 return Err(format!("{callee} sites lie between 1 and {host_sites}"));
             }
-            coordinates.iter().map(|&i| (i as i32 - 1, 0)).collect()
+            sites.push((c[0] - 1, 0, 0));
         }
-    };
+        if let Some(axes) = &mut axes {
+            let (orbital, spin) = (c[address], c[address + 1]);
+            if !(0..(orbitals * orbitals) as i64).contains(&orbital)
+                || !(0..=3).contains(&spin)
+                || (orbital, spin) == (0, 0)
+            {
+                return Err(format!(
+                    "{callee} requires a nonidentity local basis label, orbital 0..{} and spin 0..3",
+                    orbitals * orbitals - 1
+                ));
+            }
+            axes.push(4 * orbital as usize + spin as usize);
+        }
+    }
     if (0..sites.len()).any(|i| sites[..i].contains(&sites[i])) {
         return Err(format!("{callee} requires distinct sites"));
     }
-    if model.perturbations.len() != 1 || order < 0 || order > i64::from(model.order) {
+    if order > model.order || order > u32::from(u8::MAX) {
         return Err(format!(
-            "{callee} requires an expansion in a single parameter computed through the requested order"
+            "{callee} requires an expansion computed through the requested total order {order}"
         ));
     }
     Ok(Request {
         target: target.into(),
         sites,
+        axes,
+        orbitals,
+        powers,
         order: order as u8,
     })
 }
@@ -421,17 +546,23 @@ fn literal_int(hir: &HirModule, id: ExprId, callee: &str) -> Result<i64, String>
     }
 }
 
+fn has_single_doublet_geometry(model: &FermiSwModel, n_sites: usize) -> bool {
+    model.geometry.sites as usize == n_sites
+        && model.modes.len() == 2 * n_sites
+        && model.geometry.fermion_site.len() == model.modes.len()
+        && (0..n_sites).all(|s| {
+            model.geometry.fermion_site[2 * s] == s as u32
+                && model.geometry.fermion_site[2 * s + 1] == s as u32
+        })
+}
+
 fn validate_single_param_fermi_cluster(
     hir: &HirModule,
     expansion: &str,
     order: i64,
     callee: &str,
 ) -> Result<(), String> {
-    let model = hir
-        .sw_models
-        .iter()
-        .find(|m| m.name == expansion)
-        .ok_or_else(|| format!("{callee} requires a Schrieffer–Wolff expansion `{expansion}`"))?;
+    let model = numeric_sw_model(hir, expansion, callee)?;
     if model.lattice.is_some() {
         return Err(format!("{callee} requires a finite cluster SW expansion"));
     }
@@ -453,17 +584,12 @@ fn validate_single_param_fermi_cluster(
     }
     let expected_doublets: Vec<(u32, u32)> =
         (0..n_sites as u32).map(|i| (2 * i, 2 * i + 1)).collect();
-    let has_spin_doublets = model
-        .spin
-        .as_ref()
-        .is_some_and(|s| s.doublets == expected_doublets);
-    let has_two_per_site_geometry = model.geometry.sites as usize == n_sites
-        && model.geometry.fermion_site.len() == model.modes.len()
-        && (0..n_sites).all(|s| {
-            model.geometry.fermion_site[2 * s] == s as u32
-                && model.geometry.fermion_site[2 * s + 1] == s as u32
-        });
-    if !has_spin_doublets && !has_two_per_site_geometry {
+    if !has_single_doublet_geometry(model, n_sites)
+        || model
+            .spin
+            .as_ref()
+            .is_some_and(|s| s.doublets != expected_doublets)
+    {
         return Err(format!(
             "{callee} requires one spin doublet (two fermion modes) per site in site order"
         ));
@@ -533,26 +659,6 @@ fn request_ground_energy(hir: &HirModule, args: &[ExprId]) -> Result<GroundEnerg
     })
 }
 
-/// Apply a normal-ordered `FermiTerm` to Fock bitmask `state`.
-fn apply_fermi_term_bits(term: &FermiTerm, mut state: u64) -> Option<(u64, bool)> {
-    let mut negative = false;
-    for &m in term.annihilate.iter().rev() {
-        if (state >> m) & 1 == 0 {
-            return None;
-        }
-        negative ^= (state & ((1u64 << m) - 1)).count_ones() & 1 == 1;
-        state &= !(1u64 << m);
-    }
-    for &m in term.create.iter().rev() {
-        if (state >> m) & 1 == 1 {
-            return None;
-        }
-        negative ^= (state & ((1u64 << m) - 1)).count_ones() & 1 == 1;
-        state |= 1u64 << m;
-    }
-    Some((state, negative))
-}
-
 /// Build the exact real-rational matrix of `terms` restricted to the `one fermion per site`
 /// low-energy manifold `P₀` (modes `(2s, 2s+1)` per site `s`).
 fn p0_real_matrix(terms: &[FermiTerm], n_sites: usize) -> Result<Vec<Vec<Q>>, String> {
@@ -579,16 +685,16 @@ fn p0_real_matrix(terms: &[FermiTerm], n_sites: usize) -> Result<Vec<Vec<Q>>, St
             return Err("P₀ fermion matrix expects pure fermion terms".into());
         }
         for (col, &ket) in basis.iter().enumerate() {
-            if let Some((bra, neg)) = apply_fermi_term_bits(term, ket)
+            if let Some((bra, neg)) = fock_action(&term.create, &term.annihilate, ket)
                 && let Some(&row) = index_of.get(&bra)
             {
-                if !term.im.is_zero() {
+                if !term.coeff.im.is_zero() {
                     return Err("P₀ matrix has non-zero imaginary entry".into());
                 }
                 let val = if neg {
-                    -term.re.clone()
+                    -term.coeff.re.clone()
                 } else {
-                    term.re.clone()
+                    term.coeff.re.clone()
                 };
                 mat[row][col] = mat[row][col].clone() + val;
             }
@@ -875,20 +981,20 @@ fn p0_ground_state_series(
             if !term.bose.is_empty() || !term.spin.is_empty() {
                 return Err("P₀ fermion matrix expects pure fermion H₀ terms".into());
             }
-            if let Some((bra, neg)) = apply_fermi_term_bits(term, state as u64) {
+            if let Some((bra, neg)) = fock_action(&term.create, &term.annihilate, state as u64) {
                 if bra != state as u64 {
                     return Err(
                         "sw_ground_energy / sw_expectation requires H₀ diagonal in the Fock basis"
                             .into(),
                     );
                 }
-                if !term.im.is_zero() {
+                if !term.coeff.im.is_zero() {
                     return Err("H₀ has non-zero imaginary diagonal entry".into());
                 }
                 let val = if neg {
-                    -term.re.clone()
+                    -term.coeff.re.clone()
                 } else {
-                    term.re.clone()
+                    term.coeff.re.clone()
                 };
                 diag = diag + val;
             }
@@ -1089,11 +1195,26 @@ pub fn check(hir: &HirModule) -> Vec<Diagnostic> {
     hir.exprs
         .iter()
         .filter_map(|(_, e)| match e {
+            Expr::Call { callee, args } if callee == "spin_wave_dispersion" => {
+                wave::parse(hir, args).err().map(diagnostic)
+            }
+            Expr::Call { callee, args } if callee == "static_structure_factor" => {
+                structure::parse(hir, args).err().map(diagnostic)
+            }
             Expr::Call { callee, args } if callee == "sw_expectation" => {
                 request_expectation(hir, args).err().map(diagnostic)
             }
             Expr::Call { callee, args } if callee == "sw_ground_energy" => {
                 request_ground_energy(hir, args).err().map(diagnostic)
+            }
+            Expr::Call { callee, args } if callee == "spin_manifold" => {
+                manifold::request(hir, args).err().map(diagnostic)
+            }
+            Expr::Call { callee, args } if weyl_hir::hir::spin_block_indices(callee).is_some() => {
+                manifold::query(hir, callee, args).err().map(diagnostic)
+            }
+            Expr::Call { callee, args } if weyl_hir::hir::is_triplet_coefficient(callee) => {
+                triplet_request(hir, callee, args).err().map(diagnostic)
             }
             Expr::Call { callee, args } if weyl_hir::is_spin_coefficient(callee) => {
                 request(hir, callee, args).err().map(diagnostic)
@@ -1103,13 +1224,105 @@ pub fn check(hir: &HirModule) -> Vec<Diagnostic> {
         .collect()
 }
 
+fn scalar(v: Q) -> F {
+    F::constant(C::real(v))
+}
+
+/// Cumulative polynomial degree cap for symbolic coefficient expressions, well below
+/// `u16::MAX` so nested powers cannot overflow or wrap exponent vectors.
+const MAX_COEFF_DEGREE: u32 = 256;
+
+fn checked_mul_coeff(lhs: &F, rhs: &F) -> Result<F, String> {
+    if !lhs.is_zero()
+        && !rhs.is_zero()
+        && lhs.max_degree().saturating_add(rhs.max_degree()) > MAX_COEFF_DEGREE
+    {
+        return Err(format!(
+            "symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}"
+        ));
+    }
+    lhs.checked_mul(rhs).ok_or_else(|| {
+        format!("symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}")
+    })
+}
+
+fn checked_add_coeff(lhs: &F, rhs: &F) -> Result<F, String> {
+    if !lhs.is_zero() && !rhs.is_zero() {
+        let lhs_den = lhs.den_degree();
+        let rhs_den = rhs.den_degree();
+        let worst = lhs
+            .num
+            .max_degree()
+            .saturating_add(rhs_den)
+            .max(rhs.num.max_degree().saturating_add(lhs_den))
+            .max(lhs_den.saturating_add(rhs_den));
+        if worst > MAX_COEFF_DEGREE {
+            return Err(format!(
+                "symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}"
+            ));
+        }
+    }
+    let sum = lhs.checked_add(rhs).ok_or_else(|| {
+        format!("symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}")
+    })?;
+    if sum.max_degree() > MAX_COEFF_DEGREE {
+        return Err(format!(
+            "symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}"
+        ));
+    }
+    Ok(sum)
+}
+
+/// A checked readout can expose a scalar coefficient or the series
+/// containing it. Publish both only after all exact claims succeed.
+struct ObservableMapping {
+    name: String,
+    error: weyl_types::Err,
+    response: Option<structure::Response>,
+}
+
 struct Evaluator<'a> {
     cx: &'a PassCx,
-    cache: BTreeMap<(String, u8), SpinOperator>,
+    parameters: Vec<smol_str::SmolStr>,
+    structures: BTreeMap<ExprId, structure::Response>,
+    cache: BTreeMap<(String, Vec<u8>, bool), SpinOperator>,
 }
 
 impl Evaluator<'_> {
-    fn eval(&mut self, id: ExprId, depth: usize) -> Result<Q, String> {
+    fn mapping(&self, name: &str, id: ExprId) -> Result<Option<ObservableMapping>, String> {
+        use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, Trunc};
+        let hir = &self.cx.hir;
+        let Expr::Call { callee, args } = &hir.exprs[id] else {
+            return Ok(None);
+        };
+        let Some(contract) = weyl_hir::hir::mapping_contract(callee) else {
+            return Ok(None);
+        };
+        let order = if weyl_hir::hir::is_projected_coefficient(callee) {
+            u32::from(request(hir, callee, args)?.order)
+        } else {
+            literal_int(hir, *args.last().ok_or("missing order")?, callee)? as u32
+        };
+        let response = self.structures.get(&id).cloned();
+        let mut error = response.as_ref().map_or_else(Err::exact, |r| {
+            Err::perturbative(Trunc::total_trunc(&[&r.var], order + 1))
+        });
+        let mut source = contract.source(callee, order);
+        if let (Some(r), EpiSource::ObservableMapping { errors, .. }) = (&response, &mut source) {
+            errors.push_str(&format!(
+                ", ground-state corrections available through order {}",
+                r.state_order
+            ));
+        }
+        error.epi = EpiKind::from_source(source, EpiMethod::JointEnsemble);
+        Ok(Some(ObservableMapping {
+            name: name.into(),
+            error,
+            response,
+        }))
+    }
+
+    fn eval(&mut self, id: ExprId, depth: usize) -> Result<F, String> {
         if depth > 96 {
             return Err("cyclic or deeply nested coefficient definition".into());
         }
@@ -1117,64 +1330,83 @@ impl Evaluator<'_> {
         let expr = hir.exprs[id].clone();
         let d = depth + 1;
         match expr {
-            Expr::Number(n) => Ok(q(n)),
+            Expr::Number(n) => Ok(scalar(q(n))),
             Expr::Ref { name, .. } | Expr::ScalarRef(name) => {
+                if let Some(i) = self.parameters.iter().position(|p| p == &name) {
+                    return Ok(F::var(i));
+                }
                 let next = hir
                     .define_body(&name)
                     .ok_or_else(|| format!("no exact scalar definition for `{name}`"))?;
                 self.eval(next, d)
             }
-            Expr::Neg(a) => Ok(-self.eval(a, d)?),
-            Expr::Add(a, b) => Ok(self.eval(a, d)? + self.eval(b, d)?),
-            Expr::Sub(a, b) => Ok(self.eval(a, d)? - self.eval(b, d)?),
-            Expr::Mul(a, b) => Ok(self.eval(a, d)? * self.eval(b, d)?),
+            Expr::Neg(a) => Ok(self.eval(a, d)?.neg()),
+            Expr::Add(a, b) => checked_add_coeff(&self.eval(a, d)?, &self.eval(b, d)?),
+            Expr::Sub(a, b) => checked_add_coeff(&self.eval(a, d)?, &self.eval(b, d)?.neg()),
+            Expr::Mul(a, b) => checked_mul_coeff(&self.eval(a, d)?, &self.eval(b, d)?),
             Expr::Div(a, b) => {
                 let den = self.eval(b, d)?;
                 if den.is_zero() {
                     return Err("division by zero in coefficient expression".into());
                 }
-                Ok(self.eval(a, d)? / den)
+                let num = self.eval(a, d)?;
+                if !num.is_zero()
+                    && num.max_degree().saturating_add(den.max_degree()) > MAX_COEFF_DEGREE
+                {
+                    return Err(format!(
+                        "symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}"
+                    ));
+                }
+                num.checked_div(&den).ok_or_else(|| {
+                    "coefficient denominator must be a monomial or linear energy scale".into()
+                })
             }
             Expr::Pow { base, exp } => {
                 if !(0..=32).contains(&exp) {
                     return Err("coefficient powers must be between 0 and 32".into());
                 }
                 let value = self.eval(base, d)?;
-                Ok((0..exp).fold(q(1), |x, _| x * value.clone()))
+                let exp = exp as u32;
+                if value.max_degree().saturating_mul(exp) > MAX_COEFF_DEGREE {
+                    return Err(format!(
+                        "symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}"
+                    ));
+                }
+                value.checked_pow(exp).ok_or_else(|| {
+                    format!("symbolic coefficient degree exceeds the limit of {MAX_COEFF_DEGREE}")
+                })
             }
             Expr::Scale(s, a) => {
                 let scale = match s {
-                    ScalarExpr::Int(n) => q(n),
+                    ScalarExpr::Int(n) => scalar(q(n)),
                     ScalarExpr::Expr(e) => self.eval(e, d)?,
+                    ScalarExpr::Var(n) if self.parameters.contains(&n) => {
+                        F::var(self.parameters.iter().position(|p| p == &n).unwrap())
+                    }
                     ScalarExpr::Var(n) => {
                         self.eval(hir.define_body(&n).ok_or("undefined scalar")?, d)?
                     }
                     _ => return Err("unsupported scalar in exchange coefficient".into()),
                 };
-                Ok(scale * self.eval(a, d)?)
+                checked_mul_coeff(&scale, &self.eval(a, d)?)
+            }
+            Expr::Call { callee, args } if callee == "static_structure_factor" => {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.structures.entry(id)
+                {
+                    entry.insert(structure::parse(hir, &args)?.series(self.cx)?);
+                }
+                Ok(scalar(self.structures[&id].coeffs.last().unwrap().clone()))
             }
             Expr::Call { callee, args } if callee == "sw_expectation" => {
                 let req = request_expectation(hir, &args)?;
-                let eff = self
-                    .cx
-                    .effective
-                    .iter()
-                    .find(|e| e.name == req.expansion)
-                    .ok_or("SW result has not been computed")?;
-                if u32::from(req.order) > eff.order {
-                    return Err("executed SW order is below the requested expectation order".into());
-                }
+                let eff = computed(self.cx, &req.expansion, req.order)?;
                 let dressed_series = eff.dressed.get(req.observable.as_str()).ok_or_else(|| {
                     format!(
                         "dressed observable `{}` (from `{}`) was not computed for `{}`",
                         req.obs_def, req.observable, req.expansion
                     )
                 })?;
-                let model = hir
-                    .sw_models
-                    .iter()
-                    .find(|m| m.name == req.expansion)
-                    .ok_or("SW model not found in HIR")?;
+                let model = numeric_sw_model(hir, &req.expansion, &callee)?;
                 let max_order = usize::from(req.order).max(eff.order as usize);
                 let (_energies, states, _k0) = p0_ground_state_series(&model.h0, eff, max_order)?;
                 let n_sites = eff.modes.len() / 2;
@@ -1187,56 +1419,84 @@ impl Evaluator<'_> {
                     obs_mats.push(p0_real_matrix(terms, n_sites)?);
                 }
                 let series = p0_expectation_series(&states, &obs_mats, usize::from(req.order))?;
-                Ok(series[usize::from(req.order)].clone())
+                Ok(scalar(series[usize::from(req.order)].clone()))
             }
             Expr::Call { callee, args } if callee == "sw_ground_energy" => {
                 let req = request_ground_energy(hir, &args)?;
-                let eff = self
-                    .cx
-                    .effective
-                    .iter()
-                    .find(|e| e.name == req.expansion)
-                    .ok_or("SW result has not been computed")?;
-                if u32::from(req.order) > eff.order {
-                    return Err("executed SW order is below the requested energy order".into());
-                }
-                let model = hir
-                    .sw_models
-                    .iter()
-                    .find(|m| m.name == req.expansion)
-                    .ok_or("SW model not found in HIR")?;
+                let eff = computed(self.cx, &req.expansion, req.order)?;
+                let model = numeric_sw_model(hir, &req.expansion, &callee)?;
                 let max_order = usize::from(req.order).max(eff.order as usize);
                 let (energies, _states, _k0) = p0_ground_state_series(&model.h0, eff, max_order)?;
-                Ok(energies[usize::from(req.order)].clone())
+                Ok(scalar(energies[usize::from(req.order)].clone()))
+            }
+            Expr::Call { callee, args } if weyl_hir::hir::spin_block_indices(&callee).is_some() => {
+                manifold::query(hir, &callee, &args)?.eval(self.cx, &callee, &self.parameters)
+            }
+            Expr::Call { callee, args } if weyl_hir::hir::is_triplet_coefficient(&callee) => {
+                use crate::sw_exchange::Exchange;
+                let (target, powers, order) = triplet_request(hir, &callee, &args)?;
+                computed(self.cx, target, order)?;
+                let (energy, terms) = match self.cx.spin_exchange.get(target) {
+                    Some(Exchange::Resolved { energy, terms }) => (energy, terms),
+                    Some(Exchange::Unavailable { reason }) => return Err(reason.clone()),
+                    None => return Err(format!("no triplet decomposition for {target}")),
+                };
+                if order == 0 && callee == "triplet_constant" {
+                    return Ok(scalar(energy.clone()));
+                }
+                Ok(scalar(
+                    terms
+                        .iter()
+                        .find(|t| t.exponent == powers)
+                        .map_or_else(Q::zero, |t| match callee.as_str() {
+                            "triplet_constant" => t.constant.clone(),
+                            "triplet_bilinear" => t.bilinear.clone(),
+                            _ => t.biquadratic.clone(),
+                        }),
+                ))
             }
             Expr::Call { callee, args } if weyl_hir::is_spin_coefficient(&callee) => {
                 let Request {
                     target,
                     sites,
+                    axes,
+                    orbitals,
+                    powers,
                     order,
                 } = request(hir, &callee, &args)?;
-                let key = (target.clone(), order);
-                let eff = self
-                    .cx
-                    .effective
-                    .iter()
-                    .find(|e| e.name == target)
-                    .ok_or("SW result has not been computed")?;
-                if u32::from(order) > eff.order {
-                    return Err("executed SW order is below the requested coefficient order".into());
-                }
-                let layout = Layout::of(eff);
+                let key = (target.clone(), powers.clone(), axes.is_some());
+                let eff = computed(self.cx, &target, order)?;
+                let layout = Layout::of(eff, orbitals);
                 if !self.cache.contains_key(&key) {
-                    let terms = eff
-                        .terms
-                        .iter()
-                        .find(|(e, _)| e == &[order])
-                        .map_or(&[][..], |(_, t)| t.as_slice());
-                    let operator = project(terms, &layout)?;
-                    check_rotation_invariant(&operator, &layout)?;
+                    let operator = if order == 0 {
+                        let model = numeric_sw_model(hir, &target, &callee)?;
+                        if let Some(lattice) = model.lattice {
+                            let h0 = weyl_series::sw_lattice::unperturbed_per_cell(model, lattice)?;
+                            project(&h0.terms[0].1, &Layout::of(&h0, orbitals))?
+                        } else {
+                            project(&model.h0, &layout)?
+                        }
+                    } else {
+                        let terms = eff
+                            .terms
+                            .iter()
+                            .find(|(e, _)| e == &powers)
+                            .map_or(&[][..], |(_, t)| t.as_slice());
+                        project(terms, &layout)?
+                    };
+                    if axes.is_none() {
+                        check_rotation_invariant(&operator)?;
+                    }
                     self.cache.insert(key.clone(), operator);
                 }
-                Ok(coefficient(&self.cache[&key], &layout, &sites))
+                if let Some(axes) = axes {
+                    let word = layout.anchored(sites.into_iter().zip(axes).collect());
+                    Ok(scalar(
+                        self.cache[&key].get(&word).cloned().unwrap_or_else(Q::zero),
+                    ))
+                } else {
+                    Ok(scalar(coefficient(&self.cache[&key], &layout, &sites)))
+                }
             }
             _ => Err("unsupported exact coefficient expression".into()),
         }
@@ -1256,17 +1516,54 @@ impl Pass for SpinExchangePass {
         let result = (|| -> Result<_, Diagnostic> {
             let mut eval = Evaluator {
                 cx,
+                parameters: cx
+                    .spin_manifolds
+                    .values()
+                    .flat_map(|m| m.parameters.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                structures: BTreeMap::new(),
                 cache: BTreeMap::new(),
             };
             let mut values = BTreeMap::new();
+            let mut symbolic = BTreeMap::new();
+            let mut mapped = Vec::new();
+            let mut waves = BTreeMap::new();
             let mut claims = 0;
             for (_, item) in cx.hir.items.iter() {
                 match item {
+                    Item::Define(def) if cx.spin_manifolds.contains_key(&def.name) => {}
                     Item::Define(def) if cx.hir.depends_on_spin_coefficient(def.body) => {
-                        values.insert(
-                            def.name.to_string(),
-                            eval.eval(def.body, 0).map_err(diagnostic)?,
-                        );
+                        if let Expr::Call { callee, args } = &cx.hir.exprs[def.body]
+                            && callee == "spin_wave_dispersion"
+                        {
+                            let wave = wave::extract(cx, args).map_err(diagnostic)?;
+                            mapped.push(ObservableMapping {
+                                name: def.name.to_string(),
+                                error: wave.error(),
+                                response: None,
+                            });
+                            waves.insert(def.name.to_string(), wave);
+                            continue;
+                        }
+                        let value = eval.eval(def.body, 0).map_err(diagnostic)?;
+                        if let Some(c) = value.as_scalar() {
+                            if let Some(mapping) =
+                                eval.mapping(&def.name, def.body).map_err(diagnostic)?
+                            {
+                                mapped.push(mapping);
+                            }
+                            values.insert(def.name.to_string(), c.re);
+                        } else {
+                            symbolic.insert(
+                                def.name.to_string(),
+                                weyl_hir::sir::Symbolic {
+                                    h0_params: eval.parameters.clone(),
+                                    data: value,
+                                },
+                            );
+                        }
                     }
                     Item::Claim(claim) => {
                         for clause in &claim.clauses {
@@ -1288,7 +1585,9 @@ impl Pass for SpinExchangePass {
                                     eval.eval(*lhs, 0).map_err(diagnostic)?,
                                     eval.eval(*rhs, 0).map_err(diagnostic)?,
                                 );
-                                if left != right {
+                                if !left.sub(&right).is_zero() {
+                                    let left = left.format_with_vars(&eval.parameters);
+                                    let right = right.format_with_vars(&eval.parameters);
                                     return Err(ClaimFailure::Refuted(DiagCode::E0341).diagnostic(format!(
                                         "exchange coefficient claim failed: computed {left}, expected {right}"
                                     )));
@@ -1300,11 +1599,43 @@ impl Pass for SpinExchangePass {
                     _ => {}
                 }
             }
-            Ok((values, claims))
+            Ok((values, symbolic, claims, mapped, waves))
         })();
         match result {
-            Ok((values, claims)) => {
+            Ok((values, symbolic, claims, mapped, waves)) => {
+                for ObservableMapping {
+                    name,
+                    error: err,
+                    response,
+                } in mapped
+                {
+                    node.out_err.epi = node.out_err.epi.join(&err.epi);
+                    let Some(structure::Response {
+                        source,
+                        var,
+                        coeffs,
+                        phase_pi,
+                        ..
+                    }) = response
+                    else {
+                        cx.mapping_errors.insert(name, err);
+                        continue;
+                    };
+                    let kernel = weyl_tir::TirKernel::SeriesTable { var, coeffs, err };
+                    cx.tir_kernels.push(kernel.clone());
+                    cx.series.push(crate::pass::NamedSeries {
+                        coefficient_coverage: vec![],
+                        name,
+                        source,
+                        fixed: BTreeMap::new(),
+                        kind: crate::pass::SeriesKind::StaticStructureFactor { phase_pi },
+                        kernel,
+                        slice: None,
+                    });
+                }
+                cx.spin_waves.extend(waves);
                 cx.observables.extend(values);
+                cx.symbolic_observables.extend(symbolic);
                 if claims > 0 {
                     cx.verdicts.push((
                         format!("{claims} exchange coefficient claims"),
@@ -1341,8 +1672,7 @@ mod tests {
 
     fn term(re: i64, create: &[u32], annihilate: &[u32]) -> FermiTerm {
         FermiTerm {
-            re: q(re),
-            im: Q::zero(),
+            coeff: weyl_canonical::CRational::new(q(re), Q::zero()),
             create: create.to_vec(),
             annihilate: annihilate.to_vec(),
             bose: Vec::new(),
@@ -1350,10 +1680,13 @@ mod tests {
         }
     }
 
-    fn cluster(sites: i32) -> Layout {
+    fn cluster(sites: i64) -> Layout {
         Layout {
-            modes: (0..2 * sites).map(|m| ((m / 2, 0), m % 2 == 1)).collect(),
-            spins: (0..sites).map(|i| (i, 0)).collect(),
+            orbitals: 1,
+            modes: (0..2 * sites)
+                .map(|m| ((m / 2, 0, 0), (m % 2) as usize))
+                .collect(),
+            spins: (0..sites).map(|i| (i, 0, 0)).collect(),
             per_cell: false,
         }
     }
@@ -1367,13 +1700,13 @@ mod tests {
         let operator = project(&flips, &layout).unwrap();
         let half = Q::from_reduced_i64_u64(-1, 2);
         let expected: SpinOperator = [
-            (vec![((0, 0), 1), ((1, 0), 1)], half.clone()),
-            (vec![((0, 0), 2), ((1, 0), 2)], half),
+            (vec![((0, 0, 0), 1), ((1, 0, 0), 1)], half.clone()),
+            (vec![((0, 0, 0), 2), ((1, 0, 0), 2)], half),
         ]
         .into();
         assert_eq!(operator, expected);
         // Without σᶻσᶻ it is not a multiple of S₁·S₂.
-        assert!(check_rotation_invariant(&operator, &layout).is_err());
+        assert!(check_rotation_invariant(&operator).is_err());
 
         // −Σ_{σσ'} c†_{1σ} c_{1σ'} c†_{2σ'} c_{2σ} = −(1 + σ₁·σ₂)/2 = −2 S₁·S₂ − 1/2.
         let exchange = [
@@ -1383,8 +1716,11 @@ mod tests {
             term(1, &[1, 3], &[1, 3]),
         ];
         let operator = project(&exchange, &layout).unwrap();
-        check_rotation_invariant(&operator, &layout).unwrap();
-        assert_eq!(coefficient(&operator, &layout, &[(0, 0), (1, 0)]), q(-2));
+        check_rotation_invariant(&operator).unwrap();
+        assert_eq!(
+            coefficient(&operator, &layout, &[(0, 0, 0), (1, 0, 0)]),
+            q(-2)
+        );
         assert_eq!(operator[&Vec::new()], Q::from_reduced_i64_u64(-1, 2));
     }
 
@@ -1409,8 +1745,11 @@ mod tests {
             spin(-1, &[(1, 0, 1)]),
         ];
         let operator = project(&twice, &layout).unwrap();
-        check_rotation_invariant(&operator, &layout).unwrap();
-        assert_eq!(coefficient(&operator, &layout, &[(0, 0), (1, 0)]), q(2));
+        check_rotation_invariant(&operator).unwrap();
+        assert_eq!(
+            coefficient(&operator, &layout, &[(0, 0, 0), (1, 0, 0)]),
+            q(2)
+        );
         assert_eq!(operator[&Vec::new()], Q::from_reduced_i64_u64(-1, 2));
         assert!(project(&[spin(1, &[(0, 2, -2)])], &layout).is_err());
     }
@@ -1437,7 +1776,7 @@ mod tests {
                         let word = axes
                             .into_iter()
                             .enumerate()
-                            .map(|(i, p)| ((i as i32, 0), p))
+                            .map(|(i, p)| ((i as i64, 0, 0), p))
                             .collect();
                         let entry = op.entry(word).or_insert_with(Q::zero);
                         *entry = &*entry + &q(weight);
@@ -1445,8 +1784,8 @@ mod tests {
                 }
             }
         }
-        check_rotation_invariant(&op, &layout).unwrap();
-        let sites = |v: [i32; 6]| v.map(|x| (x, 0));
+        check_rotation_invariant(&op).unwrap();
+        let sites = |v: [i64; 6]| v.map(|x| (x, 0, 0));
         assert_eq!(
             coefficient(&op, &layout, &sites([0, 3, 1, 4, 2, 5])),
             q(128)
@@ -1456,17 +1795,67 @@ mod tests {
             q(-64)
         );
         op.pop_first();
-        assert!(check_rotation_invariant(&op, &layout).is_err());
+        assert!(check_rotation_invariant(&op).is_err());
+    }
+
+    #[test]
+    fn rotation_test_accepts_eight_spin_scalars_and_detects_a_missing_component() {
+        // Product of four dot products. Pairings at this rank are overcomplete.
+        let mut op = SpinOperator::new();
+        for mut n in 0..81 {
+            let mut word = Vec::new();
+            for i in 0..4 {
+                let axis = 1 + n % 3;
+                n /= 3;
+                word.push(((2 * i, 0, 0), axis));
+                word.push(((2 * i + 1, 0, 0), axis));
+            }
+            op.insert(word, Q::one());
+        }
+        check_rotation_invariant(&op).unwrap();
+        op.pop_first();
+        assert!(check_rotation_invariant(&op).is_err());
+    }
+
+    #[test]
+    fn three_orbital_projectors_have_exact_trace_and_diagonal_components() {
+        assert_eq!(
+            matrix_unit(3, 0, 0),
+            vec![
+                (0, C::ratio(1, 3)),
+                (4, C::ratio(1, 2)),
+                (8, C::ratio(1, 6))
+            ]
+        );
+        assert_eq!(
+            matrix_unit(3, 2, 2),
+            vec![(0, C::ratio(1, 3)), (8, C::ratio(-1, 3))]
+        );
+        let mut layout = cluster(3);
+        layout.orbitals = 3;
+        layout.modes = (0..6).map(|m| ((0, 0, 0), m)).collect();
+        // |a↑⟩⟨c↓| + h.c. = (X_ac X_spin − Y_ac Y_spin)/2
+        let op = project(&[term(1, &[0], &[5]), term(1, &[5], &[0])], &layout).unwrap();
+        assert_eq!(op.len(), 2);
+        assert_eq!(
+            op[&vec![((0, 0, 0), 4 * 2 + 1)]],
+            Q::from_reduced_i64_u64(1, 2)
+        );
+        assert_eq!(
+            op[&vec![((0, 0, 0), 4 * 6 + 2)]],
+            Q::from_reduced_i64_u64(-1, 2)
+        );
     }
 
     #[test]
     fn a_per_cell_operator_is_read_up_to_translation() {
         let layout = Layout {
+            orbitals: 1,
             modes: vec![
-                ((0, 0), false),
-                ((0, 0), true),
-                ((0, 1), false),
-                ((0, 1), true),
+                ((0, 0, 0), 0),
+                ((0, 0, 0), 1),
+                ((0, 1, 0), 0),
+                ((0, 1, 0), 1),
             ],
             spins: Vec::new(),
             per_cell: true,
@@ -1478,10 +1867,13 @@ mod tests {
             term(1, &[1, 3], &[1, 3]),
         ];
         let operator = project(&exchange, &layout).unwrap();
-        check_rotation_invariant(&operator, &layout).unwrap();
-        assert_eq!(coefficient(&operator, &layout, &[(3, 5), (3, 4)]), q(-2));
+        check_rotation_invariant(&operator).unwrap();
         assert_eq!(
-            coefficient(&operator, &layout, &[(3, 5), (4, 5)]),
+            coefficient(&operator, &layout, &[(3, 5, 0), (3, 4, 0)]),
+            q(-2)
+        );
+        assert_eq!(
+            coefficient(&operator, &layout, &[(3, 5, 0), (4, 5, 0)]),
             Q::zero()
         );
     }

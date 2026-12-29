@@ -1009,29 +1009,38 @@ pub fn verify_boundary_condensation<T: TopoTheory>(
     Ok(l_derived)
 }
 
+/// Horizontal and vertical extent (in cells) of a set of templates.
+pub fn extents<'a>(grades: impl Iterator<Item = &'a PauliGrade>) -> (i32, i32) {
+    let (mut dx, mut dy) = (0i64, 0i64);
+    for g in grades {
+        let xs = g.factors.keys().map(|(off, _)| i64::from(off.0[0]));
+        let ys = g.factors.keys().map(|(off, _)| i64::from(off.0[1]));
+        if let (Some(lo), Some(hi)) = (xs.clone().min(), xs.max()) {
+            dx = dx.max(hi - lo);
+        }
+        if let (Some(lo), Some(hi)) = (ys.clone().min(), ys.max()) {
+            dy = dy.max(hi - lo);
+        }
+    }
+    (
+        i32::try_from(dx).unwrap_or(i32::MAX),
+        i32::try_from(dy).unwrap_or(i32::MAX),
+    )
+}
+
 /// Enforce the index rules on a boundary strip patch instead of
 /// repairing the geometry: the periodic circumference must exceed twice the horizontal
 /// support extent (otherwise a template wraps onto itself and distinct offsets can collapse
 /// onto one site), and the open height must leave a bulk row between the two boundaries.
 fn validate_patch_geometry(patch: &BoundaryPatchSpec, span: Span) -> Result<(), Vec<Diagnostic>> {
-    let mut extent_x = 0i64;
-    let mut extent_y = 0i64;
-    let mut measure = |g: &PauliGrade| {
-        let xs = g.factors.keys().map(|(off, _)| i64::from(off.0[0]));
-        let ys = g.factors.keys().map(|(off, _)| i64::from(off.0[1]));
-        if let (Some(lo), Some(hi)) = (xs.clone().min(), xs.max()) {
-            extent_x = extent_x.max(hi - lo);
-        }
-        if let (Some(lo), Some(hi)) = (ys.clone().min(), ys.max()) {
-            extent_y = extent_y.max(hi - lo);
-        }
-    };
-    for term in &patch.active_terms {
-        term.templates_by_region.values().for_each(&mut measure);
-    }
-    for (g, _) in &patch.anchor_stabilizers {
-        measure(g);
-    }
+    let (extent_x, extent_y) = extents(
+        patch
+            .active_terms
+            .iter()
+            .flat_map(|term| term.templates_by_region.values())
+            .chain(patch.anchor_stabilizers.iter().map(|(g, _)| g)),
+    );
+    let (extent_x, extent_y) = (i64::from(extent_x), i64::from(extent_y));
 
     let mut diags = Vec::new();
     if i64::from(patch.n_cells_x) < 1 || i64::from(patch.n_cells_x) <= 2 * extent_x {

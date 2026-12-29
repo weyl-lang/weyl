@@ -435,8 +435,23 @@ impl Lattice {
         }
         Ok(())
     }
+    /// Each translated vertex carries its own copy of the field. Bond endpoints
+    /// are given by the declared crystal, including intra-cell bonds.
+    pub fn vertex_basis(&self) -> Option<&LatticeCell> {
+        let cell = &self.unit_cell.kind;
+        (self.bulk_orbit()
+            && !self.chain
+            && cell.vertices > 1
+            && cell.vectors.len() == 2
+            && !cell.bonds.is_empty())
+        .then_some(cell)
+    }
+
     pub fn check_connectivity(&self) -> Result<(), String> {
-        if self.topology != Topology::Cylinder && self.bonds.is_empty() {
+        if self.topology != Topology::Cylinder
+            && self.bonds.is_empty()
+            && self.vertex_basis().is_none()
+        {
             return Err("no single-site translation template spans this graph with several sites per unit cell".into());
         }
         Ok(())
@@ -885,25 +900,6 @@ impl Lattice {
         }
         out
     }
-}
-
-/// Horizontal and vertical extent (in cells) of a set of templates.
-pub fn extents<'a>(grades: impl Iterator<Item = &'a PauliGrade>) -> (i32, i32) {
-    let (mut dx, mut dy) = (0i64, 0i64);
-    for g in grades {
-        let xs = g.factors.keys().map(|(off, _)| i64::from(off.0[0]));
-        let ys = g.factors.keys().map(|(off, _)| i64::from(off.0[1]));
-        if let (Some(lo), Some(hi)) = (xs.clone().min(), xs.max()) {
-            dx = dx.max(hi - lo);
-        }
-        if let (Some(lo), Some(hi)) = (ys.clone().min(), ys.max()) {
-            dy = dy.max(hi - lo);
-        }
-    }
-    (
-        i32::try_from(dx).unwrap_or(i32::MAX),
-        i32::try_from(dy).unwrap_or(i32::MAX),
-    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,16 @@
+model  Lieb lattice XY ferromagnet in a high field
+
+units  h = 1
+given  Λ : crystal vectors ((2,0),(0,2)) sites ((0,0),(1,0),(0,1)) bonds ((1,2,0,0),(1,3,0,0),(1,2,−1,0),(1,3,0,−1))
+given  σ : qubit on vertices(Λ)
+given  h : energy
+given  J : small parameter
+
+define H₀ ≔ − h Σ_{i ∈ vertices(Λ)} σᶻ_i
+define V  ≔ − J Σ_⟨i,j⟩ σˣ_i σˣ_j − J Σ_⟨i,j⟩ σʸ_i σʸ_j
+define H  ≔ H₀ + V
+claim  H : Hermitian
+expand H_eff ≔ pCUT of H around H₀ to total order 2 in (J)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+define Eπ   ≔ ω(π)

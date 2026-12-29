@@ -192,40 +192,12 @@ pub fn format_term(term: &CoreTerm, style: FormatStyle) -> String {
             binder,
             domain,
             body,
-        } => {
-            let dom = match domain {
-                IndexDomain::Named(n) => n.to_string(),
-                IndexDomain::Range { start, end } => format!("{start}..={end}"),
-                IndexDomain::Elements(els) => format!("{{{}}}", els.len()),
-            };
-            match style {
-                FormatStyle::Ascii => {
-                    format!("sum({binder} in {dom}) {}", format_term(body, style))
-                }
-                FormatStyle::Unicode => {
-                    format!("Σ_{{{binder} ∈ {dom}}} {}", format_term(body, style))
-                }
-            }
-        }
+        } => format_big_operator(("sum", "Σ"), binder, domain, body, style),
         CoreTerm::Prod {
             binder,
             domain,
             body,
-        } => {
-            let dom = match domain {
-                IndexDomain::Named(n) => n.to_string(),
-                IndexDomain::Range { start, end } => format!("{start}..={end}"),
-                IndexDomain::Elements(els) => format!("{{{}}}", els.len()),
-            };
-            match style {
-                FormatStyle::Ascii => {
-                    format!("prod({binder} in {dom}) {}", format_term(body, style))
-                }
-                FormatStyle::Unicode => {
-                    format!("∏_{{{binder} ∈ {dom}}} {}", format_term(body, style))
-                }
-            }
-        }
+        } => format_big_operator(("prod", "∏"), binder, domain, body, style),
     }
 }
 
@@ -287,4 +259,24 @@ pub fn format_theory(theory: &CoreTheory, style: FormatStyle) -> String {
     }
     out.push('}');
     out
+}
+
+/// `sum(binder in domain) body` or `prod(…) body`; `name` gives the ASCII and Unicode heads.
+fn format_big_operator(
+    name: (&str, &str),
+    binder: &SmolStr,
+    domain: &IndexDomain,
+    body: &CoreTerm,
+    style: FormatStyle,
+) -> String {
+    let dom = match domain {
+        IndexDomain::Named(n) => n.to_string(),
+        IndexDomain::Range { start, end } => format!("{start}..={end}"),
+        IndexDomain::Elements(els) => format!("{{{}}}", els.len()),
+    };
+    let body = format_term(body, style);
+    match style {
+        FormatStyle::Ascii => format!("{}({binder} in {dom}) {body}", name.0),
+        FormatStyle::Unicode => format!("{}_{{{binder} ∈ {dom}}} {body}", name.1),
+    }
 }

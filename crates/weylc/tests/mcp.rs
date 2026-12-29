@@ -770,3 +770,222 @@ fn workspace_bundled_data_files_run_and_replay_without_filesystem() {
         .is_err()
     );
 }
+
+const HUBBARD: &str = include_str!("../../../examples/hubbard_dimer_sw.weyl");
+
+#[test]
+fn sw_replay_binds_observables_and_ed_errors_and_reads_legacy_logs() {
+    let source = format!(
+        "{HUBBARD}\ndefine J2 ≔ spin_exchange(H_eff, 1, 2, 2)\ncompare H_eff with exact diagonalization at t = 1/20\n"
+    );
+    let mut s = McpSession::new("sw.weyl", &source, SessionBudget::default()).unwrap();
+    let log = Shared::default();
+    s.log_to(Box::new(log.clone())).unwrap();
+    let action = json!({"schema":"weyl.action/v1","kind":"schedule.submit","graph":s.graph_id(),"plan":[{"node":"sw.expand","params":{"order":4}}],"budget":{}});
+    s.call_tool("weyl.schedule.submit", &action).unwrap();
+    let bytes = log.0.lock().unwrap();
+    let (runs, doc) = weylc::mcp::replay_evidence(&bytes, None).unwrap();
+    assert_eq!(doc["result_format"], "v2");
+    let mut result = runs[0].result.clone();
+    assert_eq!(
+        result["observables"]["J2"],
+        json!(weyl_num::Rational::from_i64(4))
+    );
+    assert_eq!(result["spectral_errors"][0]["levels"], 4);
+
+    // Recreate the pre-v2 document. Its digest cannot stand in for a current one.
+    assert!(
+        result
+            .as_object_mut()
+            .unwrap()
+            .remove("effective")
+            .is_some()
+    );
+    result.as_object_mut().unwrap().remove("observables");
+    result.as_object_mut().unwrap().remove("spectral_errors");
+    let mut lines = std::str::from_utf8(&bytes).unwrap().lines();
+    let mut header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    entry["result_sha256"] = json!(weyl_syntax::sha256_hex(result.to_string().as_bytes()));
+    let reduced = format!("{header}\n{entry}\n");
+    assert!(weylc::mcp::replay_evidence(reduced.as_bytes(), None).is_err());
+    header.as_object_mut().unwrap().remove("result_format");
+    let legacy = format!("{header}\n{entry}\n");
+    let (_, evidence) = weylc::mcp::replay_evidence(legacy.as_bytes(), None).unwrap();
+    assert_eq!(evidence["result_format"], "legacy");
+}
+
+#[test]
+fn sw_replay_resolves_only_the_successful_graph_nodes() {
+    let source = format!(
+        "{}\nrequire H_eff known to O(t⁵)\nrequire H_eff known to O(t³)\n",
+        HUBBARD.replace("compare H_eff with", "compare H_eff through order 4 with")
+    );
+    let mut s = McpSession::new("sw.weyl", &source, SessionBudget::default()).unwrap();
+    let log = Shared::default();
+    s.log_to(Box::new(log.clone())).unwrap();
+    for (order, weaker) in [(2, false), (2, true), (4, false)] {
+        let mut action = json!({"schema":"weyl.action/v1","kind":"schedule.submit","graph":s.graph_id(),"plan":[{"node":"sw.expand","params":{"order":order}}],"budget":{}});
+        if weaker {
+            action["plan"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"node":"oracle.sw_spectrum","params":{"order":2}}));
+        }
+        s.call_tool("weyl.schedule.submit", &action).unwrap();
+        let (_, evidence) = weylc::mcp::replay_evidence(&log.0.lock().unwrap(), None).unwrap();
+        let obligations = &evidence["obligations"];
+        let pending = obligations["pending"].as_array().unwrap();
+        let resolved = obligations["resolved"].as_array().unwrap();
+        if order == 2 {
+            assert_eq!(pending.len(), if weaker { 3 } else { 2 }, "{evidence}");
+            assert!(resolved.is_empty());
+        } else {
+            assert!(pending.is_empty(), "{evidence}");
+            assert_eq!(resolved.len(), 3);
+            assert!(resolved.iter().all(|r| r["resolved_by"] == "r-000003"));
+        }
+    }
+}
+
+#[test]
+fn sw_oracle_reuses_projected_spin_results() {
+    let source = include_str!("../../../examples/kanamori_dimer_sw.weyl")
+        .split_once("define C0")
+        .unwrap()
+        .0
+        .replace("total order 4", "total order 2");
+    let mut s = McpSession::new("sw.weyl", &source, SessionBudget::default()).unwrap();
+    for target in ["sw.expand", "oracle.sw_spectrum"] {
+        let action = json!({"schema":"weyl.action/v1","kind":"schedule.submit","graph":s.graph_id(),"targets":[target],"plan":[],"budget":{}});
+        s.call_tool("weyl.schedule.submit", &action).unwrap();
+    }
+    let [expanded, cached] = s.runs() else {
+        panic!()
+    };
+    assert!(!cached.telemetry.iter().any(|t| t.node == "sw.expand"));
+    for field in ["spin_manifolds", "spin_exchange"] {
+        assert!(expanded.result[field].is_object(), "{field}");
+        assert_eq!(cached.result[field], expanded.result[field], "{field}");
+    }
+}
+
+#[test]
+fn sw_replay_matches_inferred_order_to_the_requested_comparison() {
+    let mut s = McpSession::new("sw.weyl", HUBBARD, SessionBudget::default()).unwrap();
+    let log = Shared::default();
+    s.log_to(Box::new(log.clone())).unwrap();
+    // Only the first attempt requests order four explicitly. The other two
+    // inherit their comparison order from the scheduled expansion.
+    for (order, explicit) in [(2, true), (2, false), (4, false)] {
+        let mut plan = vec![json!({"node":"sw.expand","params":{"order":order}})];
+        if explicit {
+            plan.push(json!({"node":"oracle.sw_spectrum","params":{"order":4}}));
+        }
+        let action = json!({"schema":"weyl.action/v1","kind":"schedule.submit","graph":s.graph_id(),"plan":plan,"budget":{}});
+        s.call_tool("weyl.schedule.submit", &action).unwrap();
+    }
+    let (_, evidence) = weylc::mcp::replay_evidence(&log.0.lock().unwrap(), None).unwrap();
+    let obligations = &evidence["obligations"];
+    assert_eq!(obligations["pending"], json!([]));
+    let resolved = obligations["resolved"].as_array().unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0]["resolved_by"], "r-000003");
+}
+
+fn prediction_log(name: &str, src: &str, files: Value) -> String {
+    let mut s = session();
+    s.call_tool(
+        "weyl.workspace",
+        &json!({"operation":"load","files":{(name):src},"active":name,"data_files":files}),
+    )
+    .unwrap();
+    let graph = s.graph_id().to_string();
+    let reply = call(
+        &mut s,
+        1,
+        "weyl.schedule.submit",
+        json!({
+        "schema":"weyl.action/v1","kind":"schedule.submit","graph":graph,
+        "plan":[{"node":"pcut.coeffs","params":{}}],"rationale":"prediction audit","budget":{"wall_minutes":5}
+        }),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    s.call_tool("weyl.workspace", &json!({"operation":"log"}))
+        .unwrap()["jsonl"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn independent_programs_compare_only_verified_identical_data() {
+    use weylc::data_compare::compare_runs;
+    let model = include_str!("../../../examples/ising_chain_pcut.weyl");
+    let source = |fixed: &str| {
+        format!(
+            "{model}\ngiven D : data from \"x.dat\" with columns E ± s\ncompare Δ with E of D at J = {fixed}\n"
+        )
+    };
+    let files = json!({"x.dat":"1.6 0.001\n"});
+    let a = prediction_log("first.weyl", &source("1/5"), files.clone());
+    let b = prediction_log("second.weyl", &source("1/4"), files.clone());
+    let compare = |b: &str| compare_runs(&[(a.as_bytes(), None, "Δ"), (b.as_bytes(), None, "Δ")]);
+    let r = compare(&b).unwrap();
+    assert_eq!(r.ranking.winner, Some(0));
+    assert_ne!(r.programs[0].1, r.programs[1].1);
+    for (src, data) in [
+        (source("1/4"), json!({"x.dat":"1.5 0.001\n"})),
+        (
+            source("1/4")
+                .replace("h = 1", "h = 1 meV")
+                .replace("E ± s", "E ± s in meV"),
+            files.clone(),
+        ),
+        (
+            source("1/4").replace("E ± s", "E ± s with correlations from \"m.dat\""),
+            json!({"x.dat":"1.6 0.001\n","m.dat":"1\n"}),
+        ),
+    ] {
+        let changed = prediction_log("different.weyl", &src, data);
+        assert!(compare(&changed).unwrap_err().contains("mismatch"));
+    }
+}
+
+#[test]
+fn automatic_orders_and_external_fit_replay_with_provenance() {
+    let model = include_str!("../../../examples/ising_chain_pcut.weyl")
+        .split("estimate (")
+        .next()
+        .unwrap()
+        .replace(
+            "total order 8 in (J)",
+            "total order 6 in (J) starting at order 1",
+        );
+    let source = format!(
+        r#"{model}
+given D : data from "x.dat" with columns k, E ± s
+given M : data from "m.dat" with columns Y ± u
+compare ω with E of D at J = 1/5
+estimate J from Δ through order 1 with Y of M by least squares backend python_gls seed 17 samples 128
+"#
+    );
+    let rows = format!("1 {} 0.001\n", 2. * (1.04 - 0.4 * 1f64.cos()).sqrt());
+    let log = prediction_log(
+        "trace.weyl",
+        &source,
+        json!({"x.dat":rows,"m.dat":"1.6 0.1\n1.61 0.1\n"}),
+    );
+    let (runs, evidence) = weylc::mcp::replay_evidence(log.as_bytes(), None).unwrap();
+    let trace = &evidence["runs"][0]["prediction_trace"];
+    assert!(!trace["steps"].as_array().unwrap().is_empty());
+    assert_eq!(
+        trace["backends"][0]["ExternalInference"],
+        json!({"backend":"python_gls","seed":17,"samples":128})
+    );
+    assert_eq!(
+        runs[0].result["data_comparisons"][0]["verdict"],
+        "consistent"
+    );
+    assert!(log.lines().nth(1).unwrap().contains("python_gls"));
+}

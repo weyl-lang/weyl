@@ -121,39 +121,10 @@ impl Names {
     }
 }
 
-fn is_inverse(script: &Script) -> bool {
-    matches!(
-        script,
-        Script::Sup(entries)
-            if matches!(entries.as_slice(), [Written::Negate(one)] if one.integer() == Some(1))
-    )
-}
-
-/// The group element a term spells: `1`, a name, an inverse, a product.
-fn read_group(term: &Written) -> Result<GroupTerm, String> {
-    match term {
-        Written::Number(_) if term.integer() == Some(1) => Ok(GroupTerm::One),
-        Written::Name(name) => Ok(GroupTerm::Var(name.to_string())),
-        Written::Paren(inner) if inner.len() == 1 => read_group(&inner[0]),
-        Written::Scripted { base, scripts } if scripts.iter().all(is_inverse) => {
-            let base = read_group(base)?;
-            Ok(scripts.iter().fold(base, |g, _| g.inv()))
-        }
-        Written::Product(factors) => read_group_product(factors),
-        Written::Binary {
-            operator: Operator::Dot | Operator::Star,
-            lhs,
-            rhs,
-        } => Ok(read_group(lhs)?.times(read_group(rhs)?)),
-        _ => Err("expected a group element".to_string()),
-    }
-}
-
+/// The group element a run of factors spells; names are checked where they are used.
 fn read_group_product(factors: &[Written]) -> Result<GroupTerm, String> {
-    let mut factors = factors.iter();
-    let first = read_group(factors.next().ok_or("expected a group element")?)?;
-    factors.try_fold(first, |product, factor| {
-        Ok(product.times(read_group(factor)?))
+    GroupTerm::read_product(factors, &|_| Ok(()), &|| {
+        "expected a group element".to_string()
     })
 }
 

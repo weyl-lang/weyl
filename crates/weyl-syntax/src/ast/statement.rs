@@ -14,6 +14,7 @@ use crate::token::{TokenKind, decode_superscript};
 /// `κ₁ = κ₂ = 0`: the names set and the value they are set to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
+    pub unit: Option<SmolStr>,
     pub names: Vec<SmolStr>,
     pub value: Number,
 }
@@ -23,6 +24,7 @@ pub(super) fn assignments(parent: &SyntaxNode) -> Vec<Assignment> {
         .iter()
         .filter_map(|assignment| {
             Some(Assignment {
+                unit: node(assignment, SyntaxKind::Unit).map(|u| spelled(&u)),
                 names: names(assignment),
                 value: number(&node(assignment, SyntaxKind::NumberLit)?),
             })
@@ -135,6 +137,7 @@ pub enum SectorChoice {
 /// `expand H_eff ≔ pCUT of H around H₀ …`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expansion {
+    pub start_order: Option<SmolStr>,
     pub name: SmolStr,
     pub method: ExpansionMethod,
     /// The expanded operator and the unperturbed one; `None` where the expression did
@@ -152,6 +155,85 @@ fn operand(operand: &SyntaxNode) -> Option<SyntaxNode> {
         .find(|n| n.kind() != SyntaxKind::ErrorNode)
 }
 
+/// An integration with two ordinary operator operands uses the same typed
+/// input as an explicit expansion. Preserve the operand nodes and their spans.
+pub fn integration(stmt: &SyntaxNode, method: ExpansionMethod) -> Option<Expansion> {
+    let def = definition(stmt)?;
+    let [head] = def.heads.as_slice() else {
+        return None;
+    };
+    let DefinitionBody::Expression(body) = def.body else {
+        return None;
+    };
+    if def.family.is_some() {
+        return None;
+    }
+    integration_expr(body.node.as_ref()?, head.term.name()?.into(), method)
+}
+
+/// Resolve a nested integration just like a top-level one, keeping both operands
+/// and the order at their original locations.
+pub fn integration_expr(
+    body: &SyntaxNode,
+    name: SmolStr,
+    method: ExpansionMethod,
+) -> Option<Expansion> {
+    use super::term::Script;
+    let Term::Construction(parts) = term(body) else {
+        return None;
+    };
+    let [verb, out, _, inside, _, to, bound] = parts.as_slice() else {
+        return None;
+    };
+    if !(verb.is_word("integrate")
+        && out.is_word("out")
+        && inside.is_word("in")
+        && to.is_word("to"))
+    {
+        return None;
+    }
+    let Term::Apply {
+        head: big_o,
+        square: false,
+        args,
+    } = bound
+    else {
+        return None;
+    };
+    let [Term::Scripted { base, scripts }] = args.as_slice() else {
+        return None;
+    };
+    let [Script::Sup(powers)] = scripts.as_slice() else {
+        return None;
+    };
+    let [power] = powers.as_slice() else {
+        return None;
+    };
+    if !big_o.is_name("O") {
+        return None;
+    }
+    let operands = body.children();
+    let [around, target, order] = operands.as_slice() else {
+        return None;
+    };
+    Some(Expansion {
+        start_order: None,
+        name,
+        method,
+        around: Some(around.clone()),
+        target: Some(target.clone()),
+        specs: vec![ExpandSpec {
+            truncation: Truncation::Remainder {
+                variable: base.name()?.into(),
+                order: Some(power.integer()?.try_into().ok()?),
+            },
+            point: None,
+            node: order.clone(),
+        }],
+        sector: None,
+    })
+}
+
 pub fn expansion(stmt: &SyntaxNode) -> Option<Expansion> {
     let expansion = node(stmt, SyntaxKind::Expansion)?;
     let method = node(&expansion, SyntaxKind::Method)?;
@@ -160,6 +242,7 @@ pub fn expansion(stmt: &SyntaxNode) -> Option<Expansion> {
         return None;
     };
     Some(Expansion {
+        start_order: through(&expansion),
         name: name(&expansion)?,
         method: if has(&method, "pCUT") {
             ExpansionMethod::Pcut
@@ -229,6 +312,8 @@ pub fn estimation(stmt: &SyntaxNode) -> Option<Estimation> {
 /// squares`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Inference {
+    pub backend: Option<(SmolStr, SmolStr, SmolStr)>,
+    pub offset: bool,
     pub targets: Vec<SmolStr>,
     pub source: SmolStr,
     pub order: Option<SmolStr>,
@@ -242,7 +327,16 @@ pub struct Inference {
 pub fn inference(stmt: &SyntaxNode) -> Option<Inference> {
     let inference = node(stmt, SyntaxKind::Inference)?;
     let mut reference = names(&node(&inference, SyntaxKind::DataRef)?).into_iter();
+    let method = node(&inference, SyntaxKind::Method)?;
+    let numbers = nodes(&method, SyntaxKind::NumberLit);
+    let backend = if let [seed, samples] = numbers.as_slice() {
+        Some((name(&method)?, spelled(seed), spelled(samples)))
+    } else {
+        None
+    };
     Some(Inference {
+        backend,
+        offset: has(&inference, "plus"),
         targets: names(&node(&inference, SyntaxKind::TargetList)?),
         source: name(&inference)?,
         order: node(&inference, SyntaxKind::ThroughClause)
@@ -337,6 +431,7 @@ pub enum Reference {
         tolerance: Option<SmolStr>,
         /// The prediction after `against` and its order after `through`, as written.
         rival: Option<(SmolStr, Option<SmolStr>)>,
+        extra: Vec<(SmolStr, Option<SmolStr>)>,
         /// The parameters taken from estimates.
         estimated: Vec<Estimated>,
     },
@@ -424,6 +519,11 @@ pub fn comparison(stmt: &SyntaxNode) -> Option<Comparison> {
             };
             Reference::Data {
                 rival,
+                extra: nodes(&comparison, SyntaxKind::Rival)
+                    .iter()
+                    .skip(1)
+                    .map(|r| Some((name(r)?, through(r))))
+                    .collect::<Option<_>>()?,
                 estimated: match node(&comparison, SyntaxKind::EstimatedClause) {
                     Some(clause) => nodes(&clause, SyntaxKind::EstimatedValue)
                         .iter()

@@ -1,3 +1,5 @@
+use weyl_types::prelude::{DlogQuantity, dlog_outputs};
+
 use super::cluster::*;
 use super::*;
 
@@ -26,7 +28,10 @@ fn ising_chain_gap(cx: &PassCx, input: &NamedSeries, var: &str) -> bool {
     use weyl_canonical::PauliAxis::{X, Z};
     use weyl_hir::ParamPoly;
     let lattice = &cx.hir.lattice;
-    if !lattice.chain
+    // A nested expansion uses a truncated effective input. The microscopic
+    // Ising theorem alone cannot certify its gap.
+    if cx.derived_expansions.contains(input.source.as_str())
+        || !lattice.chain
         || lattice.open_chain()
         || !matches!(
             lattice.circumference,
@@ -78,18 +83,15 @@ impl Pass for DlogPadePass {
 
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t0 = Instant::now();
-        if (!p.method.is_empty() && p.method != "dlog-Padé")
-            || p.targets.is_empty()
-            || p.targets
-                .iter()
-                .any(|t| !matches!(t.as_str(), "x_c" | "zν"))
-        {
+        let Some(targets) =
+            dlog_outputs(&p.targets).filter(|_| p.method.is_empty() || p.method == "dlog-Padé")
+        else {
             return pcut_failure(
                 node,
                 DiagCode::E0101,
                 "expected a dlog-Padé estimate of x_c or zν".into(),
             );
-        }
+        };
         let source = if p.source.is_empty() {
             node.label.to_string()
         } else {
@@ -177,7 +179,10 @@ impl Pass for DlogPadePass {
                     }
                 };
                 let first = cx.estimates.len();
-                push_estimates(cx, &p.targets, point, &est, (var, coeffs.len()), &out_err);
+                push_estimates(cx, &targets, point, &est, (var, coeffs.len()), &out_err);
+                for e in &cx.estimates[first..] {
+                    combined.epi = combined.epi.join(&e.err.epi);
+                }
                 if ising_chain_gap(cx, &input, var) {
                     for e in &mut cx.estimates[first..] {
                         if e.value == 1.0 {
@@ -335,10 +340,10 @@ impl Pass for DlogPadePass {
             Ok(c) => c,
             Err(e) => return slice_failure(node, format!("slice of `{}`: {e}", input.name)),
         };
-        let (slice_err, coefficient_errors) = slice_errors(&var, &at, first_unknown);
+        let (slice_err, coefficient_errors) = slice_errors(&var, &at, first_unknown, &err.epi);
         // Built from the table actually computed: the static tag of the node assumed the
         // order declared in the program, which a schedule may lower.
-        let estimate_err = Err {
+        let mut estimate_err = Err {
             trunc: slice_err.trunc.extrapolate_var(&var),
             epi: slice_err.epi.join(&pade),
         };
@@ -395,14 +400,19 @@ impl Pass for DlogPadePass {
                 ));
             }
         };
+        let first = cx.estimates.len();
         push_estimates(
             cx,
-            &p.targets,
+            &targets,
             Some(&point),
             &est,
             (&var, first_unknown as usize),
             &estimate_err,
         );
+        for e in &cx.estimates[first..] {
+            estimate_err.epi = estimate_err.epi.join(&e.err.epi);
+        }
+        slice.estimate_err = estimate_err.clone();
         let hints = est
             .rejected
             .iter()
@@ -438,35 +448,40 @@ fn slice_failure(node: &mut PassNode, why: String) -> PassOutcome {
 
 fn push_estimates(
     cx: &mut PassCx,
-    targets: &[String],
+    targets: &[(&str, DlogQuantity)],
     point: Option<&str>,
     est: &DlogPade,
     input: (&str, usize),
     err: &Err,
 ) {
-    for target in targets {
-        let (value, spread, agreed_rational) = match target.as_str() {
-            "x_c" => (
+    for &(target, quantity) in targets {
+        let (value, spread, agreed_rational) = match quantity {
+            DlogQuantity::CriticalPoint => (
                 est.x_c,
                 est.x_c_spread,
                 est.agreed_rational.as_ref().map(|e| e.0.to_string()),
             ),
-            "zν" => (
+            DlogQuantity::CriticalExponent => (
                 est.z_nu,
                 est.z_nu_spread,
                 est.agreed_rational.as_ref().map(|e| e.1.to_string()),
             ),
-            _ => unreachable!(),
         };
+        let mut target_err = err.clone();
+        for source in cx.hir.idealizations_of(target) {
+            if !target_err.epi.sources.contains(&source) {
+                target_err.epi.sources.push(source);
+            }
+        }
         cx.estimates.push(Estimate {
-            name: point.map_or_else(|| target.clone(), |p| format!("{target} @ {p}")),
+            name: point.map_or_else(|| target.to_owned(), |p| format!("{target} @ {p}")),
             value,
             spread,
             agreed_rational,
             family_size: est.family.len(),
             method: "dlog-Padé".to_string(),
             input: (input.0.to_string(), input.1 as u32),
-            err: err.clone(),
+            err: target_err,
             // The spread of approximants from one finite series bounds nothing.
             certified_bound: None,
         });

@@ -1,0 +1,20 @@
+model  Honeycomb transverse-field Ising model: high-field expansion by pCUT
+
+units  h = 1
+given  Λ : honeycomb lattice on a torus (L by M)
+given  σ : qubit on vertices(Λ)
+given  h : energy
+given  J : small parameter
+
+define H₀ ≔ − h Σ_{i ∈ vertices(Λ)} σᶻ_i
+define V  ≔ − J Σ_⟨i,j⟩ σˣ_i σˣ_j
+define H  ≔ H₀ + V
+
+claim  H : Hermitian
+
+expand H_eff ≔ pCUT of H around H₀ to total order 4 in (J)
+
+define e₀   ≔ ⟨vac| H_eff |vac⟩ / (L M)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ    ≔ ω(0)
+define Eπ   ≔ ω(π)

@@ -4,7 +4,7 @@
 //! monomials is again one monomial up to a phase (Pauli, Majorana). CAR and CCR are not
 //! of that kind: `c c† = 1 − c† c` has two terms. [`Monomial`] therefore lets a product
 //! be a short sum, and [`Poly`] is the resulting algebra of finite sums with coefficients
-//! in `ℚ(i)`. Equal operators are equal values, so vanishing commutators and Hermiticity
+//! in a [`Coefficient`] field, `ℚ(i)` unless said otherwise. Equal operators are equal values, so vanishing commutators and Hermiticity
 //! are decided exactly by comparison.
 //!
 //! [`OperatorAlgebra`] is the interface the type rules and the series expansions are
@@ -97,19 +97,97 @@ pub trait OperatorAlgebra: Clone + PartialEq {
     }
 }
 
-/// A finite sum of monomials with coefficients in `ℚ(i)`; zero coefficients are not stored.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Poly<W: Monomial> {
-    terms: BTreeMap<W, CRational>,
+/// A field of coefficients containing `ℚ(i)`, with a conjugation, in which equality is
+/// decidable. [`CRational`] is the numbers; [`SymRatFunc`](crate::SymRatFunc) the rational
+/// functions of symbolic energy scales.
+pub trait Coefficient: Clone + PartialEq + Eq + fmt::Debug + Send + Sync {
+    fn zero() -> Self;
+    fn from_scalar(c: CRational) -> Self;
+    /// The number this is, or `None` if it depends on a parameter.
+    fn as_scalar(&self) -> Option<CRational>;
+    fn is_zero(&self) -> bool;
+    fn plus(&self, rhs: &Self) -> Self;
+    fn times(&self, rhs: &Self) -> Self;
+    fn times_scalar(&self, by: &CRational) -> Self;
+    fn negated(&self) -> Self;
+    fn conjugate(&self) -> Self;
+    /// `self / by`, or `None` where `by` is zero or the quotient cannot be represented.
+    fn checked_div(&self, by: &Self) -> Option<Self>;
+    /// The scalar multiplying `by` to give `self`, if unique.
+    fn scalar_ratio(&self, by: &Self) -> Option<CRational> {
+        self.checked_div(by)?.as_scalar()
+    }
+    /// `op = Σ_i s_i P_i` with numeric operators `P_i` and distinct parameter monomials
+    /// `s_i`; the number field has the one monomial `1`.
+    fn split<W: Monomial>(op: &Poly<W, Self>) -> Vec<(Self, Poly<W>)>;
+    /// Readable text, the parameters named by `params`.
+    fn render<N: AsRef<str>>(&self, params: &[N]) -> String;
+    /// Linear denominator factors that must stay nonzero for this coefficient to be defined.
+    fn denominator_forms(&self) -> Vec<crate::LinearForm> {
+        Vec::new()
+    }
+
+    fn one() -> Self {
+        Self::from_scalar(CRational::one())
+    }
 }
 
-impl<W: Monomial> Default for Poly<W> {
+impl Coefficient for CRational {
+    fn zero() -> Self {
+        Self::zero()
+    }
+    fn from_scalar(c: CRational) -> Self {
+        c
+    }
+    fn as_scalar(&self) -> Option<CRational> {
+        Some(self.clone())
+    }
+    fn is_zero(&self) -> bool {
+        self.is_zero()
+    }
+    fn plus(&self, rhs: &Self) -> Self {
+        self + rhs
+    }
+    fn times(&self, rhs: &Self) -> Self {
+        self * rhs
+    }
+    fn times_scalar(&self, by: &CRational) -> Self {
+        self * by
+    }
+    fn negated(&self) -> Self {
+        -self
+    }
+    fn conjugate(&self) -> Self {
+        self.conj()
+    }
+    fn checked_div(&self, by: &Self) -> Option<Self> {
+        Some(self * &by.inv()?)
+    }
+    fn split<W: Monomial>(op: &Poly<W>) -> Vec<(Self, Poly<W>)> {
+        if op.is_zero() {
+            Vec::new()
+        } else {
+            vec![(Self::one(), op.clone())]
+        }
+    }
+    fn render<N: AsRef<str>>(&self, _: &[N]) -> String {
+        self.to_string()
+    }
+}
+
+/// A finite sum of monomials with coefficients in `C`; zero coefficients are not stored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Poly<W: Monomial, C: Coefficient = CRational> {
+    terms: BTreeMap<W, C>,
+}
+
+impl<W: Monomial, C: Coefficient> Default for Poly<W, C> {
     fn default() -> Self {
         Self::zero()
     }
 }
 
-impl<W: Monomial> Poly<W> {
+impl<W: Monomial, C: Coefficient> Poly<W, C> {
     pub fn zero() -> Self {
         Self {
             terms: BTreeMap::new(),
@@ -117,20 +195,20 @@ impl<W: Monomial> Poly<W> {
     }
 
     pub fn identity() -> Self {
-        Self::monomial(W::identity(), CRational::one())
+        Self::monomial(W::identity(), C::one())
     }
 
-    pub fn scalar(value: CRational) -> Self {
+    pub fn scalar(value: C) -> Self {
         Self::monomial(W::identity(), value)
     }
 
-    pub fn monomial(word: W, coeff: CRational) -> Self {
+    pub fn monomial(word: W, coeff: C) -> Self {
         let mut out = Self::zero();
         out.add_term(word, &coeff);
         out
     }
 
-    pub fn from_terms(terms: impl IntoIterator<Item = (W, CRational)>) -> Self {
+    pub fn from_terms(terms: impl IntoIterator<Item = (W, C)>) -> Self {
         let mut out = Self::zero();
         for (w, c) in terms {
             out.add_term(w, &c);
@@ -139,20 +217,20 @@ impl<W: Monomial> Poly<W> {
     }
 
     /// Add `coeff · word`, dropping the entry if it cancels.
-    pub fn add_term(&mut self, word: W, coeff: &CRational) {
+    pub fn add_term(&mut self, word: W, coeff: &C) {
         if coeff.is_zero() {
             return;
         }
         self.add_nonzero_term(word, coeff.clone());
     }
 
-    fn add_nonzero_term(&mut self, word: W, coeff: CRational) {
+    fn add_nonzero_term(&mut self, word: W, coeff: C) {
         match self.terms.entry(word) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 slot.insert(coeff);
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
-                let sum = slot.get() + &coeff;
+                let sum = slot.get().plus(&coeff);
                 if sum.is_zero() {
                     slot.remove();
                 } else {
@@ -162,16 +240,30 @@ impl<W: Monomial> Poly<W> {
         }
     }
 
-    pub fn terms(&self) -> impl Iterator<Item = (&W, &CRational)> {
+    pub fn terms(&self) -> impl Iterator<Item = (&W, &C)> {
         self.terms.iter()
     }
 
-    pub fn coeff(&self, word: &W) -> CRational {
-        self.terms.get(word).cloned().unwrap_or_default()
+    pub fn coeff(&self, word: &W) -> C {
+        self.terms.get(word).cloned().unwrap_or_else(C::zero)
+    }
+
+    /// `by · self` for a number `by`.
+    pub fn rescale(&self, by: &CRational) -> Self {
+        if by.is_zero() {
+            return Self::zero();
+        }
+        Self {
+            terms: self
+                .terms
+                .iter()
+                .map(|(w, c)| (w.clone(), c.times_scalar(by)))
+                .collect(),
+        }
     }
 
     /// The coefficient of the identity.
-    pub fn constant(&self) -> CRational {
+    pub fn constant(&self) -> C {
         self.coeff(&W::identity())
     }
 
@@ -210,7 +302,7 @@ impl<W: Monomial> Poly<W> {
     }
 }
 
-impl<W: Monomial> std::ops::AddAssign<&Self> for Poly<W> {
+impl<W: Monomial, C: Coefficient> std::ops::AddAssign<&Self> for Poly<W, C> {
     fn add_assign(&mut self, rhs: &Self) {
         for (w, c) in &rhs.terms {
             self.add_term(w.clone(), c);
@@ -218,7 +310,7 @@ impl<W: Monomial> std::ops::AddAssign<&Self> for Poly<W> {
     }
 }
 
-impl<W: Monomial> std::ops::AddAssign for Poly<W> {
+impl<W: Monomial, C: Coefficient> std::ops::AddAssign for Poly<W, C> {
     fn add_assign(&mut self, rhs: Self) {
         for (w, c) in rhs.terms {
             if !c.is_zero() {
@@ -228,8 +320,8 @@ impl<W: Monomial> std::ops::AddAssign for Poly<W> {
     }
 }
 
-impl<W: Monomial> OperatorAlgebra for Poly<W> {
-    type Scalar = CRational;
+impl<W: Monomial, C: Coefficient> OperatorAlgebra for Poly<W, C> {
+    type Scalar = C;
 
     fn zero_like(&self) -> Self {
         Self::zero()
@@ -251,11 +343,15 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
 
     fn neg(&self) -> Self {
         Self {
-            terms: self.terms.iter().map(|(w, c)| (w.clone(), -c)).collect(),
+            terms: self
+                .terms
+                .iter()
+                .map(|(w, c)| (w.clone(), c.negated()))
+                .collect(),
         }
     }
 
-    fn scale(&self, by: &CRational) -> Self {
+    fn scale(&self, by: &C) -> Self {
         if by.is_zero() {
             return Self::zero();
         }
@@ -263,7 +359,7 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
             terms: self
                 .terms
                 .iter()
-                .map(|(w, c)| (w.clone(), c * by))
+                .map(|(w, c)| (w.clone(), c.times(by)))
                 .collect(),
         }
     }
@@ -275,9 +371,9 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
             for (wb, cb) in &rhs.terms {
                 scratch.clear();
                 wa.mul_into(wb, &mut scratch);
-                let c = ca * cb;
+                let c = ca.times(cb);
                 for (w, k) in scratch.drain(..) {
-                    out.add_term(w, &(&c * &k));
+                    out.add_term(w, &c.times_scalar(&k));
                 }
             }
         }
@@ -298,10 +394,10 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
                 if terms.is_empty() {
                     continue;
                 }
-                let scale = ca * cb;
+                let scale = ca.times(cb);
                 for (i, (word, factor)) in terms.drain(..).enumerate() {
-                    let c = &scale * &factor;
-                    let c = if i < forward { c } else { -c };
+                    let c = scale.times_scalar(&factor);
+                    let c = if i < forward { c } else { c.negated() };
                     out.add_term(word, &c);
                 }
             }
@@ -314,9 +410,9 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
         let mut scratch = Vec::new();
         for (w, c) in &self.terms {
             w.adjoint_into(&mut scratch);
-            let c = c.conj();
+            let c = c.conjugate();
             for (adj, k) in scratch.drain(..) {
-                out.add_term(adj, &(&c * &k));
+                out.add_term(adj, &c.times_scalar(&k));
             }
         }
         out
@@ -327,7 +423,22 @@ impl<W: Monomial> OperatorAlgebra for Poly<W> {
     }
 }
 
-impl<W: Monomial + fmt::Debug> fmt::Debug for Poly<W> {
+impl<W: Monomial> Poly<W> {
+    /// `by · self` over the field of `by`.
+    pub fn times_coefficient<C: Coefficient>(&self, by: &C) -> Poly<W, C> {
+        Poly::from_terms(self.terms().map(|(w, c)| (w.clone(), by.times_scalar(c))))
+    }
+
+    /// The same operator over a larger field.
+    pub fn over<C: Coefficient>(&self) -> Poly<W, C> {
+        Poly::from_terms(
+            self.terms()
+                .map(|(w, c)| (w.clone(), C::from_scalar(c.clone()))),
+        )
+    }
+}
+
+impl<W: Monomial + fmt::Debug, C: Coefficient> fmt::Debug for Poly<W, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.terms.is_empty() {
             return write!(f, "0");
@@ -336,7 +447,7 @@ impl<W: Monomial + fmt::Debug> fmt::Debug for Poly<W> {
             if k > 0 {
                 write!(f, " + ")?;
             }
-            write!(f, "{c}·{w:?}")?;
+            write!(f, "{}·{w:?}", c.render::<&str>(&[]))?;
         }
         Ok(())
     }
@@ -417,6 +528,69 @@ impl<A: Monomial, B: Monomial> Monomial for Tensor<A, B> {
     }
 }
 
+/// A monomial in commuting real indeterminates, `Π_v x_v^{p_v}`.
+///
+/// `Poly<Tensor<ParamWord, W>>` is the algebra over `W` with coefficients in
+/// `ℚ(i)[x₁, x₂, …]`: operator polynomials whose couplings are symbolic real
+/// parameters, compared exactly.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ParamWord {
+    /// `(variable, power)` with variables ascending and powers positive.
+    powers: Vec<(u32, u16)>,
+}
+
+impl ParamWord {
+    pub fn var(variable: u32) -> Self {
+        Self {
+            powers: vec![(variable, 1)],
+        }
+    }
+
+    pub fn powers(&self) -> &[(u32, u16)] {
+        &self.powers
+    }
+
+    /// The factors whose variable satisfies `keep`, and the others.
+    pub fn partition(&self, keep: impl Fn(u32) -> bool) -> (Self, Self) {
+        let (kept, rest) = self.powers.iter().partition(|(v, _)| keep(*v));
+        (Self { powers: kept }, Self { powers: rest })
+    }
+}
+
+impl Monomial for ParamWord {
+    fn identity() -> Self {
+        Self::default()
+    }
+
+    fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>) {
+        let mut powers = self.powers.clone();
+        for &(v, p) in &rhs.powers {
+            match powers.binary_search_by_key(&v, |x| x.0) {
+                Ok(at) => {
+                    powers[at].1 = powers[at]
+                        .1
+                        .checked_add(p)
+                        .expect("parameter exponent overflow");
+                }
+                Err(at) => powers.insert(at, (v, p)),
+            }
+        }
+        out.push((Self { powers }, CRational::one()));
+    }
+
+    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
+        out.push((self.clone(), CRational::one()));
+    }
+
+    fn grade(&self) -> Grade {
+        Grade::Even
+    }
+
+    fn support(&self) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,62 +654,5 @@ mod tests {
         assert!(f.anticommutator(&g).is_zero());
         assert!(!f.commutes_with(&g));
         assert_eq!(f.mul(&g).adjoint(), g.adjoint().mul(&f.adjoint()));
-    }
-}
-
-/// A monomial in commuting real indeterminates, `Π_v x_v^{p_v}`.
-///
-/// `Poly<Tensor<ParamWord, W>>` is the algebra over `W` with coefficients in
-/// `ℚ(i)[x₁, x₂, …]`: operator polynomials whose couplings are symbolic real
-/// parameters, compared exactly.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct ParamWord {
-    /// `(variable, power)` with variables ascending and powers positive.
-    powers: Vec<(u32, u16)>,
-}
-
-impl ParamWord {
-    pub fn var(variable: u32) -> Self {
-        Self {
-            powers: vec![(variable, 1)],
-        }
-    }
-
-    pub fn powers(&self) -> &[(u32, u16)] {
-        &self.powers
-    }
-}
-
-impl Monomial for ParamWord {
-    fn identity() -> Self {
-        Self::default()
-    }
-
-    fn mul_into(&self, rhs: &Self, out: &mut Vec<(Self, CRational)>) {
-        let mut powers = self.powers.clone();
-        for &(v, p) in &rhs.powers {
-            match powers.binary_search_by_key(&v, |x| x.0) {
-                Ok(at) => {
-                    powers[at].1 = powers[at]
-                        .1
-                        .checked_add(p)
-                        .expect("parameter exponent overflow");
-                }
-                Err(at) => powers.insert(at, (v, p)),
-            }
-        }
-        out.push((Self { powers }, CRational::one()));
-    }
-
-    fn adjoint_into(&self, out: &mut Vec<(Self, CRational)>) {
-        out.push((self.clone(), CRational::one()));
-    }
-
-    fn grade(&self) -> Grade {
-        Grade::Even
-    }
-
-    fn support(&self) -> Vec<u32> {
-        Vec::new()
     }
 }

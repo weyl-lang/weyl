@@ -1,15 +1,16 @@
 //! Basis and matrix witnesses for algebra isomorphisms in DoubleRep.
 use super::super::{array, double_algebra};
+use super::partial::{self, Splitting};
 use super::{Change, Cocycle, FinGroup, ModularCategory, ModularClaim};
+use crate::fusion::complex_root;
 use crate::ribbon::value;
 use std::fmt::Write;
-use weyl_num::{Cyclotomic, Rational};
 use weyl_topo::condensation::VerifiedLagrangian;
 
 /// Channel coordinates x ∈ H, g ∈ G in the convention of BoundaryData.basis.
-type Basis = Vec<(u32, u32)>;
+pub(super) type Basis = Vec<(u32, u32)>;
 
-fn basis(group: &FinGroup, h: &[u32]) -> Basis {
+pub(super) fn basis(group: &FinGroup, h: &[u32]) -> Basis {
     let mut result = Vec::new();
     let mut seen = vec![false; group.order as usize];
     for t in 0..group.order {
@@ -65,121 +66,58 @@ def {name} : BoundaryData.Channels Induced{index}.data {size} where
     Some(())
 }
 
-/// In split dihedral coordinates with H = B ⋊ L, the high bit labels
-/// either the coset parity (L trivial) or the flux parity (L = C₂).
-fn split_basis(group: &FinGroup, labels: &[u32], big: bool, refl: bool) -> Basis {
-    let q = labels.len() / 2;
-    labels
-        .iter()
-        .enumerate()
-        .map(|(i, &a)| {
-            let k = i / q;
-            let r = i % q;
-            let rep = labels[if big { 0 } else { r } + if refl { 0 } else { q * k }];
-            let x = if big {
-                group.conjugate(if refl { a } else { labels[r] }, group.inverse(rep))
-            } else if refl {
-                labels[k * q]
-            } else {
-                0
-            };
-            (x, group.inverse(rep))
-        })
-        .collect()
-}
-
-/// Duality interchanges pointwise and convolution multiplication in each
-/// rotation block. The two channel bases use opposite normalizations.
-fn matrix(n: u32, q: u32, big: bool, refl: bool, inverse: bool) -> String {
-    let scale = Rational::new_i64(1, if big != inverse { i64::from(q) } else { 1 }).unwrap();
-    let zero = value(&Cyclotomic::zero(n));
-    let roots = (0..q)
-        .map(|i| value(&Cyclotomic::root(n, i64::from(i * (n / q))).scale(&scale)))
-        .collect::<Vec<_>>();
-    array((0..2 * q).flat_map(|a| {
-        (0..2 * q).map({
-            let roots = &roots;
-            let zero = &zero;
-            move |x| {
-                if a / q != x / q {
-                    return zero.clone();
-                }
-                let e = (a % q) * (x % q) % q;
-                let neg = (big && !(refl && a >= q)) != inverse;
-                roots[if neg { (q - e) % q } else { e } as usize].clone()
-            }
-        })
-    }))
-}
-
 fn fourier(
     source: &mut String,
     group: &FinGroup,
-    n: u32,
-    labels: &[u32],
+    split: &Splitting,
     from: (usize, &VerifiedLagrangian),
     to: (usize, &VerifiedLagrangian),
 ) -> Option<()> {
-    let size = group.order;
-    let q = size / 2;
+    let size = group.order as usize;
+    let n = split.n;
     let (a, src) = from;
     let (b, dst) = to;
     let (h, psi) = src.subgroup_witness.as_ref()?;
     let (k, theta) = dst.subgroup_witness.as_ref()?;
-    if !psi.is_trivial() || !theta.is_trivial() {
-        return None;
-    }
-    let big = h.contains(&labels[1]);
-    let refl = h.contains(&labels[q as usize]);
-    if h.len() != (if big { q as usize } else { 1 }) * (if refl { 2 } else { 1 })
-        || k.len() != (if big { 1 } else { q as usize }) * (if refl { 2 } else { 1 })
-        || k.contains(&labels[q as usize]) != refl
-    {
-        return None;
-    }
-    emit_basis(
-        source,
-        "src",
-        a,
-        group,
-        h,
-        &split_basis(group, labels, big, refl),
-    )?;
-    emit_basis(
-        source,
-        "dst",
-        b,
-        group,
-        k,
-        &split_basis(group, labels, !big, refl),
-    )?;
-    for (name, inverse) in [("matrix", false), ("backward", true)] {
+    let partial::Intertwiner {
+        level,
+        forward,
+        backward,
+    } = partial::intertwiner(group, split, (h, psi), (k, theta))?;
+    emit_basis(source, "src", a, group, h, &basis(group, h))?;
+    emit_basis(source, "dst", b, group, k, &basis(group, k))?;
+    source.push_str("namespace Level\n");
+    complex_root(source, n * level);
+    source.push_str("end Level\n");
+    for (name, matrix) in [("matrix", forward), ("backward", backward)] {
         writeln!(
             source,
             "def {name} (i j : Fin {size}) := ({} : Array Value)[i.val * {size} + j.val]!",
-            matrix(n, q, big, refl, inverse)
+            array(matrix.iter().flatten().map(value))
         )
         .unwrap();
     }
-    for (id, den) in [(a, psi.den), (b, theta.den)] {
+    for (name, i, den) in [("source", a, psi.den), ("target", b, theta.den)] {
         writeln!(
             source,
-            r#"theorem trivial{id} : ∀ x y, Induced{id}.data.ω x y = 1 := by
-  have h : ∀ x y, Induced{id}.f x y = 0 := by decide +kernel
+            r#"def {name}Phase (x y : Label) := Induced{i}.f x y * {level} / {den}
+theorem {name}Cocycle : ∀ x y : Induced{i}.data.H,
+    Induced{i}.data.ω x y = BoundaryData.root ({n} * {level}) ^ {name}Phase x y := by
+  have h : ∀ x y, Induced{i}.f x y * {level} % {den} = 0 := by decide +kernel
   intro x y
-  change BoundaryData.root ({n}*{den}) ^ Induced{id}.f x.val y.val = 1
-  rw [h,pow_zero]"#
+  exact BoundaryData.level {n} {den} {level} (by decide) (by decide) (by decide) (h x.val y.val)"#
         )
         .unwrap();
     }
     writeln!(
         source,
-        r#"theorem verified : src.Verified dst chart labelEquiv phi {step} matrix backward := by
+        r#"theorem verified : src.Verified dst table {level} labelEquiv Level.phi sourcePhase
+    targetPhase matrix backward := by
   constructor <;> decide +kernel
 theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
-    lift.functor.mapMon.obj (Mon.mk Induced{a}.data.A.X)) :=
-  verified.transport relation (by decide +kernel) phaseRoot trivial{a} trivial{b}"#,
-        step = n / q
+    step.functor.mapMon.obj (Mon.mk Induced{a}.data.A.X)) :=
+  verified.transport (by decide +kernel) tableValid (by decide) sourceCocycle targetCocycle
+    Level.relation"#
     )
     .unwrap();
     Some(())
@@ -238,7 +176,7 @@ theorem matched : src.Matched dst chart := by
     Induced{a}.f Induced{b}.f (by intros; rfl) (by intros; rfl)
   all_goals decide +kernel
 theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
-    (Relabel.functor chart).mapMon.obj (Mon.mk Induced{a}.data.A.X)) := ⟨matched.transport⟩"#
+    step.functor.mapMon.obj (Mon.mk Induced{a}.data.A.X)) := ⟨matched.transport⟩"#
     )
     .unwrap();
     Some(())
@@ -247,16 +185,30 @@ theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
 /// Find a diagonal gauge by adjoining a generator of H and propagating
 /// ρ(xy) = ρ(x) ρ(y) ψ(x,y) ω(x,y) / θ(x,y) on the subgroup it generates.
 /// The period includes the exponent of G, to allow roots of the original
-/// scalar group. The actual intertwining equations are checked in Lean.
-fn gauge(
+/// scalar group. The actual intertwining equations are checked in Lean. `visit` sees every
+/// solution until it returns `true`, which is also what the search then returns.
+pub(super) fn gauges(
+    group: &FinGroup,
+    h: &[u32],
+    period: u64,
+    delta: &[u64],
+    visit: &mut impl FnMut(&[u64]) -> bool,
+) -> bool {
+    let mut rho = vec![period; group.order as usize];
+    rho[0] = 0;
+    extend(group, h, period, delta, rho, visit)
+}
+
+fn extend(
     group: &FinGroup,
     h: &[u32],
     period: u64,
     delta: &[u64],
     rho: Vec<u64>,
-) -> Option<Vec<u64>> {
+    visit: &mut impl FnMut(&[u64]) -> bool,
+) -> bool {
     let Some(&x) = h.iter().find(|&&x| rho[x as usize] == period) else {
-        return Some(rho);
+        return visit(&rho);
     };
     // ρ(x)^ord(x) is fixed by δ on the cyclic subgroup. Enumerate at
     // most ord(x) roots even when the supplied denominator is large.
@@ -269,7 +221,7 @@ fn gauge(
         y = group.multiply(y, x);
     }
     if !period.is_multiple_of(order) || !rhs.is_multiple_of(order) {
-        return None;
+        return false;
     }
     'candidate: for j in 0..order {
         let e = rhs / order + j * (period / order);
@@ -292,11 +244,11 @@ fn gauge(
                 }
             }
         }
-        if let Some(solution) = gauge(group, h, period, delta, next) {
-            return Some(solution);
+        if extend(group, h, period, delta, next, visit) {
+            return true;
         }
     }
-    None
+    false
 }
 
 fn twist(
@@ -340,9 +292,12 @@ fn twist(
             delta[x as usize * size + y as usize] = (f + t + period - g) % period;
         }
     }
-    let mut rho = vec![period; size];
-    rho[0] = 0;
-    let rho = gauge(group, h, period, &delta, rho)?;
+    let mut solution = None;
+    gauges(group, h, period, &delta, &mut |rho| {
+        solution = Some(rho.to_vec());
+        true
+    });
+    let rho = solution?;
     let cells = basis(group, h);
     let diagonal = cells
         .iter()
@@ -365,7 +320,7 @@ theorem weighted : src.Weighted dst lift (fun i => BoundaryData.root {period} ^ 
   · intro x y; exact scale_root ({n}*{w}) {sw} (by decide) (by decide) (f x y)
   all_goals decide +kernel
 theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
-    lift.functor.mapMon.obj (Mon.mk Induced{a}.data.A.X)) := ⟨weighted.transport⟩"#,
+    step.functor.mapMon.obj (Mon.mk Induced{a}.data.A.X)) := ⟨weighted.transport⟩"#,
         su = v*w, sv = u*w, sw = u*v).unwrap();
     Some(())
 }
@@ -420,7 +375,7 @@ theorem columns : ∀ i, Induced{a}.v i = Induced{b}.v (image i) := by decide +k
             .unwrap();
             let ok = match self.change {
                 Change::Relabel(f) => automorphism(&mut extra, group, f, category.n, from, to),
-                Change::Fourier(labels) => fourier(&mut extra, group, category.n, labels, from, to),
+                Change::Fourier(split) => fourier(&mut extra, group, split, from, to),
                 Change::Twist(omega) => twist(&mut extra, group, omega, category.n, from, to),
             };
             if ok.is_none() {

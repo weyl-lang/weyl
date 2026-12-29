@@ -1010,7 +1010,8 @@ impl CoreModule {
 
     /// Whether the program declares core items of its own, beyond [`SURFACE_THEORY`].
     pub fn has_declared_items(&self) -> bool {
-        !self.global_transforms.is_empty()
+        !self.global_rules.is_empty()
+            || !self.global_transforms.is_empty()
             || !self.global_derives.is_empty()
             || !self.global_realizations.is_empty()
             || self.theories.keys().any(|name| name != SURFACE_THEORY)

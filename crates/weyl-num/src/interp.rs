@@ -159,6 +159,27 @@ impl UPoly {
         )
     }
 
+    pub fn sub(&self, rhs: &Self) -> Self {
+        let n = self.0.len().max(rhs.0.len());
+        let zero = Rational::zero();
+        Self::new(
+            (0..n)
+                .map(|i| self.0.get(i).unwrap_or(&zero) - rhs.0.get(i).unwrap_or(&zero))
+                .collect(),
+        )
+    }
+
+    pub fn derivative(&self) -> Self {
+        Self::new(
+            self.0
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(i, c)| c * &Rational::from_i64(i as i64))
+                .collect(),
+        )
+    }
+
     pub fn scale(&self, c: &Rational) -> Self {
         Self::new(self.0.iter().map(|a| a * c).collect())
     }

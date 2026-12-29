@@ -96,6 +96,17 @@ fn rational(number: &ast::Number) -> Option<Rational> {
     Rational::new_i64(sign * numerator, denominator).ok()
 }
 
+/// A written number as the rational it denotes: `1/5`, `0.2`.
+fn exact_number(written: &str) -> Option<Rational> {
+    if let Ok(value) = written.parse() {
+        return Some(value);
+    }
+    let (whole, fraction) = written.split_once('.')?;
+    let digits: Rational = format!("{whole}{fraction}").parse().ok()?;
+    let denominator: Rational = format!("1{}", "0".repeat(fraction.len())).parse().ok()?;
+    Some(&digits / &denominator)
+}
+
 fn group_factors(group: &ast::GroupExpr) -> Vec<SmolStr> {
     group
         .factors
@@ -711,6 +722,35 @@ impl Elaborator {
                 }
                 (Kind::Real, GivenIdentity::Dataset { file, columns })
             }
+            Given::ModelOmission {
+                description,
+                scale,
+                targets,
+            } => {
+                let written = scale.as_deref().map(ast::normalize_vulgar_fraction);
+                let scale = written
+                    .and_then(exact_number)
+                    .filter(|s| *s > Rational::zero());
+                if let (Some(written), None) = (written, &scale) {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0101,
+                            format!(
+                                "model assumption `{name}` has non-positive or invalid scale `{written}`"
+                            ),
+                        )
+                        .with_primary_label(span, "expected positive scale"),
+                    );
+                }
+                (
+                    Kind::Real,
+                    GivenIdentity::ModelOmission {
+                        description,
+                        scale,
+                        targets,
+                    },
+                )
+            }
             Given::FusionCategory { theory, f_symbols } => {
                 let group = theory.group.as_ref().map(ast::GroupExpr::spelled);
                 let category = FusionCatRef::from_spelling(&theory.name, group.as_deref());
@@ -799,15 +839,21 @@ impl Elaborator {
                 GivenIdentity::Symmetry(strict::symmetry_group(&name, inversion, time_reversal)),
             ),
             Given::SpinRotations(fields) => {
-                if let [up, down] = &fields[..] {
-                    self.spin_rotations
-                        .push((name.clone(), up.clone(), down.clone()));
+                if !fields.is_empty()
+                    && fields.len().is_multiple_of(2)
+                    && fields
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == fields.len()
+                {
+                    self.spin_rotations.push((name.clone(), fields.clone()));
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error(
                             DiagCode::E0520,
                             format!(
-                                "`{name}`: spin rotations act on exactly two fields, an up and a down"
+                                "`{name}`: spin rotations act on one or more disjoint pairs of up and down fields"
                             ),
                         )
                         .with_primary_label(span, "not a doublet")

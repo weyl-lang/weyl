@@ -69,16 +69,27 @@ pub fn modular_relations_everywhere() -> Theorem {
     }
 }
 
-/// L2, first half. Theorem V.5 of
-/// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
-pub fn ssb_boundary() -> Theorem {
-    let a = || Term::boundary("H");
+/// The four consistency conditions of a gapped boundary: idempotent, absorbing the
+/// vacuum, and invariant under `S` and `T`.
+fn boundary_claims(a: impl Fn() -> Term) -> Vec<Claim> {
     let claim = |name: &str, lhs: Term, rhs: Term| Claim {
         name: name.to_string(),
         elements: Vec::new(),
         hypotheses: Vec::new(),
         conclusion: Prop::Eq(lhs, rhs),
     };
+    vec![
+        claim("idempotent", a().times(a()), a()),
+        claim("vacuum", a().times(Term::Vacuum), Term::Vacuum),
+        claim("s_invariant", a().s(), a()),
+        claim("t_invariant", a().t(), a()),
+    ]
+}
+
+/// L2, first half. Theorem V.5 of
+/// Li–Yang–Dong, Phys. Rev. B 113, 035150 (2026) (arXiv:2504.19512).
+pub fn ssb_boundary() -> Theorem {
+    let a = || Term::boundary("H");
     Theorem {
         name: "ssb_boundary".to_string(),
         params: vec![
@@ -88,12 +99,7 @@ pub fn ssb_boundary() -> Theorem {
                 kind: Kind::SubgroupOf("G".to_string()),
             },
         ],
-        claims: vec![
-            claim("idempotent", a().times(a()), a()),
-            claim("vacuum", a().times(Term::Vacuum), Term::Vacuum),
-            claim("s_invariant", a().s(), a()),
-            claim("t_invariant", a().t(), a()),
-        ],
+        claims: boundary_claims(a),
         proof: ProofSource::Auto { minutes: 120 },
         falsify: names(&["S₃", "D₄", "Q₈", "A₄"]),
     }
@@ -117,12 +123,6 @@ pub fn twisted_boundary() -> Theorem {
             h: var("h₂"),
         }))
     };
-    let claim = |name: &str, lhs: Term, rhs: Term| Claim {
-        name: name.to_string(),
-        elements: Vec::new(),
-        hypotheses: Vec::new(),
-        conclusion: Prop::Eq(lhs, rhs),
-    };
     Theorem {
         name: "twisted_boundary".to_string(),
         params: vec![
@@ -136,12 +136,7 @@ pub fn twisted_boundary() -> Theorem {
                 kind: Kind::Cocycle("H".to_string()),
             },
         ],
-        claims: vec![
-            claim("idempotent", a().times(a()), a()),
-            claim("vacuum", a().times(Term::Vacuum), Term::Vacuum),
-            claim("s_invariant", a().s(), a()),
-            claim("t_invariant", a().t(), a()),
-        ],
+        claims: boundary_claims(a),
         proof: ProofSource::Auto { minutes: 120 },
         falsify: names(&["ℤ₂×ℤ₂", "D₄", "A₄", "ℤ₃×ℤ₃"]),
     }

@@ -8,19 +8,19 @@ use crate::token::TokenKind;
 
 pub static UNITS: &[Production] = &[Production {
     kind: SyntaxKind::UnitList,
-    form: "ℏ = 1 | ℏ = k_B = 1 | U = 1, ω = 1",
+    form: "ℏ = 1 | ℏ = k_B = 1 | U = 1, ω = 1 | U = 1 eV | J = 1 meV",
     parse: unit_list,
 }];
 
 pub static EXPAND: &[Production] = &[
     Production {
         kind: SyntaxKind::Expansion,
-        form: "H_eff ≔ pCUT|SW of H around H₀ [to O(x¹⁵) [at κ₁ = 1/100]] [[,] to total order 4 in (t, δ) [otherwise]] [in the sector Low | in the sector where every conserved A, B equals +1]",
+        form: "H_eff ≔ pCUT|SW of H around H₀ [to O(x¹⁵) [at κ₁ = 1/100]] [[,] to total order 4 in (t, δ) [otherwise]] [in the sector Low | in the sector where every conserved A, B equals +1] [starting at order N]",
         parse: expansion_by_prefix,
     },
     Production {
         kind: SyntaxKind::Expansion,
-        form: "H_eff ≔ H around H₀ [to O(t⁵)] [in sector Low] by pCUT|SW",
+        form: "H_eff ≔ H around H₀ [to O(t⁵)] [in sector Low] [starting at order N] by pCUT|SW",
         parse: expansion_by_suffix,
     },
 ];
@@ -33,7 +33,7 @@ pub static ESTIMATE: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::Inference,
-        form: "(J, h) from Δ [through [total] order N] with gap of D [at g = 1/2] [using J estimated with E of K [through [total] order M], …] [within 2σ] by least squares",
+        form: "(J, h) from Δ [through [total] order N] [plus offset] with gap of D [at g = 1/2] [using J estimated with E of K [through [total] order M], …] [within 2σ] by least squares [backend python_gls seed S samples M]",
         parse: inference,
     },
 ];
@@ -61,7 +61,7 @@ pub static COMPARE: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::ModelComparison,
-        form: "Δ [through [total] order N] against Δ' [through [total] order M] with gap of D [at h = 1] [using J estimated with E of K [through [total] order M], …] [within 2σ]",
+        form: "Δ [through [total] order N] (against Δ' [through [total] order M])+ with gap of D [at h = 1] [using J estimated with E of K [through [total] order M], …] [within 2σ]",
         parse: model_comparison,
     },
     Production {
@@ -144,7 +144,7 @@ pub static DEFINE: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::Definition,
-        form: "A_v [, O] ≔ EXPR [for v ∈ vertices(Λ)]",
+        form: "A_v [, O] ≔ EXPR [for v ∈ vertices(Λ)] | S ≔ static_structure_factor(O₁_eff, …, Oₙ_eff, H_eff, p, m)",
         parse: definition,
     },
 ];
@@ -318,7 +318,19 @@ pub(crate) fn point(p: &mut Phrase<'_, '_>) -> bool {
 }
 
 fn unit_list(p: &mut Phrase<'_, '_>) -> bool {
-    comma_list(p, assignment)
+    comma_list(p, |p| {
+        p.node(SyntaxKind::Assignment, |p| {
+            if !(p.variable() && p.eat(TokenKind::Eq)) {
+                return false;
+            }
+            while p.attempt(|p| p.variable() && p.eat(TokenKind::Eq)) {}
+            if !p.value() {
+                return false;
+            }
+            p.optional(|p| p.node(SyntaxKind::Unit, crate::given::unit_expr));
+            true
+        })
+    })
 }
 
 /// A power attached to its base: `¹⁵`, `⁻³`, `^15`, `^-3`.
@@ -413,6 +425,11 @@ fn expand_clauses(p: &mut Phrase<'_, '_>) -> bool {
             sector = true;
             continue;
         }
+        p.optional(|p| {
+            p.node(SyntaxKind::ThroughClause, |p| {
+                p.words(&["starting", "at", "order"]) && p.integer()
+            })
+        });
         return true;
     }
 }
@@ -615,7 +632,16 @@ fn data_comparison(p: &mut Phrase<'_, '_>) -> bool {
 
 fn model_comparison(p: &mut Phrase<'_, '_>) -> bool {
     truncated(p)
-        && p.node(SyntaxKind::Rival, |p| p.word("against") && truncated(p))
+        && {
+            let rival = |p: &mut Phrase<'_, '_>| {
+                p.node(SyntaxKind::Rival, |p| p.word("against") && truncated(p))
+            };
+            if !rival(p) {
+                return false;
+            }
+            while p.attempt(rival) {}
+            true
+        }
         && p.word("with")
         && tested_reference(p)
 }
@@ -623,10 +649,27 @@ fn model_comparison(p: &mut Phrase<'_, '_>) -> bool {
 fn inference(p: &mut Phrase<'_, '_>) -> bool {
     target_list(p)
         && p.word("from")
-        && compared(p)
+        && truncated(p)
+        && {
+            p.optional(|p| p.words(&["plus", "offset"]));
+            true
+        }
+        && p.word("with")
         && tested_reference(p)
         && p.word("by")
-        && p.node(SyntaxKind::Method, |p| p.words(&["least", "squares"]))
+        && p.node(SyntaxKind::Method, |p| {
+            p.words(&["least", "squares"]) && {
+                p.optional(|p| {
+                    p.word("backend")
+                        && p.name()
+                        && p.word("seed")
+                        && p.integer()
+                        && p.word("samples")
+                        && p.integer()
+                });
+                true
+            }
+        })
 }
 
 fn method_comparison(p: &mut Phrase<'_, '_>) -> bool {
@@ -1631,6 +1674,7 @@ mod tests {
             point,
             tolerance,
             rival,
+            extra: _,
             estimated,
         } = data.reference
         else {

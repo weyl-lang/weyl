@@ -68,6 +68,19 @@ pub fn analyze(module: &HirModule) -> ExactProgram {
     analyze_module(module, module)
 }
 
+/// Resolve implicit quantifiers identically in the compiler and MCP proof sessions.
+pub(crate) fn theorem_parameter(module: &HirModule, name: &str) -> Kind {
+    for (item, _) in module.statements() {
+        if let Item::Given(given) = item
+            && let GivenIdentity::Subgroup { of } = &given.identity
+            && given.names.iter().any(|n| n == name)
+        {
+            return Kind::SubgroupOf(of.to_string());
+        }
+    }
+    Kind::FiniteGroup
+}
+
 /// The exact-layer statements of `declared`, with the model families `module`, the
 /// elaborated program, found in it.
 pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactProgram {
@@ -202,16 +215,9 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
                 if out.gauge.theorems.iter().any(|t| t.span == span) {
                     continue;
                 }
-                let subgroups = &out.subgroups;
-                let lowered =
-                    lower::theorem(
-                        decl,
-                        &format!("theorem_{theorem_count}"),
-                        |name| match subgroups.iter().find(|(s, _)| s == name) {
-                            Some((_, of)) => Kind::SubgroupOf(of.clone()),
-                            None => Kind::FiniteGroup,
-                        },
-                    );
+                let lowered = lower::theorem(decl, &format!("theorem_{theorem_count}"), |name| {
+                    theorem_parameter(declared, name)
+                });
                 match lowered {
                     Ok(theorem) => {
                         let unknown_instance = theorem

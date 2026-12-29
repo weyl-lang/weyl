@@ -258,6 +258,16 @@ pub enum QueryResponse {
 /// Structured telemetry record (`weyl.telemetry`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TelemetryRecord {
+    /// Stable within the source's derivation graph. Used internally when
+    /// replaying obligations, even when several nodes have the same pass.
+    #[serde(skip)]
+    pub graph_node: Option<u32>,
+    /// Comparison order inferred from the expansion at this attempt, before any retry.
+    #[serde(skip)]
+    pub inferred_order: Option<u32>,
+    /// Requested expansion orders and slices at this attempt, excluding resource limits.
+    #[serde(skip)]
+    pub expansion_scope: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub obligations: Vec<CompilerObligation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -283,6 +293,9 @@ impl TelemetryRecord {
         wall_ms: u64,
     ) -> Self {
         Self {
+            graph_node: None,
+            inferred_order: None,
+            expansion_scope: None,
             schema: TELEMETRY_SCHEMA.to_string(),
             obligations: vec![],
             remarks: vec![],

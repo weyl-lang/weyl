@@ -25,9 +25,12 @@ pub mod jlimit;
 pub mod kir;
 pub mod pade;
 pub mod pcut;
+pub mod quantum_double;
 pub mod slice;
+pub mod spin_manifold;
 pub mod sw;
 pub mod sw_lattice;
+pub mod sw_model;
 pub mod sw_particle;
 
 use std::path::Path;

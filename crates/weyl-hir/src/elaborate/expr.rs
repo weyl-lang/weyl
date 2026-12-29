@@ -1,8 +1,25 @@
 use super::*;
 
+fn coefficient_known(trunc: &weyl_types::Trunc, vars: &[SmolStr], powers: &[u32]) -> bool {
+    if powers.len() != vars.len() || vars.len() != trunc.vars.len() {
+        return false;
+    }
+    let mut mono = weyl_types::ExponentVector::zero(vars.len());
+    for (var, &power) in vars.iter().zip(powers) {
+        let Some(i) = trunc.vars.index_of(var) else {
+            return false;
+        };
+        mono.0[i] = power;
+    }
+    !trunc.contains(&mono)
+}
+
 impl Elaborator {
     pub(super) fn elaborate_expr(&mut self, node: &SyntaxNode) -> ExprId {
         let span = node.span(self.file);
+        if let Some(expr) = self.native.plan.expressions.get(&span).cloned() {
+            return self.elaborate_native(&expr, span);
+        }
         match node.kind() {
             SyntaxKind::CombinatorExpr => self.elaborate_model_morphism(node),
             SyntaxKind::NumberLit => {
@@ -74,21 +91,7 @@ impl Elaborator {
                 if !is_neg {
                     return operand;
                 }
-                let id = self.alloc_expr(Expr::Neg(operand), span);
-                if let Some(op_ty) = self.module.types.get_expr(operand).cloned() {
-                    let scaled = if op_ty.ty.is_op() {
-                        synth_scale(
-                            &mut self.module.interner,
-                            ScalarClass::Real,
-                            &ValueInfo::exact_nonzero(),
-                            &op_ty,
-                        )
-                    } else {
-                        op_ty
-                    };
-                    self.module.types.set_expr(id, scaled);
-                }
-                id
+                self.checked_neg(operand, span)
             }
             SyntaxKind::BinaryExpr => {
                 let sig = node.significant_children();
@@ -106,21 +109,8 @@ impl Elaborator {
                 let rhs_ty = self.module.types.get_expr(rhs).cloned();
 
                 match op_tok.kind() {
-                    TokenKind::Plus => {
-                        let id = self.alloc_expr(Expr::Add(lhs, rhs), span);
-                        if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let res = self.combine_add((lhs, &lt), (rhs, &rt), span);
-                            self.module.types.set_expr(id, res);
-                        }
-                        id
-                    }
-                    TokenKind::Minus => {
-                        let id = self.alloc_expr(Expr::Sub(lhs, rhs), span);
-                        if let (Some(lt), Some(rt)) = (lhs_ty, rhs_ty) {
-                            let res = self.combine_add((lhs, &lt), (rhs, &rt), span);
-                            self.module.types.set_expr(id, res);
-                        }
-                        id
+                    TokenKind::Plus | TokenKind::Minus => {
+                        self.checked_add(lhs, rhs, op_tok.kind() == TokenKind::Minus, span)
                     }
                     TokenKind::Slash => {
                         let id = self.alloc_expr(Expr::Div(lhs, rhs), span);
@@ -512,58 +502,7 @@ impl Elaborator {
             let site_expr = subs
                 .first()
                 .map_or_else(|| SiteExpr::Var("l".into()), |entries| site_of(entries));
-            self.note_index_use(&site_expr);
-            // On a ring of known period a site has one representative (`σʸ_5` is `σʸ_1`
-            // on four sites), so grades, charges and normal forms agree on coincidences.
-            let site_expr = match self.sites_wrap().period(&base) {
-                Some(period) => reduce_ring_site(site_expr, period),
-                None => site_expr,
-            };
-            let (offset, label) = site_expr_to_cell_site(&site_expr);
-            let grade_label = self.qubit_site_label(&base, &label);
-
-            let id = self.alloc_expr(
-                Expr::Gen {
-                    generator: SmolStr::new(&base),
-                    comp: CompIdx::Pauli(axis),
-                    site: site_expr,
-                },
-                span,
-            );
-            // T-Gen: the charge is the local syndrome against the registered stabilizers.
-            let region = self.gen_region(&label);
-            let charge = self.gen_charge(
-                axis,
-                offset,
-                grade_label.as_ref().unwrap_or(&label),
-                region,
-                span,
-            );
-            let mut typed = synth_gen(
-                &mut self.module.interner,
-                AlgId(0),
-                axis,
-                offset,
-                label,
-                region,
-                charge,
-            );
-            if let Some(grade_label) = grade_label
-                && let Some(op_id) = typed.ty.as_op()
-            {
-                let mut op = self.module.interner.get_op(op_id).clone();
-                op.reps.pauli = weyl_types::GradeSet::Single(weyl_types::PauliGrade::single(
-                    offset,
-                    grade_label,
-                    axis,
-                ));
-                typed.ty = Ty::op(self.module.interner.intern_op(op));
-            }
-            let typed = match self.component_strict(&base) {
-                Some(strict) => self.with_strict(&typed, |_| strict),
-                None => typed,
-            };
-            self.module.types.set_expr(id, typed);
+            let id = self.checked_pauli(base, axis, site_expr, span);
             let id = if has_dagger {
                 self.wrap_adjoint(id, span)
             } else {
@@ -964,11 +903,49 @@ impl Elaborator {
         // it the coefficient is part of the remainder.
         let below = |trunc: &weyl_types::Trunc| match args.last().map(|id| &self.module.exprs[*id])
         {
+            _ if matches!(name.as_str(), "spin_manifold" | "spin_wave_dispersion") => false,
+            _ if matches!(
+                name.as_str(),
+                "spin_dimension" | "spin_invariant_dimension" | "spin_multiplicity"
+            ) =>
+            {
+                true
+            }
+            _ if crate::hir::is_triplet_coefficient(&name)
+                || crate::hir::is_projected_coefficient(&name)
+                || crate::hir::spin_block_indices(&name).is_some() =>
+            {
+                // The model fixes the argument order, even for a projected
+                // manifold. Truncation ideals store their variables sorted.
+                let Some(model) = args
+                    .first()
+                    .and_then(|id| self.reads_expansion(*id))
+                    .and_then(|exp| self.module.operator_model(&exp))
+                else {
+                    return false;
+                };
+                let vars = model.vars();
+                let first_power = if crate::hir::is_projected_coefficient(&name) {
+                    args.len().saturating_sub(vars.len()).max(1)
+                } else {
+                    1 + crate::hir::spin_block_indices(&name).unwrap_or(0)
+                };
+                let powers = args
+                    .iter()
+                    .skip(first_power)
+                    .map(|id| match self.module.exprs[*id] {
+                        Expr::Number(n) => u32::try_from(n).ok(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>();
+                powers.is_some_and(|p| coefficient_known(trunc, &vars, &p))
+            }
             Some(Expr::Number(n))
                 if crate::hir::is_spin_coefficient(&name) && *n >= 0 && trunc.vars.len() == 1 =>
             {
-                let order = weyl_types::ExponentVector([*n as u32].into_iter().collect());
-                !trunc.contains(&order)
+                u32::try_from(*n).is_ok_and(|order| {
+                    !trunc.contains(&weyl_types::ExponentVector::from_slice(&[order]))
+                })
             }
             _ => false,
         };
@@ -977,7 +954,7 @@ impl Elaborator {
             .filter_map(|id| self.module.types.get_expr(*id))
             .map(|arg| {
                 let mut err = arg.err.clone();
-                if below(&err.trunc) {
+                if !err.trunc.is_exact() && below(&err.trunc) {
                     err.trunc = weyl_types::Trunc::exact();
                 }
                 err
@@ -1059,7 +1036,25 @@ impl Elaborator {
                 .with_primary_label(span, "invalid arity"),
             );
         }
-        let typed = if declared {
+        let typed = if name == "spin_manifold" {
+            args.first()
+                .and_then(|a| self.module.types.get_expr(*a))
+                .and_then(|t| t.ty.op_in(&self.module.interner))
+                .cloned()
+                .map(|mut op| {
+                    op.frame = weyl_types::OpFrame::Projected {
+                        base: Box::new(op.frame),
+                        sector: args
+                            .iter()
+                            .skip(1)
+                            .map(|&a| crate::hir::format_expr(a, &self.module))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                            .into(),
+                    };
+                    Typed::new(Ty::op(self.module.interner.intern_op(op)), arg_err.clone())
+                })
+        } else if declared {
             self.module
                 .types
                 .named_types
@@ -1144,64 +1139,7 @@ impl Elaborator {
         let mut acc = self.elaborate_factor(&mut factors);
         while !factors.is_empty() {
             let rhs = self.elaborate_factor(&mut factors);
-            let lhs_ty = self.module.types.get_expr(acc).cloned();
-            let rhs_ty = self.module.types.get_expr(rhs).cloned();
-
-            match (&lhs_ty, &rhs_ty) {
-                (Some(lt), Some(rt))
-                    if matches!(lt.ty, Ty::Scalar(_)) && rt.ty.is_op()
-                        || lt.ty.is_op() && matches!(rt.ty, Ty::Scalar(_)) =>
-                {
-                    let (scalar, st, op, ot) = if lt.ty.is_op() {
-                        (rhs, rt, acc, lt)
-                    } else {
-                        (acc, lt, rhs, rt)
-                    };
-                    let scalar_expr = expr_to_scalar(
-                        &self.module.exprs[scalar],
-                        scalar,
-                        matches!(st.ty, Ty::Scalar(ScalarTy::Complex)),
-                    );
-                    let id = self.alloc_expr(Expr::Scale(scalar_expr, op), span);
-                    let scaled = self.scale_op(
-                        scalar,
-                        st,
-                        self.expr_valuation(scalar, st),
-                        ot,
-                        self.expr_valuation(op, ot),
-                        span,
-                    );
-                    self.module.types.set_expr(id, scaled);
-                    acc = id;
-                }
-                (Some(lt), Some(rt)) => {
-                    // `a† a` is Hermitian for every operator `a`.
-                    let adjoint_pair = matches!(
-                        &self.module.exprs[acc],
-                        Expr::Adjoint(inner) if self.module.exprs[*inner] == self.module.exprs[rhs]
-                    );
-                    let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
-                    let mut combined = self.combine_mul_with_val(
-                        lt,
-                        self.expr_valuation(acc, lt),
-                        rt,
-                        self.expr_valuation(rhs, rt),
-                        span,
-                    );
-                    if adjoint_pair && let Some(op_id) = combined.ty.as_op() {
-                        let mut op = self.module.interner.get_op(op_id).clone();
-                        op.herm = weyl_types::Herm::Herm;
-                        let herm_id = self.module.interner.intern_op(op);
-                        combined = Typed::new(Ty::op(herm_id), combined.err.clone());
-                    }
-                    self.module.types.set_expr(id, combined);
-                    acc = id;
-                }
-                _ => {
-                    let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
-                    acc = id;
-                }
-            }
+            acc = self.checked_product(acc, rhs, span);
         }
         acc
     }
@@ -1279,51 +1217,11 @@ impl Elaborator {
         let mut domain = None;
         let mut body_node: Option<SyntaxNode> = None;
 
-        let prev_bound_len = self.bound_indices.len();
-        let prev_big_op_len = self.big_op_binders.len();
         for child in node.children() {
             if child.kind() == SyntaxKind::SubscriptArg {
                 let (b, d) = big_op_binder(&term::script(&child));
                 binder = b;
                 domain = d;
-                // Both endpoints of a bond binder are bound indices.
-                let partner = match &domain {
-                    Some(DomainExpr::Bonds { partner }) => Some(partner.clone()),
-                    _ => None,
-                };
-                for bound in std::iter::once(&binder).chain(partner.as_ref()) {
-                    if let Some(sym) = self.module.symbols.get(bound)
-                        && let Item::Given(g) = &self.module.items[sym.item]
-                        && matches!(
-                            g.identity,
-                            GivenIdentity::Physical { .. }
-                                | GivenIdentity::PositiveInteger
-                                | GivenIdentity::Integer
-                                | GivenIdentity::RealNumber
-                                | GivenIdentity::SmallParameter(_)
-                        )
-                    {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                DiagCode::E0210,
-                                format!("bound index `{bound}` shadows declared parameter `{bound}`"),
-                            )
-                            .with_primary_label(
-                                span,
-                                format!("index `{bound}` collides with declared scalar `{bound}`"),
-                            )
-                            .with_help(
-                                "use a fresh index variable that does not shadow a `given` parameter",
-                            ),
-                        );
-                    }
-                }
-                self.bound_indices.push(binder.clone());
-                self.big_op_binders.push(binder.clone());
-                if let Some(DomainExpr::Bonds { partner }) = &domain {
-                    self.bound_indices.push(partner.clone());
-                    self.big_op_binders.push(partner.clone());
-                }
             } else {
                 body_node = Some(child);
             }
@@ -1337,15 +1235,231 @@ impl Elaborator {
                 .unwrap_or_else(|| DomainExpr::Named(binder.clone()))
         });
 
+        self.checked_big_op(is_prod, binder, domain, span, |this| {
+            body_node
+                .as_ref()
+                .map(|n| this.elaborate_expr(n))
+                .unwrap_or_else(|| this.alloc_expr(Expr::Number(0), span))
+        })
+    }
+
+    pub(super) fn checked_neg(&mut self, operand: ExprId, span: Span) -> ExprId {
+        let id = self.alloc_expr(Expr::Neg(operand), span);
+        if let Some(op_ty) = self.module.types.get_expr(operand).cloned() {
+            let scaled = if op_ty.ty.is_op() {
+                synth_scale(
+                    &mut self.module.interner,
+                    ScalarClass::Real,
+                    &ValueInfo::exact_nonzero(),
+                    &op_ty,
+                )
+            } else {
+                op_ty
+            };
+            self.module.types.set_expr(id, scaled);
+        }
+        id
+    }
+
+    pub(super) fn checked_add(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        subtract: bool,
+        span: Span,
+    ) -> ExprId {
+        let id = self.alloc_expr(
+            if subtract {
+                Expr::Sub(lhs, rhs)
+            } else {
+                Expr::Add(lhs, rhs)
+            },
+            span,
+        );
+        if let (Some(lt), Some(rt)) = (
+            self.module.types.get_expr(lhs).cloned(),
+            self.module.types.get_expr(rhs).cloned(),
+        ) {
+            let res = self.combine_add((lhs, &lt), (rhs, &rt), span);
+            self.module.types.set_expr(id, res);
+        }
+        id
+    }
+
+    pub(super) fn checked_pauli(
+        &mut self,
+        base: String,
+        axis: PauliAxis,
+        site_expr: SiteExpr,
+        span: Span,
+    ) -> ExprId {
+        self.note_index_use(&site_expr);
+        // On a ring of known period a site has one representative (`σʸ_5` is `σʸ_1`
+        // on four sites), so grades, charges and normal forms agree on coincidences.
+        let site_expr = match self.sites_wrap().period(&base) {
+            Some(period) => reduce_ring_site(site_expr, period),
+            None => site_expr,
+        };
+        let (offset, label) = site_expr_to_cell_site(&site_expr);
+        let grade_label = self.qubit_site_label(&base, &label);
+
+        let id = self.alloc_expr(
+            Expr::Gen {
+                generator: SmolStr::new(&base),
+                comp: CompIdx::Pauli(axis),
+                site: site_expr,
+            },
+            span,
+        );
+        // T-Gen: the charge is the local syndrome against the registered stabilizers.
+        let region = self.gen_region(&label);
+        let charge = self.gen_charge(
+            axis,
+            offset,
+            grade_label.as_ref().unwrap_or(&label),
+            region,
+            span,
+        );
+        let mut typed = synth_gen(
+            &mut self.module.interner,
+            AlgId(0),
+            axis,
+            offset,
+            label,
+            region,
+            charge,
+        );
+        if let Some(grade_label) = grade_label
+            && let Some(op_id) = typed.ty.as_op()
+        {
+            let mut op = self.module.interner.get_op(op_id).clone();
+            op.reps.pauli = weyl_types::GradeSet::Single(weyl_types::PauliGrade::single(
+                offset,
+                grade_label,
+                axis,
+            ));
+            typed.ty = Ty::op(self.module.interner.intern_op(op));
+        }
+        let typed = match self.component_strict(&base) {
+            Some(strict) => self.with_strict(&typed, |_| strict),
+            None => typed,
+        };
+        self.module.types.set_expr(id, typed);
+        id
+    }
+
+    pub(super) fn checked_product(&mut self, acc: ExprId, rhs: ExprId, span: Span) -> ExprId {
+        let lhs_ty = self.module.types.get_expr(acc).cloned();
+        let rhs_ty = self.module.types.get_expr(rhs).cloned();
+
+        match (&lhs_ty, &rhs_ty) {
+            (Some(lt), Some(rt))
+                if matches!(lt.ty, Ty::Scalar(_)) && rt.ty.is_op()
+                    || lt.ty.is_op() && matches!(rt.ty, Ty::Scalar(_)) =>
+            {
+                let (scalar, st, op, ot) = if lt.ty.is_op() {
+                    (rhs, rt, acc, lt)
+                } else {
+                    (acc, lt, rhs, rt)
+                };
+                let scalar_expr = expr_to_scalar(
+                    &self.module.exprs[scalar],
+                    scalar,
+                    matches!(st.ty, Ty::Scalar(ScalarTy::Complex)),
+                );
+                let id = self.alloc_expr(Expr::Scale(scalar_expr, op), span);
+                let scaled = self.scale_op(
+                    scalar,
+                    st,
+                    self.expr_valuation(scalar, st),
+                    ot,
+                    self.expr_valuation(op, ot),
+                    span,
+                );
+                self.module.types.set_expr(id, scaled);
+                id
+            }
+            (Some(lt), Some(rt)) => {
+                // `a† a` is Hermitian for every operator `a`.
+                let adjoint_pair = matches!(
+                    &self.module.exprs[acc],
+                    Expr::Adjoint(inner) if self.module.exprs[*inner] == self.module.exprs[rhs]
+                );
+                let id = self.alloc_expr(Expr::Mul(acc, rhs), span);
+                let mut combined = self.combine_mul_with_val(
+                    lt,
+                    self.expr_valuation(acc, lt),
+                    rt,
+                    self.expr_valuation(rhs, rt),
+                    span,
+                );
+                if adjoint_pair && let Some(op_id) = combined.ty.as_op() {
+                    let mut op = self.module.interner.get_op(op_id).clone();
+                    op.herm = weyl_types::Herm::Herm;
+                    let herm_id = self.module.interner.intern_op(op);
+                    combined = Typed::new(Ty::op(herm_id), combined.err.clone());
+                }
+                self.module.types.set_expr(id, combined);
+                id
+            }
+            _ => self.alloc_expr(Expr::Mul(acc, rhs), span),
+        }
+    }
+
+    pub(super) fn checked_big_op(
+        &mut self,
+        is_prod: bool,
+        binder: SmolStr,
+        domain: DomainExpr,
+        span: Span,
+        body: impl FnOnce(&mut Self) -> ExprId,
+    ) -> ExprId {
+        let prev_bound_len = self.bound_indices.len();
+        let prev_big_op_len = self.big_op_binders.len();
+        // Both endpoints of a bond binder are bound indices.
+        let partner = match &domain {
+            DomainExpr::Bonds { partner } => Some(partner.clone()),
+            _ => None,
+        };
+        for bound in std::iter::once(&binder).chain(partner.as_ref()) {
+            if let Some(sym) = self.module.symbols.get(bound)
+                && let Item::Given(g) = &self.module.items[sym.item]
+                && matches!(
+                    g.identity,
+                    GivenIdentity::Physical { .. }
+                        | GivenIdentity::PositiveInteger
+                        | GivenIdentity::Integer
+                        | GivenIdentity::RealNumber
+                        | GivenIdentity::SmallParameter(_)
+                )
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0210,
+                        format!("bound index `{bound}` shadows declared parameter `{bound}`"),
+                    )
+                    .with_primary_label(
+                        span,
+                        format!("index `{bound}` collides with declared scalar `{bound}`"),
+                    )
+                    .with_help(
+                        "use a fresh index variable that does not shadow a `given` parameter",
+                    ),
+                );
+            }
+        }
+        self.bound_indices.push(binder.clone());
+        self.big_op_binders.push(binder.clone());
+        if let DomainExpr::Bonds { partner } = &domain {
+            self.bound_indices.push(partner.clone());
+            self.big_op_binders.push(partner.clone());
+        }
         let ctx = match &domain {
             DomainExpr::Cells(b) => self.geom.region_of(b),
             _ => None,
         };
         self.region_ctx.push(ctx);
-        let body_id = body_node
-            .as_ref()
-            .map(|n| self.elaborate_expr(n))
-            .unwrap_or_else(|| self.alloc_expr(Expr::Number(0), span));
+        let body_id = body(self);
         self.region_ctx.pop();
         self.bound_indices.truncate(prev_bound_len);
         self.big_op_binders.truncate(prev_big_op_len);
@@ -2018,5 +2132,18 @@ impl Elaborator {
             };
             Typed::new(ty, err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coefficient_powers_follow_the_model_even_for_an_asymmetric_ideal() {
+        let trunc = weyl_types::Trunc::box_trunc(&[("t", 5), ("g", 3)]);
+        let vars = ["t".into(), "g".into()];
+        assert!(!coefficient_known(&trunc, &vars, &[0, 3]));
+        assert!(coefficient_known(&trunc, &vars, &[3, 0]));
     }
 }

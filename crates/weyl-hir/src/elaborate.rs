@@ -30,6 +30,7 @@ use crate::hir::{
 
 mod action;
 mod claim;
+pub mod double;
 mod expr;
 mod fermi;
 mod given;
@@ -37,6 +38,7 @@ mod global;
 mod helpers;
 pub(crate) mod incremental;
 pub(crate) mod morphism;
+mod native;
 mod pauli;
 pub(crate) mod statement;
 mod states;
@@ -106,8 +108,7 @@ pub struct Host {
     pub verify_scaling: fn(&str, &str) -> bool,
     /// Computes the effective Hamiltonian of an expansion, for the statements that read
     /// it as an operator.
-    pub expand:
-        fn(&crate::sir::FermiSwModel) -> Result<crate::sir::EffectiveHamiltonian, Diagnostic>,
+    pub expand: fn(&crate::sir::SwModel) -> Result<crate::sir::SwEffective, Diagnostic>,
     /// Optional exact equational prover for verifying strict Core realizations preserve
     /// source relations in the target theory.
     pub prove_core_equiv: CoreEquivProver,
@@ -127,7 +128,7 @@ impl Default for Host {
                     DiagCode::E0412,
                     format!(
                         "this host computes no expansions, so `{}` cannot be read as an operator",
-                        model.name
+                        model.name()
                     ),
                 ))
             },
@@ -212,6 +213,9 @@ fn elaborate_family(
     match selected {
         Err(d) => result.diagnostics.push(d),
         Ok(Model::Hamiltonian) => {
+            if let Some(result) = double::elaborate(root, file) {
+                return (result, None);
+            }
             return elaborate_hamiltonian(root, file, &result.module, host, graph);
         }
         Ok(Model::Tensor(model)) => {
@@ -272,33 +276,23 @@ fn elaborate_hamiltonian(
     // type-check the expansion with the ordinary rules, and compare with the rules' types.
     // `integrate out` is pCUT where the unperturbed part meets its preconditions and SW
     // otherwise. The preconditions are typing judgements, so the expansion is typed with
-    // pCUT first and written again with SW for the definitions the checker refused.
+    // pCUT first and checked again with SW for the definitions the checker refused.
     let source = root.text();
     let mut without_pcut = BTreeSet::new();
-    let (expansion, parsed, mut result) = loop {
+    let (expansion, mut result) = loop {
         let mut expansion = crate::expand_model::expand(&source, file, declared, &without_pcut);
-        let parsed = weyl_syntax::parse(&expansion.source, file);
-        let mut elab = Elaborator::new(
-            file,
-            host,
-            expansion.model_names(),
-            std::mem::take(&mut expansion.morphisms),
-        );
-        elab.integrations = expansion.integrations.clone();
-        elab.run(&parsed.syntax(), None);
-        // Every further pass needs a definition the checker newly refused pCUT for.
+        let mut elab = Elaborator::check_expansion(root, file, host, &mut expansion, &without_pcut);
+        // Retry only when the ordinary checker refused a new pCUT definition.
         let refused = without_pcut.len();
         without_pcut.append(&mut elab.without_pcut);
         if without_pcut.len() == refused {
-            break (expansion, parsed, elab.into_result());
+            break (expansion, elab.into_result());
         }
     };
     let mut diagnostics = expansion.diagnostics.clone();
     diagnostics.extend(
-        parsed
-            .diagnostics
+        std::mem::take(&mut result.diagnostics)
             .into_iter()
-            .chain(std::mem::take(&mut result.diagnostics))
             .map(|d| expansion.remap_diagnostic(d)),
     );
     expansion.check_admissibility(&mut result.module, &mut diagnostics);
@@ -361,10 +355,13 @@ impl Elaborator {
     ) -> Self {
         Self {
             brackets: FxHashMap::default(),
+            native: native::Native::default(),
             integrations: BTreeSet::new(),
             without_pcut: BTreeSet::new(),
             host,
             effective: Default::default(),
+            unavailable_operators: Default::default(),
+            omissions: Vec::new(),
             projected_defs: FxHashMap::default(),
             dressed_defs: FxHashMap::default(),
             expansion_roots: Default::default(),
@@ -413,16 +410,47 @@ impl Elaborator {
         }
     }
 
+    /// Bind the real quantities an `infer` or `estimate` statement gives.
+    fn declare_real_targets(
+        &mut self,
+        targets: impl IntoIterator<Item = SmolStr>,
+        item: ItemId,
+        span: Span,
+    ) {
+        for name in targets {
+            self.module.symbols.insert(SymbolInfo {
+                name,
+                kind: Kind::Real,
+                item,
+                span,
+                is_generator: false,
+                is_function: false,
+                is_indexed_family: false,
+                is_small_param: false,
+                is_integer_param: false,
+                is_real_param: true,
+                boundary_termination: None,
+            });
+        }
+    }
+
+    /// The Pauli normal forms of the module as it stands; a new item starts them afresh.
+    fn with_pauli_forms<T>(&self, read: impl FnOnce(&mut pauli::PauliNormalForms) -> T) -> T {
+        let key = self.module.items.len();
+        let mut slot = self.pauli_nf.borrow_mut();
+        if slot.as_ref().is_none_or(|(n, _)| *n != key) {
+            *slot = None;
+        }
+        let (_, forms) =
+            slot.get_or_insert_with(|| (key, pauli::PauliNormalForms::new(self.sites_wrap())));
+        read(forms)
+    }
+
     pub(super) fn pauli_normalize(
         &self,
         id: ExprId,
     ) -> Option<std::rc::Rc<pauli::PauliPolynomial>> {
-        let key = self.module.items.len();
-        let mut slot = self.pauli_nf.borrow_mut();
-        if slot.as_ref().is_none_or(|(n, _)| *n != key) {
-            *slot = Some((key, pauli::PauliNormalForms::new(self.sites_wrap())));
-        }
-        slot.as_mut().unwrap().1.normalize(&self.module, id)
+        self.with_pauli_forms(|forms| forms.normalize(&self.module, id))
     }
 
     pub(super) fn pauli_bracket_scalar(
@@ -431,15 +459,7 @@ impl Elaborator {
         rhs: ExprId,
         anti: bool,
     ) -> Option<Option<CRational>> {
-        let key = self.module.items.len();
-        let mut slot = self.pauli_nf.borrow_mut();
-        if slot.as_ref().is_none_or(|(n, _)| *n != key) {
-            *slot = Some((key, pauli::PauliNormalForms::new(self.sites_wrap())));
-        }
-        slot.as_mut()
-            .unwrap()
-            .1
-            .bracket_scalar(&self.module, lhs, rhs, anti)
+        self.with_pauli_forms(|forms| forms.bracket_scalar(&self.module, lhs, rhs, anti))
     }
 }
 
@@ -644,10 +664,11 @@ impl BracketValue {
     }
 }
 
-type CachedSw = Result<(crate::sir::FermiSwModel, crate::sir::EffectiveHamiltonian), Diagnostic>;
+type CachedSw = Result<(crate::sir::SwModel, crate::sir::SwEffective), Diagnostic>;
 
 struct Elaborator {
     brackets: FxHashMap<ExprId, BracketJudgment>,
+    native: native::Native,
     /// The expansions written `integrate out S in M`: their method follows the preconditions.
     integrations: BTreeSet<SmolStr>,
     /// The integrations whose unperturbed part fails the preconditions of pCUT.
@@ -658,6 +679,10 @@ struct Elaborator {
     /// The effective Hamiltonians the host computed alongside their producing models, by
     /// the name of their expansion.
     effective: std::cell::RefCell<FxHashMap<SmolStr, CachedSw>>,
+    /// The pCUT expansions that cannot be read as an operator, and why.
+    unavailable_operators: FxHashMap<SmolStr, String>,
+    /// The declared model omissions: their targets and the source of error each adds.
+    omissions: Vec<(Vec<SmolStr>, EpiKind)>,
     /// Definitions written `define H_p ≔ project H to …`, resolved on the cluster.
     projected_defs: FxHashMap<SmolStr, (SmolStr, crate::hir::ProjectionConstraint)>,
     /// Definitions written `D_eff ≔ dress D in H_eff`: `name ↦ (observable, expansion)`.
@@ -691,7 +716,7 @@ struct Elaborator {
     /// Symmetry groups whose `with` clause gives each generator's action on the modes.
     symmetry_actions: Vec<action::RawAction>,
     /// `given 𝒮 : spin rotations of (c↑, c↓)`: the group and its `(up, down)` fields.
-    spin_rotations: Vec<(SmolStr, SmolStr, SmolStr)>,
+    spin_rotations: Vec<(SmolStr, Vec<SmolStr>)>,
     /// Declared spin groups, with spin and space fibers resolved.
     spin_groups: Vec<weyl_types::SpinGroup>,
     /// `(state, group)` for every `given ρ : equilibrium state invariant under 𝒢`.
@@ -767,252 +792,253 @@ impl Elaborator {
             .map(|(_, s)| *s)
     }
 
+    fn bind_define(
+        &mut self,
+        stmt: &SyntaxNode,
+        decl: DefineDecl,
+        full_name: SmolStr,
+        span: Span,
+    ) -> ItemId {
+        let id = self.alloc_item(Item::Define(decl.clone()), span);
+        self.module.symbols.insert(SymbolInfo {
+            name: decl.name.clone(),
+            kind: Kind::Op,
+            item: id,
+            span,
+            is_generator: false,
+            is_function: decl.is_function,
+            is_indexed_family: decl.index_param.is_some(),
+            is_small_param: false,
+            is_integer_param: false,
+            is_real_param: false,
+            boundary_termination: None,
+        });
+        if full_name != decl.name {
+            self.module.symbols.insert(SymbolInfo {
+                name: full_name,
+                kind: Kind::Op,
+                item: id,
+                span,
+                is_generator: false,
+                is_function: decl.is_function,
+                is_indexed_family: false,
+                is_small_param: false,
+                is_integer_param: false,
+                is_real_param: false,
+                boundary_termination: None,
+            });
+        }
+        self.define_spans.insert(decl.name.clone(), span);
+        self.stmt_item_ids.push((stmt.clone(), Some(id)));
+        id
+    }
+    fn bind_expansion(&mut self, stmt: &SyntaxNode, name: SmolStr, span: Span) -> ItemId {
+        let placeholder = self.module.exprs.alloc(Expr::Number(0));
+
+        let id = self.alloc_item(
+            Item::Expand(ExpandDecl {
+                start_order: None,
+                name: name.clone(),
+                method: ExpansionMethod::Pcut,
+                target: placeholder,
+                around: placeholder,
+                primary_trunc: Trunc::exact(),
+                zeroed: Vec::new(),
+                point: Vec::new(),
+                integers: Default::default(),
+                alt_trunc: None,
+                sector: None,
+            }),
+            span,
+        );
+        self.module.symbols.insert(SymbolInfo {
+            name,
+            kind: Kind::Op,
+            item: id,
+            span,
+            is_generator: false,
+            is_function: false,
+            is_indexed_family: false,
+            is_small_param: false,
+            is_integer_param: false,
+            is_real_param: false,
+            boundary_termination: None,
+        });
+        self.stmt_item_ids.push((stmt.clone(), Some(id)));
+        id
+    }
+
     /// Pass 1: one item for every statement that has a production, with the symbols its
     /// header declares. Bodies that need name resolution are filled in by [`Self::run`].
     fn collect(&mut self, root: &SyntaxNode) {
         for stmt in &root.children() {
-            if !matches!(stmt.kind(), SyntaxKind::DefineStmt | SyntaxKind::ClaimStmt)
-                && statement::has_construction(stmt)
-            {
-                self.module.stray_constructions.push(stmt.span(self.file));
+            if let Some(steps) = self.native.plan.before.remove(&stmt.offset()) {
+                self.collect_native(stmt, steps);
             }
-            match stmt.kind() {
-                SyntaxKind::ModelStmt => {
-                    self.module.model_title = weyl_syntax::ast::model_title(stmt);
-                    self.stmt_item_ids.push((stmt.clone(), None));
-                }
-                SyntaxKind::GivenStmt => {
-                    let span = stmt.span(self.file);
-                    for item in self.collect_given(stmt) {
-                        let id = self.alloc_item(item, span);
-                        self.register_given_symbols(id, span);
-                        self.stmt_item_ids.push((stmt.clone(), Some(id)));
-                    }
-                }
-                SyntaxKind::DefineStmt => {
-                    let Some(definition) = ast::statement::definition(stmt) else {
-                        self.stmt_item_ids.push((stmt.clone(), None));
-                        continue;
-                    };
-                    let placeholder_expr = self.module.exprs.alloc(Expr::Number(0));
-                    let (decl, full_name) =
-                        self.collect_define_header(&definition, placeholder_expr);
-                    let span = stmt.span(self.file);
-                    let id = self.alloc_item(Item::Define(decl.clone()), span);
-                    self.module.symbols.insert(SymbolInfo {
-                        name: decl.name.clone(),
-                        kind: Kind::Op,
-                        item: id,
-                        span,
-                        is_generator: false,
-                        is_function: decl.is_function,
-                        is_indexed_family: decl.index_param.is_some(),
-                        is_small_param: false,
-                        is_integer_param: false,
-                        is_real_param: false,
-                        boundary_termination: None,
-                    });
-                    if full_name != decl.name {
-                        self.module.symbols.insert(SymbolInfo {
-                            name: full_name,
-                            kind: Kind::Op,
-                            item: id,
-                            span,
-                            is_generator: false,
-                            is_function: decl.is_function,
-                            is_indexed_family: false,
-                            is_small_param: false,
-                            is_integer_param: false,
-                            is_real_param: false,
-                            boundary_termination: None,
-                        });
-                    }
-                    self.define_spans.insert(decl.name.clone(), span);
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
-                }
-                SyntaxKind::ExpandStmt => {
-                    let Some(name) = ast::statement::expansion(stmt).map(|e| e.name) else {
-                        self.stmt_item_ids.push((stmt.clone(), None));
-                        continue;
-                    };
-                    let placeholder = self.module.exprs.alloc(Expr::Number(0));
-                    let span = stmt.span(self.file);
-                    let id = self.alloc_item(
-                        Item::Expand(ExpandDecl {
-                            name: name.clone(),
-                            method: ExpansionMethod::Pcut,
-                            target: placeholder,
-                            around: placeholder,
-                            primary_trunc: Trunc::exact(),
-                            zeroed: Vec::new(),
-                            point: Vec::new(),
-                            integers: Default::default(),
-                            alt_trunc: None,
-                            sector: None,
-                        }),
-                        span,
-                    );
-                    self.module.symbols.insert(SymbolInfo {
-                        name,
-                        kind: Kind::Op,
-                        item: id,
-                        span,
-                        is_generator: false,
-                        is_function: false,
-                        is_indexed_family: false,
-                        is_small_param: false,
-                        is_integer_param: false,
-                        is_real_param: false,
-                        boundary_termination: None,
-                    });
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
-                }
-                SyntaxKind::EstimateStmt => {
-                    if let Some(inference) = ast::statement::inference(stmt) {
-                        let decl = InferDecl {
-                            targets: inference.targets,
-                            source: inference.source,
-                            order: inference.order.and_then(|n| n.parse().ok()),
-                            column: inference.column,
-                            dataset: inference.dataset,
-                            at: Vec::new(),
-                            estimated: Vec::new(),
-                            sigmas: 2,
-                        };
-                        let targets = decl.qualified_targets();
-                        let span = stmt.span(self.file);
-                        let id = self.alloc_item(Item::Infer(decl), span);
-                        for t in targets {
-                            self.module.symbols.insert(SymbolInfo {
-                                name: t,
-                                kind: Kind::Real,
-                                item: id,
-                                span,
-                                is_generator: false,
-                                is_function: false,
-                                is_indexed_family: false,
-                                is_small_param: false,
-                                is_integer_param: false,
-                                is_real_param: true,
-                                boundary_termination: None,
-                            });
-                        }
-                        self.stmt_item_ids.push((stmt.clone(), Some(id)));
-                        continue;
-                    }
-                    let Some(estimation) = ast::statement::estimation(stmt) else {
-                        self.stmt_item_ids.push((stmt.clone(), None));
-                        continue;
-                    };
-                    let decl = statement::estimate_decl(&estimation);
-                    let targets = decl.qualified_targets();
-                    let span = stmt.span(self.file);
-                    let id = self.alloc_item(Item::Estimate(decl), span);
-                    for t in targets {
-                        self.module.symbols.insert(SymbolInfo {
-                            name: t,
-                            kind: Kind::Real,
-                            item: id,
-                            span,
-                            is_generator: false,
-                            is_function: false,
-                            is_indexed_family: false,
-                            is_small_param: false,
-                            is_integer_param: false,
-                            is_real_param: true,
-                            boundary_termination: None,
-                        });
-                    }
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
-                }
-                SyntaxKind::ClaimStmt => {
-                    let id = self.alloc_item(
-                        Item::Claim(statement::claim_decl(stmt, self.file)),
-                        stmt.span(self.file),
-                    );
-                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
-                }
-                SyntaxKind::CompareStmt => {
-                    let id = ast::statement::comparison(stmt).map(|comparison| {
-                        self.alloc_item(
-                            Item::Compare(CompareDecl {
-                                target: comparison.target,
-                                order: None,
-                                reference: Reference::ExactSpectrum,
-                            }),
-                            stmt.span(self.file),
-                        )
-                    });
-                    self.stmt_item_ids.push((stmt.clone(), id));
-                }
-                SyntaxKind::UnitsStmt => {
-                    let id = self
-                        .collect_units(stmt)
-                        .map(|decl| self.alloc_item(Item::Units(decl), stmt.span(self.file)));
-                    self.stmt_item_ids.push((stmt.clone(), id));
-                }
-                SyntaxKind::CheckStmt => {
-                    let id = ast::statement::claim_check(stmt).map(|bindings| {
-                        self.alloc_item(
-                            Item::Check(statement::check_decl(&bindings)),
-                            stmt.span(self.file),
-                        )
-                    });
-                    self.stmt_item_ids.push((stmt.clone(), id));
-                }
-                SyntaxKind::RequireStmt => {
-                    let id = match ast::statement::gate(stmt)
-                        .as_ref()
-                        .map(statement::require_decl)
-                    {
-                        Some(Ok(decl)) => {
-                            Some(self.alloc_item(Item::Require(decl), stmt.span(self.file)))
-                        }
-                        Some(Err(why)) => {
-                            self.diagnostics.push(
-                                Diagnostic::error(DiagCode::E0412, why)
-                                    .with_primary_label(stmt.span(self.file), "malformed gate"),
-                            );
-                            None
-                        }
-                        None => None,
-                    };
-                    self.stmt_item_ids.push((stmt.clone(), id));
-                }
-                SyntaxKind::SolveStmt => {
-                    let id = ast::statement::equation_system(stmt).map(|system| {
-                        self.alloc_item(
-                            Item::Solve(statement::solve_decl(&system)),
-                            stmt.span(self.file),
-                        )
-                    });
-                    self.stmt_item_ids.push((stmt.clone(), id));
-                }
-                SyntaxKind::TheoremStmt => {
-                    let id = match ast::statement::theorem(stmt)
-                        .as_ref()
-                        .map(statement::theorem_decl)
-                    {
-                        Some(Ok(decl)) => {
-                            Some(self.alloc_item(Item::Theorem(decl), stmt.span(self.file)))
-                        }
-                        Some(Err(why)) => {
-                            self.diagnostics.push(
-                                Diagnostic::error(DiagCode::E0002, format!("in a theorem: {why}"))
-                                    .with_primary_label(stmt.span(self.file), "here"),
-                            );
-                            None
-                        }
-                        None => None,
-                    };
-                    self.stmt_item_ids.push((stmt.clone(), id));
-                }
-                _ => {
-                    self.stmt_item_ids.push((stmt.clone(), None));
-                }
+            if !self.native.plan.omit.contains(&stmt.offset()) {
+                self.collect_statement(stmt);
+            }
+            if let Some(steps) = self.native.plan.after.remove(&stmt.offset()) {
+                self.collect_native(stmt, steps);
             }
         }
         self.collect_misplaced_unknowns(root);
+    }
+
+    fn collect_statement(&mut self, stmt: &SyntaxNode) {
+        if !matches!(stmt.kind(), SyntaxKind::DefineStmt | SyntaxKind::ClaimStmt)
+            && statement::has_construction(stmt)
+        {
+            self.module.stray_constructions.push(stmt.span(self.file));
+        }
+        match stmt.kind() {
+            SyntaxKind::ModelStmt => {
+                self.module.model_title = weyl_syntax::ast::model_title(stmt);
+                self.stmt_item_ids.push((stmt.clone(), None));
+            }
+            SyntaxKind::GivenStmt => {
+                let span = stmt.span(self.file);
+                for item in self.collect_given(stmt) {
+                    let id = self.alloc_item(item, span);
+                    self.register_given_symbols(id, span);
+                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                }
+            }
+            SyntaxKind::DefineStmt => {
+                let Some(definition) = ast::statement::definition(stmt) else {
+                    self.stmt_item_ids.push((stmt.clone(), None));
+                    return;
+                };
+                let placeholder_expr = self.module.exprs.alloc(Expr::Number(0));
+                let (decl, full_name) = self.collect_define_header(&definition, placeholder_expr);
+                let span = stmt.span(self.file);
+                self.bind_define(stmt, decl, full_name, span);
+            }
+            SyntaxKind::ExpandStmt => {
+                let Some(name) = ast::statement::expansion(stmt).map(|e| e.name) else {
+                    self.stmt_item_ids.push((stmt.clone(), None));
+                    return;
+                };
+                self.bind_expansion(stmt, name, stmt.span(self.file));
+            }
+            SyntaxKind::EstimateStmt => {
+                if let Some(inference) = ast::statement::inference(stmt) {
+                    let decl = InferDecl {
+                        backend: None,
+                        offset: inference.offset,
+                        targets: inference.targets,
+                        source: inference.source,
+                        order: inference.order.and_then(|n| n.parse().ok()),
+                        column: inference.column,
+                        dataset: inference.dataset,
+                        at: Vec::new(),
+                        estimated: Vec::new(),
+                        sigmas: 2,
+                    };
+                    let targets = decl.qualified_targets();
+                    let span = stmt.span(self.file);
+                    let id = self.alloc_item(Item::Infer(decl), span);
+                    self.declare_real_targets(targets, id, span);
+                    self.stmt_item_ids.push((stmt.clone(), Some(id)));
+                    return;
+                }
+                let Some(estimation) = ast::statement::estimation(stmt) else {
+                    self.stmt_item_ids.push((stmt.clone(), None));
+                    return;
+                };
+                let decl = statement::estimate_decl(&estimation);
+                let targets = decl.qualified_targets();
+                let span = stmt.span(self.file);
+                let id = self.alloc_item(Item::Estimate(decl), span);
+                self.declare_real_targets(targets, id, span);
+                self.stmt_item_ids.push((stmt.clone(), Some(id)));
+            }
+            SyntaxKind::ClaimStmt => {
+                let id = self.alloc_item(
+                    Item::Claim(statement::claim_decl(stmt, self.file)),
+                    stmt.span(self.file),
+                );
+                self.stmt_item_ids.push((stmt.clone(), Some(id)));
+            }
+            SyntaxKind::CompareStmt => {
+                let id = ast::statement::comparison(stmt).map(|comparison| {
+                    self.alloc_item(
+                        Item::Compare(CompareDecl {
+                            target: comparison.target,
+                            order: None,
+                            reference: Reference::ExactSpectrum,
+                        }),
+                        stmt.span(self.file),
+                    )
+                });
+                self.stmt_item_ids.push((stmt.clone(), id));
+            }
+            SyntaxKind::UnitsStmt => {
+                let id = self
+                    .collect_units(stmt)
+                    .map(|decl| self.alloc_item(Item::Units(decl), stmt.span(self.file)));
+                self.stmt_item_ids.push((stmt.clone(), id));
+            }
+            SyntaxKind::CheckStmt => {
+                let id = ast::statement::claim_check(stmt).map(|bindings| {
+                    self.alloc_item(
+                        Item::Check(statement::check_decl(&bindings)),
+                        stmt.span(self.file),
+                    )
+                });
+                self.stmt_item_ids.push((stmt.clone(), id));
+            }
+            SyntaxKind::RequireStmt => {
+                let id = match ast::statement::gate(stmt)
+                    .as_ref()
+                    .map(statement::require_decl)
+                {
+                    Some(Ok(decl)) => {
+                        Some(self.alloc_item(Item::Require(decl), stmt.span(self.file)))
+                    }
+                    Some(Err(why)) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(DiagCode::E0412, why)
+                                .with_primary_label(stmt.span(self.file), "malformed gate"),
+                        );
+                        None
+                    }
+                    None => None,
+                };
+                self.stmt_item_ids.push((stmt.clone(), id));
+            }
+            SyntaxKind::SolveStmt => {
+                let id = ast::statement::equation_system(stmt).map(|system| {
+                    self.alloc_item(
+                        Item::Solve(statement::solve_decl(&system)),
+                        stmt.span(self.file),
+                    )
+                });
+                self.stmt_item_ids.push((stmt.clone(), id));
+            }
+            SyntaxKind::TheoremStmt => {
+                let id = match ast::statement::theorem(stmt)
+                    .as_ref()
+                    .map(statement::theorem_decl)
+                {
+                    Some(Ok(decl)) => {
+                        Some(self.alloc_item(Item::Theorem(decl), stmt.span(self.file)))
+                    }
+                    Some(Err(why)) => {
+                        self.diagnostics.push(
+                            Diagnostic::error(DiagCode::E0002, format!("in a theorem: {why}"))
+                                .with_primary_label(stmt.span(self.file), "here"),
+                        );
+                        None
+                    }
+                    None => None,
+                };
+                self.stmt_item_ids.push((stmt.clone(), id));
+            }
+            _ => {
+                self.stmt_item_ids.push((stmt.clone(), None));
+            }
+        }
     }
 
     /// An unknown of a ribbon algebra may be named in the equations of a `solve` only.
@@ -1053,6 +1079,7 @@ impl Elaborator {
 
     fn run(&mut self, root: &SyntaxNode, mut graph: Option<&mut incremental::ItemGraph>) {
         self.collect(root);
+        self.collect_omissions();
 
         // =====================================================================
         // Pass 2: Structural Disambiguation, Type Synthesis & Global Rules
@@ -1079,7 +1106,6 @@ impl Elaborator {
             );
             for (stmt, item_id_opt) in &pairs {
                 if let Some(item_id) = item_id_opt
-                    && stmt.kind() == SyntaxKind::DefineStmt
                     && matches!(&self.module.items[*item_id],
                     Item::Define(d) if d.index_param.is_some() && d.domain.is_some())
                 {
@@ -1099,6 +1125,13 @@ impl Elaborator {
 
         for (stmt, item_id_opt) in pairs {
             let Some(item_id) = item_id_opt else { continue };
+            if self.check_native_item(item_id) {
+                continue;
+            }
+            if self.native.definitions.contains_key(&item_id) {
+                self.elaborate_define(&stmt, item_id);
+                continue;
+            }
             match stmt.kind() {
                 SyntaxKind::GivenStmt => {
                     self.elaborate_response_given(item_id, stmt.span(self.file))
@@ -1120,6 +1153,105 @@ impl Elaborator {
         // boundary condensates to decide which boundary charges are absorbed.
         self.run_global_rules();
         self.module.catalog = self.catalog.clone();
+    }
+
+    /// The model assumptions declared as omitted. They enter the error tag of what they
+    /// name when its type is recorded, and from there reach every result derived from it.
+    fn collect_omissions(&mut self) {
+        let module = &self.module;
+        let file = self.file;
+        let span = |id: &ItemId| {
+            let spans = &module.spans.items;
+            spans.get(id).copied().unwrap_or(Span::new(file, 0, 0))
+        };
+        let mut unknown = Vec::new();
+        let mut omissions = Vec::new();
+        for (id, targets, omission) in module.omissions() {
+            for t in targets {
+                if !module.symbols.entries.contains_key(t) && !self.named_result(t) {
+                    unknown.push(
+                        Diagnostic::error(
+                            DiagCode::E0101,
+                            format!(
+                                "omitted model assumption `{}` targets unknown symbol `{t}`",
+                                omission.name
+                            ),
+                        )
+                        .with_primary_label(span(&id), "unknown omission target"),
+                    );
+                }
+            }
+            let source = EpiSource::ModelOmission(omission);
+            let epi = EpiKind::from_source(source, EpiMethod::ConservativeBound);
+            omissions.push((targets.to_vec(), epi));
+        }
+        self.omissions = omissions;
+        self.diagnostics.extend(unknown);
+        // The parameters already have their types.
+        let recorded: Vec<(ItemId, SmolStr)> = self
+            .module
+            .items
+            .iter()
+            .filter_map(|(id, item)| match item {
+                Item::Given(g) => Some(g.names.iter().map(move |n| (id, n.clone()))),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        for (id, name) in recorded {
+            if let Some(typed) = self.module.types.named_types.get(&name).cloned() {
+                self.record_type(id, name, typed);
+            } else if self.omissions.iter().any(|(on, _)| on.contains(&name)) {
+                // A field, lattice or dataset has no error tag for the omission to enter.
+                let span = self.module.spans.items.get(&id).copied();
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0101,
+                        format!("an omitted interaction cannot bear on `{name}`, which carries no error tag; name the operators or results it affects"),
+                    )
+                    .with_primary_label(
+                        span.unwrap_or(Span::new(self.file, 0, 0)),
+                        "declared here",
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Whether an expansion or an estimate defines `name`.
+    fn named_result(&self, name: &SmolStr) -> bool {
+        self.module.items.iter().any(|(_, item)| match item {
+            Item::Expand(e) => e.name == *name,
+            Item::Estimate(e) => e.targets.contains(name),
+            Item::Infer(e) => e.targets.contains(name),
+            _ => false,
+        })
+    }
+
+    /// Record the type of what `item` calls `name`, with the assumptions omitted from it.
+    /// An omission without targets concerns the model, so it enters at the results read
+    /// from the model: the expansions and the estimates.
+    fn record_type(&mut self, item: ItemId, name: impl Into<SmolStr>, mut typed: Typed) {
+        let name = name.into();
+        let (result, estimated) = match &self.module.items[item] {
+            Item::Expand(_) => (true, None),
+            Item::Estimate(e) => {
+                let at = e.qualified_targets().iter().position(|t| *t == name);
+                (true, at.map(|at| &e.targets[at]))
+            }
+            Item::Infer(e) => {
+                let at = e.qualified_targets().iter().position(|t| *t == name);
+                (true, at.map(|at| &e.targets[at]))
+            }
+            _ => (false, None),
+        };
+        for (targets, epi) in &self.omissions {
+            let named = targets.contains(&name) || estimated.is_some_and(|t| targets.contains(t));
+            if named || (result && targets.is_empty()) {
+                typed.err.epi = typed.err.epi.join(epi);
+            }
+        }
+        self.module.types.set_item(item, name, typed);
     }
 
     /// Record a use of the index variable of `site` for the `E0210` check.
@@ -1307,30 +1439,20 @@ impl Elaborator {
             // Record initial scalar/parameter types in TypeTable for `weylc explain`
             match &decl.identity {
                 GivenIdentity::LatticeModel { .. } => {
-                    self.module.types.set_item(
+                    self.record_type(
                         id,
                         name.clone(),
                         Typed::exact(Ty::Theory(weyl_types::TheoryTy::Lattice)),
                     );
                 }
                 GivenIdentity::Carrier(ty) => {
-                    self.module
-                        .types
-                        .set_item(id, name.clone(), Typed::exact(ty.clone()));
+                    self.record_type(id, name.clone(), Typed::exact(ty.clone()));
                 }
                 GivenIdentity::PositiveInteger => {
-                    self.module.types.set_item(
-                        id,
-                        name.clone(),
-                        Typed::exact(Ty::Scalar(ScalarTy::Nat)),
-                    );
+                    self.record_type(id, name.clone(), Typed::exact(Ty::Scalar(ScalarTy::Nat)));
                 }
                 GivenIdentity::Integer => {
-                    self.module.types.set_item(
-                        id,
-                        name.clone(),
-                        Typed::exact(Ty::Scalar(ScalarTy::Int)),
-                    );
+                    self.record_type(id, name.clone(), Typed::exact(Ty::Scalar(ScalarTy::Int)));
                 }
                 GivenIdentity::RealNumber
                 | GivenIdentity::SmallParameter(_)
@@ -1341,7 +1463,7 @@ impl Elaborator {
                         }
                         None => Typed::exact(Ty::Scalar(ScalarTy::Real)),
                     };
-                    self.module.types.set_item(id, name.clone(), typed);
+                    self.record_type(id, name.clone(), typed);
                 }
                 _ => {}
             }
@@ -1421,10 +1543,12 @@ impl Elaborator {
     // =========================================================================
 
     fn elaborate_define(&mut self, stmt: &SyntaxNode, item_id: ItemId) {
-        let Some(definition) = ast::statement::definition(stmt) else {
-            return;
-        };
-
+        let native = self.native.definitions.get(&item_id).cloned();
+        let definition = native
+            .is_none()
+            .then(|| ast::statement::definition(stmt))
+            .flatten();
+        let span = self.module.spans.items[&item_id];
         let decl_clone = match &self.module.items[item_id] {
             Item::Define(d) => d.clone(),
             _ => return,
@@ -1441,7 +1565,10 @@ impl Elaborator {
         self.bound_indices
             .extend(decl_clone.fn_params.iter().cloned());
         self.track_free_indices = true;
-        let body_id = if let ast::statement::DefinitionBody::Expression(written) = &definition.body
+        let body_id = if let Some(body) = native.as_ref() {
+            self.elaborate_native(body, span)
+        } else if let Some(ast::statement::DefinitionBody::Expression(written)) =
+            definition.as_ref().map(|d| &d.body)
             && let Some(node) = &written.node
         {
             if node.kind() == SyntaxKind::BridgeExpr {
@@ -1450,10 +1577,7 @@ impl Elaborator {
                 self.elaborate_expr(node)
             }
         } else {
-            let id = self.alloc_expr(
-                Expr::Written(decl_clone.form.written()),
-                stmt.span(self.file),
-            );
+            let id = self.alloc_expr(Expr::Written(decl_clone.form.written()), span);
             // Dispersion, weight, or structure factor derived from a named Hamiltonian expansion.
             let source = match &decl_clone.form {
                 DefinitionForm::Dispersion { of }
@@ -1479,15 +1603,9 @@ impl Elaborator {
                 constraint,
             } = &decl_clone.form
             {
-                self.check_projection(
-                    &decl_clone.name,
-                    operator,
-                    constraint,
-                    id,
-                    stmt.span(self.file),
-                );
+                self.check_projection(&decl_clone.name, operator, constraint, id, span);
             } else if let DefinitionForm::Dress { observable, of } = &decl_clone.form {
-                self.check_dress(&decl_clone.name, observable, of, id, stmt.span(self.file));
+                self.check_dress(&decl_clone.name, observable, of, id, span);
             } else if let Some(source) = &source
                 && weighs.is_none()
                 && let Some(bands) = self.module.band_structures.get(source.as_str())
@@ -1522,7 +1640,7 @@ impl Elaborator {
                     .set_expr(id, Typed::new(Ty::Scalar(ScalarTy::Real), err));
             } else if let Some(source) = &source {
                 if self.geom.open_chain() && self.module.items.iter().any(|(_, item)| matches!(item, Item::Expand(e) if e.name == *source && e.method == crate::hir::ExpansionMethod::Pcut)) {
-                    self.diagnostics.push(Diagnostic::error(DiagCode::E0412, "momentum dispersion requires translation symmetry").with_primary_label(stmt.span(self.file), "an open chain has endpoints").with_help("use a periodic chain for a momentum dispersion"));
+                    self.diagnostics.push(Diagnostic::error(DiagCode::E0412, "momentum dispersion requires translation symmetry").with_primary_label(span, "an open chain has endpoints").with_help("use a periodic chain for a momentum dispersion"));
                 }
                 let input = self.module.types.named_types.get(source);
                 if input.is_some_and(|t| t.ty.outside_operators()) {
@@ -1535,12 +1653,18 @@ impl Elaborator {
                             ),
                         )
                         .with_primary_label(
-                            stmt.span(self.file),
+                            span,
                             "operand belongs to a different formalism",
                         ),
                     );
                 }
-                let err = input.map_or_else(Err::exact, |t| t.err.clone());
+                let mut err = input.map_or_else(Err::exact, |t| t.err.clone());
+                // A weight is as uncertain as the observables it weighs.
+                for observable in weighs.iter().flatten() {
+                    if let Some(typed) = self.module.types.named_types.get(observable) {
+                        err.epi = err.epi.join(&typed.err.epi);
+                    }
+                }
                 let vars = if err.trunc.vars.is_empty() {
                     VarSet::new(vec![SmolStr::new("x")])
                 } else {
@@ -1559,7 +1683,7 @@ impl Elaborator {
                 );
                 if let Some(probes) = &weighs {
                     for probe in probes {
-                        self.add_sw_probe(source, probe, stmt.span(self.file));
+                        self.add_sw_probe(source, probe, span);
                     }
                 }
             }
@@ -1595,7 +1719,7 @@ impl Elaborator {
                         decl_clone.name
                     ),
                 )
-                .with_primary_label(stmt.span(self.file), format!("unbound repeated index `{var}`"))
+                .with_primary_label(span, format!("unbound repeated index `{var}`"))
                 .with_help(format!("write `Σ_{var} …` or add `for {var} ∈ …`")),
             );
         }
@@ -1609,12 +1733,9 @@ impl Elaborator {
 
         self.module.morphisms.remove(&decl_clone.name);
         if let Some(mut typed) = self.module.types.get_expr(body_id).cloned() {
-            self.record_definition_morphism(
-                &decl_clone.name,
-                body_id,
-                stmt.text_range().0,
-                &mut typed,
-            );
+            if native.is_none() {
+                self.record_definition_morphism(&decl_clone.name, body_id, span.start, &mut typed);
+            }
             // Fermion expressions: Hermiticity and parity come from the normal form
             // (overlapping-support clause of T-Mul), not from the bicharacter.
             let (form, reads_ky) = if typed.ty.is_op() {
@@ -1689,9 +1810,7 @@ impl Elaborator {
                     _ => {}
                 }
             }
-            self.module
-                .types
-                .set_item(item_id, decl_clone.name.clone(), typed);
+            self.record_type(item_id, decl_clone.name.clone(), typed);
         }
     }
 }

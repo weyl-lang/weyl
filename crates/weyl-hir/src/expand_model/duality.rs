@@ -52,7 +52,7 @@ impl Expander {
         &self,
         node: &Operand,
         sign: i64,
-        coeff: &[String],
+        coeff: &[Factor],
         out: &mut Vec<MTerm>,
         depth: u32,
     ) -> bool {
@@ -93,7 +93,7 @@ impl Expander {
                             return false;
                         };
                         let mut c = coeff.to_vec();
-                        c.push(scalar.text.clone());
+                        c.push(scalar.into());
                         self.split_terms(rest, sign, &c, out, depth + 1)
                     }
                     _ => false,
@@ -103,8 +103,8 @@ impl Expander {
                 let Some((last, scalars)) = children.split_last() else {
                     return false;
                 };
-                let texts: Vec<String> = scalars.iter().map(|n| n.text.clone()).collect();
-                if !texts.iter().all(|t| self.is_scalar_text(t)) {
+                let texts: Vec<Factor> = scalars.iter().map(Factor::from).collect();
+                if !texts.iter().all(|t| self.is_scalar_text(&t.text)) {
                     return false;
                 }
                 let mut c = coeff.to_vec();
@@ -116,6 +116,7 @@ impl Expander {
                     sign,
                     coeff: coeff.to_vec(),
                     fam: Fam::Core,
+                    expr: Core::Written(node.span),
                     text: node.text.clone(),
                     family: None,
                 });
@@ -199,6 +200,7 @@ impl Expander {
                         sign: t.sign,
                         coeff: t.coeff.clone(),
                         fam: Fam::Core,
+                        expr: Core::family(&p.img_family, &d.index).at(span),
                         text: format!("Σ_{} {}", d.index, p.img_family),
                         family: Some(SmolStr::new(&p.img_family)),
                     });
@@ -219,6 +221,19 @@ impl Expander {
         } else {
             self.hidden_counter += 1;
             let hidden = self.fresh_name(&format!("DualSrc{}", self.hidden_counter));
+            let expr = if operand.has_construction() {
+                Core::terms(&terms)
+            } else {
+                Core::Written(operand.span)
+            };
+            self.before(
+                operand.span,
+                Step::Define {
+                    name: SmolStr::new(&hidden),
+                    family: None,
+                    expr,
+                },
+            );
             self.pre_lines.push(format!("define {hidden} ≔ {text}"));
             SmolStr::new(hidden)
         };
@@ -250,7 +265,7 @@ impl Expander {
         &mut self,
         lhs: &str,
         rhs: &Operand,
-        binder: Option<(String, String)>,
+        binder: Option<&FamilyIndex>,
         span: Span,
     ) {
         let reject = |this: &mut Self, msg: String| {
@@ -291,13 +306,14 @@ impl Expander {
                 ),
             );
         }
-        let Some((index, domain)) = binder else {
+        let Some(binder) = binder else {
             return reject(
                 self,
                 "a duality needs the index domain of its generators: `… for i ∈ cells(∂Λ)`"
                     .to_string(),
             );
         };
+        let (index, domain) = (binder.var.to_string(), domain_text(binder));
         let base: String = lhs.chars().filter(|c| c.is_alphanumeric()).collect();
         let base = if base.is_empty() {
             "D".to_string()
@@ -325,10 +341,20 @@ impl Expander {
             if pairs.iter().any(|p| p.key == key) {
                 return reject(self, format!("the generator `{source}` is mapped twice"));
             }
-            let src_family =
-                self.ensure_family(&format!("{base}src{}", k + 1), &index, &source, &domain);
-            let img_family =
-                self.ensure_family(&format!("{base}img{}", k + 1), &index, &image, &domain);
+            let src_family = self.ensure_family(
+                &format!("{base}src{}", k + 1),
+                &index,
+                &source,
+                binder.clone(),
+                Core::Written(pair[0].span),
+            );
+            let img_family = self.ensure_family(
+                &format!("{base}img{}", k + 1),
+                &index,
+                &image,
+                binder.clone(),
+                Core::Written(pair[1].span),
+            );
             pairs.push(DualPair {
                 key,
                 source,
@@ -338,7 +364,7 @@ impl Expander {
             });
         }
         let pre = std::mem::take(&mut self.pre_lines);
-        self.flush_lines(pre, span);
+        self.flush_lines(pre);
         let listed: Vec<String> = pairs
             .iter()
             .map(|p| format!("{} ↦ {}", p.src_family, p.img_family))
@@ -411,15 +437,27 @@ impl Expander {
             })
             .cloned();
         // The coupling is hoisted into a definition so T-Ham checks its premises.
-        let v_text = v_node.text.clone();
-        let v_name = if v_node.shape == OperandShape::Paren || v_text.contains(' ') {
+        let Some(v_text) = self.core_text(v_node) else {
+            return Val::Failed;
+        };
+        let hoisted = v_node.shape == OperandShape::Paren || v_text.contains(' ');
+        let v_name = if hoisted {
             self.hidden_counter += 1;
             let name = self.fresh_name(&format!("Vc{}", self.hidden_counter));
+            self.before(
+                v_node.span,
+                Step::Define {
+                    name: SmolStr::new(&name),
+                    family: None,
+                    expr: Core::Written(v_node.span),
+                },
+            );
             self.pre_lines.push(format!("define {name} ≔ {v_text}"));
             name
         } else {
             v_text.clone()
         };
+        self.after(v_node.span, Step::Coupling(SmolStr::new(&v_name)));
         self.post_lines
             .push(format!("claim  {v_name} : Hermitian, local"));
         let ty = match rule_couple(
@@ -444,6 +482,11 @@ impl Expander {
                 sign: 1,
                 coeff: Vec::new(),
                 fam: Fam::Core,
+                expr: if hoisted {
+                    Core::Ref(SmolStr::new(&v_name)).at(v_node.span)
+                } else {
+                    Core::Written(v_node.span)
+                },
                 text: v_name,
                 family: None,
             });

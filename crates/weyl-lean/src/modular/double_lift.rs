@@ -1,8 +1,11 @@
 //! Discover actual changes of presentation of an untwisted double. An S,T
 //! permutation alone supplies neither a tensorator nor an algebra isomorphism.
 mod abelian;
+mod partial;
 mod transport;
 use super::{Fact, ModularCategory, ModularClaim, Witnesses};
+use partial::Splitting;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write;
 use weyl_group::FinGroup;
 use weyl_topo::{Cocycle, RibbonElement, condensation::ModularOrigin, double::DoubleCharacters};
@@ -17,129 +20,109 @@ pub(super) fn boundary_index(c: &ModularCategory, claims: &[&ModularClaim], i: u
         .unwrap_or(claims.len() + i)
 }
 
-/// Coordinates r^a s^k of a split cyclic extension by inversion. Use a
-/// reflection in the supplied order-two boundary where possible.
-fn dihedral_coordinates(d: &DoubleCharacters, c: &ModularCategory) -> Option<Vec<u32>> {
-    let g = &d.group;
-    let q = g.order / 2;
-    if g.order != 2 * q || q < 3 || g.is_abelian() {
-        return None;
-    }
-    let mut refs = (1..g.order)
-        .filter(|&t| g.element_order(t) == 2)
-        .collect::<Vec<_>>();
-    refs.sort_by_key(|s| {
-        !c.lagrangians.iter().any(|a| {
-            a.subgroup_witness
-                .as_ref()
-                .is_some_and(|(h, _)| h == &[0, *s])
-        })
-    });
-    // A change of the Fourier pairing is an automorphism on the output.
-    // One choice of generator therefore suffices.
-    for r in (1..g.order).filter(|&r| g.element_order(r) == q) {
-        let mut coords: Vec<_> = (0..q).map(|a| g.power(r, i64::from(a))).collect();
-        let Some(&s) = refs
-            .iter()
-            .find(|&&s| !coords.contains(&s) && g.multiply(r, s) == g.multiply(s, g.inverse(r)))
-        else {
+/// Visit the automorphisms of the input group whose every pair of assigned elements
+/// satisfies `matches`, until `visit` returns `true`. Each partial map forces all products
+/// in its domain, which prevents factorial enumeration.
+fn automorphisms(
+    g: &FinGroup,
+    matches: &impl Fn(u32, u32, u32, u32) -> bool,
+    f: Vec<u32>,
+    visit: &mut impl FnMut(Vec<u32>) -> bool,
+) -> bool {
+    let Some(a) = (0..g.order).find(|&x| f[x as usize] == g.order) else {
+        return visit(f);
+    };
+    'image: for b in 1..g.order {
+        if f.contains(&b) || g.element_order(a) != g.element_order(b) {
             continue;
-        };
-        coords.extend((0..q).map(|a| g.multiply(g.power(r, i64::from(a)), s)));
-        return Some(coords);
-    }
-    None
-}
-
-/// Propose the complete simple permutation of the partial Fourier functor.
-/// For r^j s^k, `left` is j and `index` is (-1)^k j. Splitting the input
-/// translation as u times the reflection part of t leaves q² output entries
-/// per occupied character cell. Lean checks the full character transform.
-fn fourier_image(
-    d: &DoubleCharacters,
-    chars: &[RibbonElement],
-    labels: &[u32],
-) -> Option<Vec<usize>> {
-    use weyl_num::{Cyclotomic, Rational};
-    let q = labels.len() / 2;
-    let mut coords = vec![0; labels.len()];
-    for (i, &x) in labels.iter().enumerate() {
-        coords[x as usize] = i;
-    }
-    let denom = Rational::new_i64(1, q as i64).ok()?;
-    let weights = (0..q)
-        .map(|k| Cyclotomic::root(d.n, (k * (d.n as usize / q)) as i64).scale(&denom))
-        .collect::<Vec<_>>();
-    chars
-        .iter()
-        .map(|row| {
-            let mut out = weyl_topo::RibbonElement::zero(d.n);
-            for (x, a, value) in row.terms() {
-                let u = coords[x as usize] % q;
-                let h = coords[x as usize] / q;
-                let k = coords[a as usize] / q;
-                let j = coords[a as usize] % q;
-                let index = if k == 0 { j } else { (2 * u + q - j) % q };
-                for b in 0..q {
-                    for t in 0..q {
-                        let e = (index * t + q * q - b * u) % q;
-                        out.add_term(labels[h * q + t], labels[k * q + b], &(value * &weights[e]));
-                    }
-                }
+        }
+        let mut next = f.clone();
+        let mut todo = vec![(a, b)];
+        while let Some((x, y)) = todo.pop() {
+            if next[x as usize] == y {
+                continue;
             }
-            chars.iter().position(|r| *r == out)
-        })
-        .collect()
+            if next[x as usize] != g.order || next.contains(&y) {
+                continue 'image;
+            }
+            next[x as usize] = y;
+            for (t, &u) in next.iter().enumerate().filter(|(_, u)| **u != g.order) {
+                let t = t as u32;
+                if !matches(x, y, t, u) || !matches(t, u, x, y) {
+                    continue 'image;
+                }
+                todo.push((g.multiply(x, t), g.multiply(y, u)));
+                todo.push((g.multiply(t, x), g.multiply(u, y)));
+            }
+        }
+        if automorphisms(g, matches, next, visit) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Search only for an automorphism of the input group. Each partial map
-/// forces all products in its domain, which prevents factorial enumeration.
+/// The partial map that fixes the identity only.
+fn unassigned(g: &FinGroup) -> Vec<u32> {
+    let mut image = vec![g.order; g.order as usize];
+    image[0] = 0;
+    image
+}
+
+/// An automorphism of the input group that induces the permutation `p`.
 fn relabel(g: &FinGroup, rows: &[RibbonElement], p: &[usize]) -> Option<Vec<u32>> {
     let matches = |a: u32, b: u32, x: u32, y: u32| {
         p.iter()
             .enumerate()
             .all(|(i, &j)| rows[i].coefficient(x, a) == rows[j].coefficient(y, b))
     };
-    fn extend(
-        g: &FinGroup,
-        matches: &impl Fn(u32, u32, u32, u32) -> bool,
-        f: Vec<u32>,
-    ) -> Option<Vec<u32>> {
-        let Some(a) = (0..g.order).find(|&x| f[x as usize] == g.order) else {
-            return Some(f);
-        };
-        'image: for b in 1..g.order {
-            if f.contains(&b) || g.element_order(a) != g.element_order(b) {
-                continue;
-            }
-            let mut next = f.clone();
-            let mut todo = vec![(a, b)];
-            while let Some((x, y)) = todo.pop() {
-                if next[x as usize] == y {
-                    continue;
-                }
-                if next[x as usize] != g.order || next.contains(&y) {
-                    continue 'image;
-                }
-                next[x as usize] = y;
-                for (t, &u) in next.iter().enumerate().filter(|(_, u)| **u != g.order) {
-                    let t = t as u32;
-                    if !matches(x, y, t, u) || !matches(t, u, x, y) {
-                        continue 'image;
+    let mut found = None;
+    automorphisms(g, &matches, unassigned(g), &mut |f| {
+        found = Some(f);
+        true
+    });
+    found
+}
+
+/// The most group automorphisms read off as generators of the word search.
+const MAX_AUTOMORPHISMS: usize = 1024;
+/// The most permutations of simple objects the word search reaches.
+const MAX_WORD_IMAGES: usize = 4096;
+
+/// One automorphism for every nontrivial permutation of the simple objects that group
+/// automorphisms induce, among the first [`MAX_AUTOMORPHISMS`].
+fn relabellings(d: &DoubleCharacters, rows: &[RibbonElement]) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut visited = 0;
+    automorphisms(
+        &d.group,
+        &|_, _, _, _| true,
+        unassigned(&d.group),
+        &mut |f| {
+            visited += 1;
+            let image = rows
+                .iter()
+                .map(|row| {
+                    let mut out = RibbonElement::zero(d.n);
+                    for (x, a, value) in row.terms() {
+                        out.add_term(f[x as usize], f[a as usize], value);
                     }
-                    todo.push((g.multiply(x, t), g.multiply(y, u)));
-                    todo.push((g.multiply(t, x), g.multiply(u, y)));
-                }
+                    rows.iter().position(|r| *r == out)
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(image) = image
+                && image.iter().enumerate().any(|(i, &j)| i != j)
+                && steps.iter().all(|s| s.image != image)
+            {
+                steps.push(Step {
+                    change: Change::Relabel(f),
+                    image,
+                });
             }
-            if let Some(phi) = extend(g, matches, next) {
-                return Some(phi);
-            }
-        }
-        None
-    }
-    let mut image = vec![g.order; g.order as usize];
-    image[0] = 0;
-    extend(g, &matches, image)
+            visited >= MAX_AUTOMORPHISMS
+        },
+    );
+    steps
 }
 
 fn cocycle(
@@ -166,11 +149,12 @@ def f (a b : Label) : Nat := (#{f:?} : Array Nat)[a.id.val * {m} + b.id.val]!
 def p (a b : Label) := ((f a b + {n} * {d} - f b a) % ({n} * {d})) / {d}
 def image (i : I) := (#{p:?} : Array (Fin {rank}))[i.val]!
 def lift := CocycleLift.ofTable ({n}*{d}) (by decide) f (by decide +kernel) (by decide +kernel)
-theorem braidedLift : lift.functor.IsEquivalence ∧ Nonempty lift.functor.Braided :=
-  ⟨inferInstance, ⟨inferInstance⟩⟩
+noncomputable def step : Autoequivalence Label := .of lift.functor
+theorem braidedLift : step.functor.IsEquivalence ∧ Nonempty step.functor.Braided :=
+  ⟨step.equivalence, ⟨step.braided⟩⟩
 #print axioms braidedLift
 theorem onSimples (R : traceTable.Realization) (i : I) :
-    Nonempty (lift.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
+    Nonempty (step.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
       TraceTable.simpleObject (R.labels (image i))) := by
   exact lift.action_on_simples {n} {d} (by decide) (by decide) f p (by intros; rfl)
     (by decide +kernel) relation (by decide +kernel) valid image (by decide +kernel) R i
@@ -200,11 +184,12 @@ def chart : Label ≃* Label where
   right_inv := by unfold Function.RightInverse Function.LeftInverse; decide +kernel
   map_mul' := by decide +kernel
 def image (i : I) := (#{p:?} : Array (Fin {rank}))[i.val]!
-theorem braidedLift : (Relabel.functor chart).IsEquivalence ∧
-    Nonempty (Relabel.functor chart).Braided := ⟨inferInstance, ⟨inferInstance⟩⟩
+noncomputable def step : Autoequivalence Label := .of (Relabel.functor chart)
+theorem braidedLift : step.functor.IsEquivalence ∧ Nonempty step.functor.Braided :=
+  ⟨step.equivalence, ⟨step.braided⟩⟩
 #print axioms braidedLift
 theorem onSimples (R : traceTable.Realization) (i : I) :
-    Nonempty ((Relabel.functor chart).obj (TraceTable.simpleObject (R.labels i)) ≅
+    Nonempty (step.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
       TraceTable.simpleObject (R.labels (image i))) := by
   have h : ∀ a b t, chi a (chart.symm b) (chart.symm t) = chi (image a) b t :=
     by decide +kernel
@@ -217,65 +202,38 @@ end Exchange{i}"#
     names.push(format!("Exchange{i}.onSimples"));
 }
 
-/// Reindex the actual quantum double via the discovered group isomorphism.
-/// The same labelled simple objects as the trace certificate are used.
-fn fourier(
-    i: &str,
-    n: u32,
-    labels: &[u32],
-    p: &[usize],
-    trace: &mut String,
-    names: &mut Vec<String>,
-) {
-    let q = labels.len() / 2;
-    let size = labels.len();
+/// The partial Fourier transform of a split abelian normal subgroup, with its action on the
+/// labelled simple objects of the trace certificate.
+fn fourier(i: &str, split: &Splitting, p: &[usize], trace: &mut String, names: &mut Vec<String>) {
+    let Splitting {
+        proj,
+        exponents,
+        n,
+        kernel,
+    } = split;
+    let size = proj.len();
     let rank = p.len();
-    let step = n as usize / q;
-    let mut coords = vec![String::new(); size];
-    for (x, &a) in labels.iter().enumerate() {
-        coords[a as usize] = if x < q {
-            format!(".r {x}")
-        } else {
-            format!(".sr (-{})", x - q)
-        };
-    }
-    let coords = coords.join(", ");
+    let order = kernel.len();
     writeln!(
         trace,
         r#"
 namespace Exchange{i}
-open WeylLib.Topo.DoubleRep.Dihedral
-def coord (a : Label) : DihedralGroup {q} := (#[{coords}] : Array (DihedralGroup {q}))[a.id.val]!
-def back : DihedralGroup {q} → Label
-  | .r a => ⟨(#{labels:?} : Array (Fin {size}))[a.val]!⟩
-  | .sr a => ⟨(#{labels:?} : Array (Fin {size}))[{q} + (-a).val]!⟩
-def chart : Label ≃* DihedralGroup {q} where
-  toFun := coord
-  invFun := back
-  left_inv := by unfold Function.LeftInverse; decide +kernel
-  right_inv := by
-    have r : ∀ a, coord (back (.r a)) = .r a := by decide +kernel
-    have s : ∀ a, coord (back (.sr a)) = .sr a := by decide +kernel
-    rintro (a | a)
-    · exact r a
-    · exact s a
+def proj : Label →* Label where
+  toFun a := ⟨(#{proj:?} : Array (Fin {size}))[a.id.val]!⟩
+  map_one' := by decide +kernel
   map_mul' := by decide +kernel
+def exponent (a b : Label) := (#{exponents:?} : Array Nat)[a.id.val * {size} + b.id.val]!
+def table : PairingTable Label := ⟨proj, exponent, {n}, {order}⟩
+theorem tableValid : table.Valid := by constructor <;> decide +kernel
+noncomputable def step : Autoequivalence Label := .of tableValid.pairing.lift.functor
 def image (i : I) := (#{p:?} : Array (Fin {rank}))[i.val]!
-def lift := (fourier {q}).pull chart
-theorem braidedLift : lift.functor.IsEquivalence ∧ Nonempty lift.functor.Braided :=
-  ⟨inferInstance, ⟨inferInstance⟩⟩
+theorem braidedLift : step.functor.IsEquivalence ∧ Nonempty step.functor.Braided :=
+  ⟨step.equivalence, ⟨step.braided⟩⟩
 #print axioms braidedLift
-theorem phaseRoot : z ^ {step} = Complex.exp (2 * Real.pi * Complex.I / ({q} : ℂ)) := by
-    unfold z
-    rw [← Complex.exp_nat_mul]
-    congr 1
-    norm_num
-    ring
 theorem onSimples (R : traceTable.Realization) (i : I) :
-    Nonempty (lift.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
-      TraceTable.simpleObject (R.labels (image i))) := by
-  exact action_on_simples chart relation (by decide +kernel) valid phaseRoot image
-    (by decide +kernel) R i
+    Nonempty (step.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
+      TraceTable.simpleObject (R.labels (image i))) :=
+  tableValid.action_on_simples relation (by decide +kernel) valid image (by decide +kernel) R i
 #print axioms onSimples
 end Exchange{i}"#
     )
@@ -286,6 +244,7 @@ end Exchange{i}"#
 
 /// Compose two actual braided functors, including the monoidal comparison
 /// between their actions on algebra objects. The middle boundary is shared.
+/// `left` and `right` name the factors.
 fn compose(
     c: &ModularCategory,
     claims: &[&ModularClaim],
@@ -301,20 +260,18 @@ fn compose(
         r#"
 namespace Exchange{i}
 open CategoryTheory WeylLib.Topo.DoubleRep
-abbrev first := Exchange{left}.lift.functor
-abbrev lastStep := Relabel.functor Exchange{right}.chart
-abbrev composite := first ⋙ lastStep
+noncomputable def step := Exchange{left}.step.comp Exchange{right}.step
 def image (i : I) := (#{p:?} : Array (Fin {rank}))[i.val]!
-theorem braidedLift : composite.IsEquivalence ∧ Nonempty composite.Braided :=
-  ⟨inferInstance, ⟨inferInstance⟩⟩
+theorem braidedLift : step.functor.IsEquivalence ∧ Nonempty step.functor.Braided :=
+  ⟨step.equivalence, ⟨step.braided⟩⟩
 #print axioms braidedLift
 theorem onSimples (R : traceTable.Realization) (i : I) :
-    Nonempty (composite.obj (TraceTable.simpleObject (R.labels i)) ≅
+    Nonempty (step.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
       TraceTable.simpleObject (R.labels (image i))) := by
   have h : ∀ j, image j = Exchange{right}.image (Exchange{left}.image j) := by decide +kernel
   rw [h]
-  exact ⟨lastStep.mapIso (Exchange{left}.onSimples R i).some ≪≫
-    (Exchange{right}.onSimples R (Exchange{left}.image i)).some⟩
+  exact Autoequivalence.comp_object (M := step) rfl (Exchange{left}.onSimples R i)
+    (Exchange{right}.onSimples R (Exchange{left}.image i))
 #print axioms onSimples"#
     )
     .unwrap();
@@ -336,10 +293,9 @@ namespace Transport{j}
 theorem columns : ∀ i, Induced{a}.v i = Induced{b}.v (image i) := by decide +kernel
 #print axioms columns
 theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
-    composite.mapMon.obj (Mon.mk Induced{a}.data.A.X)) :=
-  ⟨Exchange{right}.Transport{mid}.transport.some ≪≫
-    lastStep.mapMon.mapIso Exchange{left}.Transport{j}.transport.some ≪≫
-    (Functor.mapMonCompIso (F := first) (G := lastStep)).symm.app _⟩
+    step.functor.mapMon.obj (Mon.mk Induced{a}.data.A.X)) :=
+  Autoequivalence.comp_algebra (M := step) rfl Exchange{left}.Transport{j}.transport
+    Exchange{right}.Transport{mid}.transport
 #print axioms transport
 end Transport{j}"#
             )
@@ -353,16 +309,25 @@ end Transport{j}"#
 
 enum Change {
     Relabel(Vec<u32>),
-    Fourier(Vec<u32>),
+    Fourier(Splitting),
     Twist(Cocycle),
 }
 
-struct Lift {
+/// A braided autoequivalence with its permutation of the simple objects.
+struct Step {
     change: Change,
     image: Vec<usize>,
-    post: Option<(Vec<u32>, Vec<usize>)>,
 }
 
+/// Braided autoequivalences whose composite induces a permutation: the distinct factors,
+/// and the word in them, first applied first.
+struct Lift {
+    steps: Vec<Step>,
+    word: Vec<usize>,
+}
+
+/// A shortest word in group automorphisms, partial Fourier transforms and cocycle twists
+/// that induces `p`. `None` says only that the bounded search found no such word.
 fn discover(
     c: &ModularCategory,
     d: &DoubleCharacters,
@@ -371,40 +336,75 @@ fn discover(
 ) -> Option<Lift> {
     if let Some(f) = relabel(&d.group, chars, p) {
         return Some(Lift {
-            change: Change::Relabel(f),
-            image: p.to_vec(),
-            post: None,
+            steps: vec![Step {
+                change: Change::Relabel(f),
+                image: p.to_vec(),
+            }],
+            word: vec![0],
         });
     }
-    let fourier = dihedral_coordinates(d, c).and_then(|labels| {
-        let image = fourier_image(d, chars, &labels)?;
-        Some((Change::Fourier(labels), image))
-    });
+    let fourier = partial::splittings(&d.group, d.n)
+        .into_iter()
+        .filter_map(|split| {
+            let image = split.image(d, chars)?;
+            Some(Step {
+                change: Change::Fourier(split),
+                image,
+            })
+        });
     let twists = c.lagrangians.iter().filter_map(|a| {
         let (h, psi) = a.subgroup_witness.as_ref()?;
         let (twist, image) = d.cocycle_image(h, psi)?;
-        Some((Change::Twist(twist), image))
-    });
-    for (change, image) in fourier.into_iter().chain(twists) {
-        let mut post = None;
-        if image != p {
-            let mut last = vec![p.len(); p.len()];
-            for (&a, &b) in image.iter().zip(p) {
-                last[a] = b;
-            }
-            if last.contains(&p.len()) {
-                continue;
-            }
-            let Some(f) = relabel(&d.group, chars, &last) else {
-                continue;
-            };
-            post = Some((f, last));
-        }
-        return Some(Lift {
-            change,
+        Some(Step {
+            change: Change::Twist(twist),
             image,
-            post,
-        });
+        })
+    });
+    let mut generators: Vec<Step> = fourier.chain(twists).collect();
+    if generators.is_empty() {
+        return None;
+    }
+    generators.extend(relabellings(d, chars));
+
+    let word = shortest_word(&generators, p)?;
+    let mut used = word.clone();
+    used.sort_unstable();
+    used.dedup();
+    let word = word
+        .iter()
+        .map(|g| used.binary_search(g).expect("a letter of the word"))
+        .collect();
+    let steps = generators
+        .into_iter()
+        .enumerate()
+        .filter(|(g, _)| used.binary_search(g).is_ok())
+        .map(|(_, step)| step)
+        .collect();
+    Some(Lift { steps, word })
+}
+
+/// `second ∘ first` as permutations.
+fn then(first: &[usize], second: &[usize]) -> Vec<usize> {
+    first.iter().map(|&a| second[a]).collect()
+}
+
+/// Breadth-first search for a nonempty word in `generators` whose composite is `p`.
+fn shortest_word(generators: &[Step], p: &[usize]) -> Option<Vec<usize>> {
+    let identity: Vec<usize> = (0..p.len()).collect();
+    let mut seen = BTreeSet::from([identity.clone()]);
+    let mut queue = VecDeque::from([(identity, Vec::new())]);
+    while let Some((image, word)) = queue.pop_front() {
+        for (g, step) in generators.iter().enumerate() {
+            let next = then(&image, &step.image);
+            let mut longer: Vec<usize> = word.clone();
+            longer.push(g);
+            if next == p {
+                return Some(longer);
+            }
+            if seen.len() < MAX_WORD_IMAGES && seen.insert(next.clone()) {
+                queue.push_back((next, longer));
+            }
+        }
     }
     None
 }
@@ -438,6 +438,7 @@ pub(super) fn append(
             trace_facts,
         );
     }
+    let mut pending = Vec::new();
     for (i, claim) in claims.iter().enumerate() {
         let ModularClaim::Symmetry(p) = claim else {
             continue;
@@ -449,15 +450,69 @@ pub(super) fn append(
         {
             continue;
         }
-        let Some(Lift {
-            change,
-            image,
-            post,
-        }) = discover(category, d, &witnesses.double_characters()?.ribbons, p)
-        else {
+        let Some(lift) = discover(category, d, &witnesses.double_characters()?.ribbons, p) else {
             continue;
         };
+        pending.push((i, p.as_slice(), lift));
+    }
+
+    // Close a batch under composition before emitting another expensive
+    // generator. Only reuse actions whose boundary maps were also proved.
+    pending.sort_by_key(|(_, _, lift)| lift.word.len());
+    let mut known = std::collections::BTreeMap::<&[usize], usize>::new();
+    while !pending.is_empty() {
+        let product = pending.iter().enumerate().find_map(|(slot, (_, p, _))| {
+            known.iter().find_map(|(&first, &left)| {
+                let mut second = vec![0; p.len()];
+                for (&a, &b) in first.iter().zip(*p) {
+                    second[a] = b;
+                }
+                known
+                    .get(second.as_slice())
+                    .map(|&right| (slot, left, right, first))
+            })
+        });
+        let (i, p, transported) = if let Some((slot, left, right, first)) = product {
+            let (i, p, _) = pending.remove(slot);
+            compose(
+                category,
+                claims,
+                (&i.to_string(), &left.to_string(), &right.to_string()),
+                (p, first),
+                true,
+                trace,
+                trace_names,
+            );
+            (i, p, true)
+        } else {
+            let (i, p, lift) = pending.remove(0);
+            let transported =
+                lift.append(&i.to_string(), category, d, claims, trace, trace_names)?;
+            (i, p, transported)
+        };
+        trace_facts.push((i, Fact::Lift));
+        if transported {
+            known.insert(p, i);
+            trace_facts.push((i, Fact::Transport));
+        }
+    }
+    Ok(())
+}
+
+impl Lift {
+    /// Emit every factor once, then the composites of the prefixes of the word, the whole
+    /// word being `Exchange{claim}`. Returns whether every boundary algebra is transported.
+    fn append(
+        &self,
+        claim: &str,
+        category: &ModularCategory,
+        d: &DoubleCharacters,
+        claims: &[&ModularClaim],
+        trace: &mut String,
+        names: &mut Vec<String>,
+    ) -> Result<bool, String> {
         for import in [
+            "import WeylLib.DoubleLiftCompose\n",
             "import WeylLib.DoubleLiftScalar\n",
             "import WeylLib.DoubleAlgebraCertificate\n",
         ] {
@@ -465,54 +520,61 @@ pub(super) fn append(
                 trace.insert_str(0, import);
             }
         }
-        let step = if post.is_some() {
-            format!("{i}First")
-        } else {
-            i.to_string()
-        };
-        match &change {
-            Change::Relabel(phi) => automorphism(&step, phi, p, trace, trace_names),
-            Change::Fourier(labels) => fourier(&step, d.n, labels, &image, trace, trace_names),
-            Change::Twist(twist) => {
-                let import = "import WeylLib.DoubleLiftCocycleCertificate\n";
-                if !trace.contains(import) {
-                    trace.insert_str(0, import);
-                }
-                cocycle(&step, d.n, twist, &image, trace, trace_names);
+        let single = self.word.len() == 1;
+        let name = |g: usize| {
+            if single {
+                claim.to_string()
+            } else {
+                format!("{claim}Step{g}")
             }
-        }
-        trace_facts.push((i, Fact::Lift));
-
-        let action = transport::Action {
-            claim: &step,
-            image: &image,
-            change: &change,
         };
-        let mut transported = action.append(category, &d.group, claims, trace, trace_names)?;
-        if let Some((phi, last)) = post {
-            let step = format!("{i}Last");
-            automorphism(&step, &phi, &last, trace, trace_names);
-            let relabel = transport::Action {
+        let mut transported = true;
+        for (g, Step { change, image }) in self.steps.iter().enumerate() {
+            let step = name(g);
+            match change {
+                Change::Relabel(phi) => automorphism(&step, phi, image, trace, names),
+                Change::Fourier(split) => fourier(&step, split, image, trace, names),
+                Change::Twist(twist) => {
+                    let import = "import WeylLib.DoubleLiftCocycleCertificate\n";
+                    if !trace.contains(import) {
+                        trace.insert_str(0, import);
+                    }
+                    cocycle(&step, d.n, twist, image, trace, names);
+                }
+            }
+            let action = transport::Action {
                 claim: &step,
-                image: &last,
-                change: &Change::Relabel(phi),
+                image,
+                change,
             };
-            transported &= relabel.append(category, &d.group, claims, trace, trace_names)?;
+            transported &= action.append(category, &d.group, claims, trace, names)?;
+        }
+        let (&first, rest) = self.word.split_first().ok_or("an empty word of lifts")?;
+        let mut left = name(first);
+        let mut image = self.steps[first].image.clone();
+        for (k, &g) in rest.iter().enumerate() {
+            let step = &self.steps[g];
+            let right = name(g);
+            let whole = then(&image, &step.image);
+            let composite = if k + 1 == rest.len() {
+                claim.to_string()
+            } else {
+                format!("{claim}Upto{}", k + 1)
+            };
             compose(
                 category,
                 claims,
-                (&i.to_string(), action.claim, &step),
-                (p, &image),
+                (&composite, &left, &right),
+                (&whole, &image),
                 transported,
                 trace,
-                trace_names,
+                names,
             );
+            left = composite;
+            image = whole;
         }
-        if transported {
-            trace_facts.push((i, Fact::Transport));
-        }
+        Ok(transported)
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -547,6 +609,139 @@ mod tests {
                 assert!(names.contains(&format!("Exchange0.Transport{i}.transport")));
             }
         }
+    }
+
+    /// Partial dualities, cocycle twists and group automorphisms generate all 24 braided
+    /// autoequivalences of `D(D₄)`, whose group is `S₄`. Each has a word whose factors all
+    /// transport the boundary algebras.
+    #[test]
+    fn dihedral_four_words_reach_every_autoequivalence() {
+        let c = ModularCategory::from_quantum_double(FinGroup::dihedral(4)).unwrap();
+        let ModularOrigin::Double(d) = &c.origin else {
+            unreachable!()
+        };
+        let w = witnesses(&c);
+        let chars = &w.double_characters().unwrap().ribbons;
+        let twists = c.lagrangians.iter().filter_map(|a| {
+            let (h, psi) = a.subgroup_witness.as_ref()?;
+            Some(d.cocycle_image(h, psi)?.1)
+        });
+        let generators: Vec<_> = partial::splittings(&d.group, d.n)
+            .iter()
+            .map(|s| {
+                s.image(d, chars)
+                    .expect("a permutation of the simple objects")
+            })
+            .chain(twists)
+            .chain(relabellings(d, chars).into_iter().map(|s| s.image))
+            .collect();
+        let mut group = vec![(0..c.t.len()).collect::<Vec<_>>()];
+        let mut at = 0;
+        while at < group.len() {
+            for g in &generators {
+                let next = then(&group[at], g);
+                if !group.contains(&next) {
+                    group.push(next);
+                }
+            }
+            at += 1;
+        }
+        assert_eq!(group.len(), 24);
+        for p in &group {
+            let pairs: Vec<_> = p
+                .iter()
+                .enumerate()
+                .map(|(i, &j)| (c.anyon_names[i].clone(), c.anyon_names[j].clone()))
+                .collect();
+            assert!(c.verify_duality("generated", Some(&pairs)).is_ok());
+            let lift = discover(&c, d, chars, p).expect("a word in the generators");
+            let image = lift
+                .word
+                .iter()
+                .fold((0..p.len()).collect::<Vec<_>>(), |image, &g| {
+                    then(&image, &lift.steps[g].image)
+                });
+            assert_eq!(&image, p);
+        }
+    }
+
+    /// Every partial duality carries every boundary algebra to one, including those with a
+    /// nontrivial cocycle.
+    #[test]
+    fn partial_dualities_transport_every_boundary() {
+        for group in [
+            FinGroup::symmetric(3),
+            FinGroup::dihedral(4),
+            FinGroup::alternating(4),
+        ] {
+            let c = ModularCategory::from_quantum_double(group).unwrap();
+            let ModularOrigin::Double(d) = &c.origin else {
+                unreachable!()
+            };
+            let w = witnesses(&c);
+            let chars = &w.double_characters().unwrap().ribbons;
+            for split in partial::splittings(&d.group, d.n) {
+                let image = split.image(d, chars).unwrap();
+                for (a, b) in c.boundary_action(&image).into_iter().enumerate() {
+                    let (h, psi) = c.lagrangians[a].subgroup_witness.as_ref().unwrap();
+                    let (k, theta) = c.lagrangians[b].subgroup_witness.as_ref().unwrap();
+                    assert!(
+                        partial::intertwiner(&d.group, &split, (h, psi), (k, theta)).is_some(),
+                        "{}: A = {:?}, {h:?} to {k:?}",
+                        c.name,
+                        split.kernel
+                    );
+                }
+            }
+        }
+    }
+
+    /// Lean accepts a word with a repeated letter, whose prefixes are composites.
+    #[test]
+    fn a_three_letter_word_is_certified() {
+        let c = ModularCategory::from_quantum_double(FinGroup::symmetric(3)).unwrap();
+        let ModularOrigin::Double(d) = &c.origin else {
+            unreachable!()
+        };
+        let p = c.verify_duality("exchange", None).unwrap().perm;
+        let claims = [ModularClaim::Symmetry(p.clone())];
+        let mut file = super::super::proofs(&c, &claims.iter().collect::<Vec<_>>())
+            .unwrap()
+            .pop()
+            .unwrap();
+        let mut lift = discover(
+            &c,
+            d,
+            &witnesses(&c).double_characters().unwrap().ribbons,
+            &p,
+        )
+        .unwrap();
+        lift.word = vec![0, 0, 0];
+        let at = file.source.strip_suffix("end\n").unwrap().len();
+        file.source.truncate(at);
+        assert!(
+            lift.append(
+                "Cube",
+                &c,
+                d,
+                &claims.iter().collect::<Vec<_>>(),
+                &mut file.source,
+                &mut file.names
+            )
+            .unwrap()
+        );
+        file.source.push_str("end\n");
+        assert!(file.names.contains(&"ExchangeCubeUpto1.onSimples".into()));
+        assert!(
+            file.names
+                .contains(&"ExchangeCube.Transport0.transport".into())
+        );
+        let project = LeanProject::discover();
+        if let Some(reason) = project.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        project.certify(&file.source, &file.names).unwrap();
     }
 
     fn condensing_only(c: &ModularCategory) -> Vec<usize> {
@@ -638,6 +833,32 @@ end"#
         exchange_kernel(FinGroup::alternating(4))
     }
 
+    /// The duality along a Klein four-group of `D₄` moves boundaries with a nontrivial cocycle
+    /// and needs eighth roots of unity, which no character of `D(D₄)` does.
+    #[test]
+    #[ignore = "full kernel reduction of the rank-22 character, fusion and algebra tables"]
+    fn klein_duality_of_dihedral_four_kernel() {
+        let c = ModularCategory::from_quantum_double(FinGroup::dihedral(4)).unwrap();
+        let ModularOrigin::Double(d) = &c.origin else {
+            unreachable!()
+        };
+        let w = witnesses(&c);
+        let chars = &w.double_characters().unwrap().ribbons;
+        let p = partial::splittings(&d.group, d.n)
+            .iter()
+            .filter(|s| s.kernel.iter().all(|&x| d.group.element_order(x) <= 2))
+            .map(|s| s.image(d, chars).unwrap())
+            .next()
+            .unwrap();
+        let claim = ModularClaim::Symmetry(p);
+        let file = super::super::proofs(&c, &[&claim]).unwrap().remove(0);
+        assert!(file.facts.contains(&(0, Fact::Lift)));
+        assert!(file.facts.contains(&(0, Fact::Transport)));
+        LeanProject::discover()
+            .certify(&file.source, &file.names)
+            .unwrap();
+    }
+
     #[test]
     fn partial_fourier_lift_and_boundary_transport() {
         let category = ModularCategory::from_quantum_double(FinGroup::symmetric(3)).unwrap();
@@ -678,8 +899,8 @@ end"#
         // Assert the negation in the kernel instead of matching a diagnostic.
         let neg = r#"
 open WeylLib.Topo.DoubleRep
-theorem rejectIdentity : ¬ (∀ i b t, Dihedral.exchange Exchange0.chart data labelEquiv
-    phi 2 i b t = data.χ i b t) := by decide +kernel
+theorem rejectIdentity : ¬ (∀ i b t, Exchange0.table.exchange data labelEquiv
+    phi i b t = data.χ i b t) := by decide +kernel
 #print axioms rejectIdentity
 open Exchange0.Transport0 in
 theorem rejectWrongInverse : ¬ (∀ i j, Scalar.dot phi (backward j) (fun a => backward a i) =
@@ -703,6 +924,96 @@ theorem rejectWrongInverse : ¬ (∀ i j, Scalar.dot phi (backward j) (fun a => 
             .names
             .extend(["rejectIdentity".into(), "rejectWrongInverse".into()]);
         project.certify(&trace.source, &trace.names).unwrap();
+    }
+
+    /// Verify word-search lift coverage across small nonabelian untwisted doubles:
+    /// `S₃` (2/2), `D₄` (24/24), `Q₈` (6/6), `D₅` (4/4), `D₆` (16/16) reach every S,T
+    /// symmetry, and `A₄` (12/24) reaches all 12 genuine braided autoequivalences
+    /// (excluding fake S,T symmetries like `condensing_only`).
+    #[test]
+    fn small_nonabelian_word_search_coverage() {
+        fn dfs(
+            cat: &ModularCategory,
+            i: usize,
+            perm: &mut Vec<usize>,
+            used: &mut Vec<bool>,
+            out: &mut Vec<Vec<usize>>,
+        ) {
+            if out.len() >= 100 {
+                return;
+            }
+            let rank = cat.t.len();
+            if i == rank {
+                out.push(perm.clone());
+                return;
+            }
+            for j in 0..rank {
+                if used[j] || cat.t[i] != cat.t[j] || cat.dims[i] != cat.dims[j] {
+                    continue;
+                }
+                if (0..i).any(|k| cat.s[i][k] != cat.s[j][perm[k]]) || cat.s[i][i] != cat.s[j][j] {
+                    continue;
+                }
+                used[j] = true;
+                perm[i] = j;
+                dfs(cat, i + 1, perm, used, out);
+                used[j] = false;
+            }
+        }
+        for (group, expected_total, expected_discovered) in [
+            (FinGroup::symmetric(3), 2, 2),
+            (FinGroup::dihedral(4), 24, 24),
+            (FinGroup::quaternion(), 6, 6),
+            (FinGroup::dihedral(5), 4, 4),
+            (FinGroup::alternating(4), 24, 12),
+            (FinGroup::dihedral(6), 16, 16),
+        ] {
+            let c = ModularCategory::from_quantum_double(group).unwrap();
+            let ModularOrigin::Double(d) = &c.origin else {
+                unreachable!()
+            };
+            let w = witnesses(&c);
+            let chars = &w.double_characters().unwrap().ribbons;
+            let rank = c.t.len();
+            let mut perm = vec![0; rank];
+            let mut used = vec![false; rank];
+            used[0] = true;
+            let mut syms = Vec::new();
+            dfs(&c, 1, &mut perm, &mut used, &mut syms);
+            let discovered = syms
+                .iter()
+                .filter(|p| p.iter().copied().eq(0..rank) || discover(&c, d, chars, p).is_some())
+                .count();
+            assert_eq!(
+                (syms.len(), discovered),
+                (expected_total, expected_discovered),
+                "{}",
+                d.group.name
+            );
+        }
+        // Verify Q8's nontrivial Out(Q8) lift generates both Fact::Lift and Fact::Transport
+        // across all 6 Lagrangian boundaries.
+        let q8 = ModularCategory::from_quantum_double(FinGroup::quaternion()).unwrap();
+        let ModularOrigin::Double(d) = &q8.origin else {
+            unreachable!()
+        };
+        let w = witnesses(&q8);
+        let chars = &w.double_characters().unwrap().ribbons;
+        let step = relabellings(d, chars).into_iter().next().unwrap();
+        let claim = ModularClaim::Symmetry(step.image);
+        let mut facts = vec![];
+        let mut names = vec![];
+        append(
+            &q8,
+            &w,
+            &[&claim],
+            &mut String::new(),
+            &mut names,
+            &mut facts,
+        )
+        .unwrap();
+        assert!(facts.contains(&(0, Fact::Lift)), "{facts:?}");
+        assert!(facts.contains(&(0, Fact::Transport)), "{facts:?}");
     }
 
     #[test]

@@ -381,3 +381,5 @@ mod tests {
         assert!(spin_content(&d, None, &[0b0001]).is_err());
     }
 }
+
+pub mod multiplet;

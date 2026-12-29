@@ -13,6 +13,9 @@ use crate::statement::{
 };
 use crate::token::TokenKind;
 
+/// Deepest nesting of expressions the recursive descent follows.
+const MAX_EXPR_DEPTH: usize = 256;
+
 /// Output of parsing a Weyl source file.
 #[derive(Debug, Clone)]
 pub struct Parse {
@@ -386,6 +389,33 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         None
+    }
+
+    /// Enter one more level of expression nesting. At the limit, report it, skip the rest of
+    /// the open bracket (`brackets`: its opening kind and the kinds that close it) or of the
+    /// line, finish the current node and return `false`.
+    fn enter_expr(&mut self, brackets: Option<(TokenKind, &[TokenKind])>) -> bool {
+        if self.expr_depth < MAX_EXPR_DEPTH {
+            self.expr_depth += 1;
+            return true;
+        }
+        self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
+        let mut depth = 1usize;
+        while depth > 0 {
+            let Some(kind) = self.raw_kind().filter(|k| *k != TokenKind::Newline) else {
+                break;
+            };
+            if let Some((open, close)) = brackets {
+                if kind == open {
+                    depth += 1;
+                } else if close.contains(&kind) {
+                    depth -= 1;
+                }
+            }
+            self.bump();
+        }
+        self.builder.finish_node();
+        false
     }
 
     /// Peek kind of next non-trivia token on the SAME line (does not cross a newline).
@@ -1251,18 +1281,11 @@ impl<'a> Parser<'a> {
     /// `head operand (separator operand)*`, all on one line. Operands are parsed at
     /// multiplicative precedence, so `condense A in 𝒞₁ ⊠ 𝒞₂` takes the whole product.
     fn parse_combinator_expr(&mut self, head: &'static str) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::CombinatorExpr);
         self.bump(); // head word
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
-            while !self.at_eof() && self.raw_kind() != Some(TokenKind::Newline) {
-                self.bump();
-            }
-            self.builder.finish_node();
+        if !self.enter_expr(None) {
             return;
         }
-        self.expr_depth += 1;
         self.combinator_depth += 1;
         while let Some(next) = self.peek_same_line_kind() {
             let next_idx = self.next_non_trivia_index(self.pos);
@@ -1314,7 +1337,6 @@ impl<'a> Parser<'a> {
 
     /// `Σ_{...} body` or `∏_{...} body` (binds tighter than `+`/`−`, looser than juxtaposition).
     fn parse_big_op(&mut self, kind: SyntaxKind) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(kind);
         self.bump(); // `Σ` or `∏`
         // Optional subscript domain immediately following (e.g. `_v`, `_{l ∋ v}`, `_{v ∈ V}`)
@@ -1326,15 +1348,9 @@ impl<'a> Parser<'a> {
             self.builder.finish_node();
         }
         self.eat_inline_trivia();
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
-            while !self.at_eof() && self.raw_kind() != Some(TokenKind::Newline) {
-                self.bump();
-            }
-            self.builder.finish_node();
+        if !self.enter_expr(None) {
             return;
         }
-        self.expr_depth += 1;
         if self.can_start_primary_same_line()
             || matches!(
                 self.raw_kind(),
@@ -1600,7 +1616,6 @@ impl<'a> Parser<'a> {
     /// (`{h₁, h₂ ∈ K}`, `{3−i}`, `{l out of v}`). A script that is not an expression
     /// (`{†}`, `{+}`) keeps its tokens as they are.
     fn parse_braced_script_body(&mut self) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.bump(); // `{`
         let reported = self.diagnostics.len();
         let outer = std::mem::take(&mut self.braket_operator_depth);
@@ -1650,31 +1665,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_paren_expr(&mut self) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::ParenExpr);
         self.bump(); // `(`
         self.eat_inline_trivia();
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
-            let mut depth = 1usize;
-            while !self.at_eof() && depth > 0 {
-                match self.raw_kind() {
-                    Some(TokenKind::LParen) => {
-                        depth += 1;
-                        self.bump();
-                    }
-                    Some(TokenKind::RParen) => {
-                        depth -= 1;
-                        self.bump();
-                    }
-                    Some(TokenKind::Newline) => break,
-                    _ => self.bump(),
-                }
-            }
-            self.builder.finish_node();
+        if !self.enter_expr(Some((TokenKind::LParen, &[TokenKind::RParen]))) {
             return;
         }
-        self.expr_depth += 1;
         if self.raw_kind() != Some(TokenKind::RParen) {
             self.parse_expr();
             while !self.at_eof() {
@@ -1702,30 +1698,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_set_literal(&mut self) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::SetLiteral);
         self.bump(); // `{`
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
-            let mut depth = 1usize;
-            while !self.at_eof() && depth > 0 {
-                match self.raw_kind() {
-                    Some(TokenKind::LBrace) => {
-                        depth += 1;
-                        self.bump();
-                    }
-                    Some(TokenKind::RBrace) => {
-                        depth -= 1;
-                        self.bump();
-                    }
-                    Some(TokenKind::Newline) => break,
-                    _ => self.bump(),
-                }
-            }
-            self.builder.finish_node();
+        if !self.enter_expr(Some((TokenKind::LBrace, &[TokenKind::RBrace]))) {
             return;
         }
-        self.expr_depth += 1;
         let mut has_element = false;
         while !self.at_eof() {
             self.eat_inline_trivia();
@@ -1761,31 +1738,15 @@ impl<'a> Parser<'a> {
 
     /// `[A, B]` or `[A, B]₊`
     fn parse_comm_expr(&mut self) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::CommExpr);
         self.bump(); // `[`
         self.eat_inline_trivia();
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
-            let mut depth = 1usize;
-            while !self.at_eof() && depth > 0 {
-                match self.raw_kind() {
-                    Some(TokenKind::LBracket) => {
-                        depth += 1;
-                        self.bump();
-                    }
-                    Some(TokenKind::RBracket | TokenKind::RBracketPlus) => {
-                        depth -= 1;
-                        self.bump();
-                    }
-                    Some(TokenKind::Newline) => break,
-                    _ => self.bump(),
-                }
-            }
-            self.builder.finish_node();
+        if !self.enter_expr(Some((
+            TokenKind::LBracket,
+            &[TokenKind::RBracket, TokenKind::RBracketPlus],
+        ))) {
             return;
         }
-        self.expr_depth += 1;
         if !matches!(
             self.raw_kind(),
             Some(TokenKind::RBracket | TokenKind::RBracketPlus | TokenKind::Comma)
@@ -1814,17 +1775,10 @@ impl<'a> Parser<'a> {
 
     /// `⟨vac| H_eff |vac⟩`, `⟨φ|`, or `|ψ⟩`
     fn parse_braket_expr(&mut self) {
-        const MAX_EXPR_DEPTH: usize = 256;
         self.builder.start_node(SyntaxKind::BraketExpr);
-        if self.expr_depth >= MAX_EXPR_DEPTH {
-            self.error_at_current(DiagCode::E0002, "expression nesting exceeds parser limit");
-            while !self.at_eof() && self.raw_kind() != Some(TokenKind::Newline) {
-                self.bump();
-            }
-            self.builder.finish_node();
+        if !self.enter_expr(None) {
             return;
         }
-        self.expr_depth += 1;
         self.parse_braket_body();
         self.expr_depth -= 1;
         self.builder.finish_node();

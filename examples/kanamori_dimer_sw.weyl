@@ -1,0 +1,35 @@
+model  Kanamori dimer with U = 4, Hund exchange = 1 and interorbital repulsion = 2
+
+units  E = 1
+given  Λ : open chain of 2 sites
+given  a↑, a↓, b↑, b↓ : fermion on vertices(Λ)
+given  E : energy
+given  t_a, t_b : small parameter
+given  𝒮 : spin rotations of (a↑, a↓, b↑, b↓)
+
+define H_U ≔ E Σ_i (4 a↑†_i a↑_i a↓†_i a↓_i + 4 b↑†_i b↑_i b↓†_i b↓_i)
+define H_density ≔ E Σ_i (a↑†_i a↑_i b↑†_i b↑_i + a↓†_i a↓_i b↓†_i b↓_i + 2 a↑†_i a↑_i b↓†_i b↓_i + 2 a↓†_i a↓_i b↑†_i b↑_i)
+define H_flip ≔ − E Σ_i (a↑†_i a↓_i b↓†_i b↑_i + a↓†_i a↑_i b↑†_i b↓_i)
+define H_pair ≔ E Σ_i (a↑†_i a↓†_i b↓_i b↑_i + b↑†_i b↓†_i a↓_i a↑_i)
+define H₀ ≔ H_U + H_density + H_flip + H_pair
+
+define V ≔ − t_a Σ_i (a↑†_i a↑_{i+1} + a↑†_{i+1} a↑_i + a↓†_i a↓_{i+1} + a↓†_{i+1} a↓_i) − t_b Σ_i (b↑†_i b↑_{i+1} + b↑†_{i+1} b↑_i + b↓†_i b↓_{i+1} + b↓†_{i+1} b↓_i)
+define H ≔ H₀ + V
+
+claim  H : Hermitian
+claim  H : invariant under 𝒮
+
+expand H_eff ≔ SW of H around H₀ to total order 4 in (t_a, t_b)
+
+compare H_eff with exact spectrum
+
+define M ≔ spin_manifold(H_eff, 4)
+define C0 ≔ triplet_constant(H_eff, 0, 0)
+define J20 ≔ triplet_bilinear(H_eff, 2, 0)
+define B20 ≔ triplet_biquadratic(H_eff, 2, 0)
+define B22 ≔ triplet_biquadratic(H_eff, 2, 2)
+claim  C0 = 2
+claim  J20 = 1/5
+claim  B20 = 0
+claim  B22 = −64/375
+claim  spin_dot(M, 2, 2, 2) = B22

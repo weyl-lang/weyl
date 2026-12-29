@@ -747,8 +747,7 @@ fn pipeline_ising_square_lattice() {
     assert!(x_c.agreed_rational.is_none());
 }
 
-/// A declared torus smaller than the clusters is a different model from the plane, and a
-/// lattice with two sites per cell has no single-band instantiation.
+/// A declared torus smaller than the clusters is a different model from the plane.
 #[test]
 fn tori_the_clusters_wrap_around_are_refused() {
     let refusal = |source: String| {
@@ -769,8 +768,46 @@ fn tori_the_clusters_wrap_around_are_refused() {
         .replace("torus (L by M)", "torus (L by 6)")
         .replace("/ (L M)", "/ L");
     assert!(refusal(narrow).contains("a lattice of 6 rows"));
-    let honeycomb = SQUARE.replace("square lattice", "honeycomb lattice");
-    assert!(refusal(honeycomb).contains("several sites per unit cell"));
+}
+
+/// Three bonds per unit cell give −3J²/4. Their Bloch sum is
+/// −J(1 + exp(ik₁) + exp(ik₂)), with modulus 3J at Γ and J at (π,π).
+#[test]
+fn honeycomb_bloch_bands() {
+    let source = include_str!("../../../examples/ising_honeycomb_pcut.weyl");
+    let short = source.replace("Σ_{i ∈ vertices(Λ)}", "Σ_i");
+    let abbreviated = CompileSession::from_source("honeycomb.weyl", short).check();
+    assert!(!abbreviated.has_errors(), "{:?}", abbreviated.diagnostics);
+    let report = CompileSession::from_source("honeycomb.weyl", source)
+        .run_pipeline_with(
+            &weylc::PlanOverrides::new(),
+            weyl_mcp::SessionBudget::default(),
+        )
+        .unwrap();
+    let coeff = |name: &str, order: usize| {
+        let s = report
+            .series
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name}: {:?}", report.series));
+        let TirKernel::SeriesTable { coeffs, .. } = &s.kernel else {
+            panic!()
+        };
+        coeffs[order].clone()
+    };
+    assert_eq!(coeff("e₀", 0), ratio(-2, 1));
+    assert_eq!(coeff("e₀", 2), ratio(-3, 4));
+    assert_eq!(coeff("Δ", 1), ratio(-3, 1));
+    // arXiv:2402.15389, Eq. (37), hx=0, hz=J/2, energies multiplied by two.
+    assert_eq!(coeff("Δ", 2), ratio(-3, 4));
+    assert_eq!(coeff("Δ", 3), ratio(-3, 4));
+    assert_eq!(coeff("Δ", 4), ratio(-81, 64));
+    assert_eq!(coeff("Eπ", 1), ratio(-1, 1));
+    assert_eq!(coeff("Eπ.upper", 1), ratio(1, 1));
+    assert_eq!(coeff("Δ.upper", 1), ratio(3, 1));
+    for shift in ["0,0", "-1,0", "0,-1"] {
+        assert_eq!(coeff(&format!("ω.t01[{shift}]"), 1), ratio(-1, 1));
+    }
 }
 
 /// The triangular lattice has three bonds per site and six neighbours: the vacuum energy
@@ -1051,4 +1088,28 @@ define e₀ ≔ ⟨vac| K |vac⟩ / L
     assert_eq!(shifted_bulk, bulk);
     assert_eq!(shifted_end[0], &end[0] - &ratio(1, 1));
     assert_eq!(shifted_end[1..], end[1..]);
+}
+
+/// The exact rotation X = (4 X′ + 3 Z′)/5 gives −9/25 per bond at first
+/// order. A flipped spin breaks two bonds and hops with amplitude −16/25.
+#[test]
+fn tilted_field_pcut_rotates_the_perturbation_with_the_number_operator() {
+    let program = ISING
+        .split("estimate")
+        .next()
+        .unwrap()
+        .replace("− h Σ_i σᶻ_i", "− 3 h Σ_i σˣ_i − 4 h Σ_i σᶻ_i")
+        .replace("to total order 8", "to total order 2");
+    let session = CompileSession::from_source("tilted.weyl", program);
+    let report = session
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", session.render_diagnostics(&d)));
+    for (name, constant, first) in [("e₀", -5, -9), ("ω.t[1]", 0, -16), ("Δ", 10, 4)] {
+        let s = report.series.iter().find(|s| s.name == name).unwrap();
+        let TirKernel::SeriesTable { coeffs, .. } = &s.kernel else {
+            panic!()
+        };
+        assert_eq!(coeffs[0], ratio(constant, 1));
+        assert_eq!(coeffs[1], ratio(first, 25));
+    }
 }

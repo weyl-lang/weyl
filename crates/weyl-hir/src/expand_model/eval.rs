@@ -9,28 +9,6 @@ impl Expander {
         );
     }
 
-    pub(super) fn push_generated(&mut self, text: &str, origin: Span) {
-        let start = self.out.len() as u32;
-        self.out.push_str(text);
-        self.chunks.push(Chunk {
-            out_start: start,
-            out_end: self.out.len() as u32,
-            copied_from: None,
-            origin,
-        });
-    }
-
-    pub(super) fn push_copied(&mut self, text: &str, orig_start: u32) {
-        let start = self.out.len() as u32;
-        self.out.push_str(text);
-        self.chunks.push(Chunk {
-            out_start: start,
-            out_end: self.out.len() as u32,
-            copied_from: Some(orig_start),
-            origin: Span::new(self.file, orig_start, orig_start + text.len() as u32),
-        });
-    }
-
     pub(super) fn fresh_name(&mut self, base: &str) -> String {
         let mut name = base.to_string();
         while self.used_names.contains(&name) {
@@ -134,6 +112,7 @@ impl Expander {
             .cloned()
             .unwrap_or_else(|| SmolStr::new("Λ"));
         let name = SmolStr::new(self.fresh_name("σ"));
+        self.qubit(&name, CellSet::Edges, &lattice);
         self.pre_lines
             .push(format!("given  {name} : qubit on edges({lattice})"));
         self.field = Some(name.clone());
@@ -146,14 +125,28 @@ impl Expander {
         base: &str,
         index: &str,
         body: &str,
-        domain: &str,
+        index_domain: FamilyIndex,
+        expr: Core,
     ) -> String {
+        let domain = domain_text(&index_domain);
         let rhs = format!("{body} for {index} ∈ {domain}");
         if let Some(existing) = self.family_defs.get(&normalise(&rhs)) {
             return existing.clone();
         }
         let base = self.fresh_name(base);
         let full = format!("{base}_{index}");
+        let origin = match &expr {
+            Core::Written(span) => *span,
+            _ => self.origin,
+        };
+        self.before(
+            origin,
+            Step::Define {
+                name: base.as_str().into(),
+                family: Some(index_domain),
+                expr,
+            },
+        );
         self.pre_lines.push(format!("define {full} ≔ {rhs}"));
         self.family_bodies.insert(
             base.clone(),
@@ -179,7 +172,7 @@ impl Expander {
         }
     }
 
-    fn family_term(&mut self, fam: Fam, sign: i64, coeff: Vec<String>, lattice: &str) -> MTerm {
+    fn family_term(&mut self, fam: Fam, sign: i64, coeff: Vec<Factor>, lattice: &str) -> MTerm {
         let l_idx = self.fresh_index("l");
         let (full, index) = match &fam {
             Fam::Star(field) => {
@@ -188,7 +181,14 @@ impl Expander {
                     "A",
                     &v_idx,
                     &format!("∏_{{{l_idx} ∋ {v_idx}}} {field}ˣ_{l_idx}"),
-                    &format!("vertices({lattice})"),
+                    family_index(&v_idx, CellSet::Vertices, lattice),
+                    Core::generator(field, PauliAxis::X, &l_idx).big(
+                        true,
+                        &l_idx,
+                        Some(DomainExpr::IncidentEdges {
+                            vertex: v_idx.as_str().into(),
+                        }),
+                    ),
                 );
                 (full, v_idx)
             }
@@ -198,7 +198,14 @@ impl Expander {
                     "B",
                     &p_idx,
                     &format!("∏_{{{l_idx} ∈ ∂{p_idx}}} {field}ᶻ_{l_idx}"),
-                    &format!("plaquettes({lattice})"),
+                    family_index(&p_idx, CellSet::Plaquettes, lattice),
+                    Core::generator(field, PauliAxis::Z, &l_idx).big(
+                        true,
+                        &l_idx,
+                        Some(DomainExpr::BoundaryEdges {
+                            plaquette: p_idx.as_str().into(),
+                        }),
+                    ),
                 );
                 (full, p_idx)
             }
@@ -208,7 +215,16 @@ impl Expander {
                     "F",
                     &l_idx,
                     &format!("{field}{axis}_{l_idx}"),
-                    &format!("edges({lattice})"),
+                    family_index(&l_idx, CellSet::Edges, lattice),
+                    Core::generator(
+                        field,
+                        if *electric {
+                            PauliAxis::Z
+                        } else {
+                            PauliAxis::X
+                        },
+                        &l_idx,
+                    ),
                 );
                 (full, l_idx)
             }
@@ -218,6 +234,7 @@ impl Expander {
             sign,
             coeff,
             fam,
+            expr: Core::family(&full, &index).at(self.origin),
             text: format!("Σ_{index} {full}"),
             family: Some(SmolStr::new(full)),
         }
@@ -230,14 +247,20 @@ impl Expander {
         match &node.shape {
             OperandShape::Construction { head, .. } => {
                 let before = self.diagnostics.len();
+                let parent = std::mem::replace(&mut self.origin, node.span);
                 let val = self.eval_combinator(node);
+                self.origin = parent;
                 let expansion = match &val {
                     Val::Model(m) => render_terms(&m.terms),
                     Val::Op(o) => render_terms(&o.terms),
                     Val::Matter(m) => format!(
                         "{}{} Σ_v τˣ_v  (matter on vertices; realised on the lattice after gauging)",
                         if m.sign < 0 { "− " } else { "" },
-                        m.coeff.join(" ")
+                        m.coeff
+                            .iter()
+                            .map(|c| c.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     ),
                     Val::Modular(t) => format!("{} with {} anyons", t.description(), t.rank()),
                     Val::Topo(t) => format!("topological order {} with {} anyons", t.name, t.dim()),
@@ -249,7 +272,7 @@ impl Expander {
                     } => {
                         format!("{method} of {of} around {around} to {order}")
                     }
-                    Val::Core(t) => t.clone(),
+                    Val::Core(t) => t.text.clone(),
                     Val::Failed => "⟨rejected⟩".to_string(),
                 };
                 self.constructs.push(Construct {
@@ -269,17 +292,17 @@ impl Expander {
                 let children = &node.parts;
                 if children.len() == 1 {
                     match self.eval(&children[0]) {
-                        Val::Core(_) => Val::Core(text),
+                        Val::Core(_) => Val::Core(node.into()),
                         other => other,
                     }
                 } else {
-                    Val::Core(text)
+                    Val::Core(node.into())
                 }
             }
             OperandShape::Signed { negative } => {
                 let negative = *negative;
                 let Some(inner) = node.parts.first() else {
-                    return Val::Core(text);
+                    return Val::Core(node.into());
                 };
                 match self.eval(inner) {
                     Val::Model(mut m) if negative => {
@@ -294,7 +317,7 @@ impl Expander {
                         m.sign = -m.sign;
                         Val::Matter(m)
                     }
-                    Val::Core(_) => Val::Core(text),
+                    Val::Core(_) => Val::Core(node.into()),
                     other => other,
                 }
             }
@@ -318,12 +341,12 @@ impl Expander {
                     };
                 }
                 let Some((last, scalars)) = node.parts.split_last() else {
-                    return Val::Core(text);
+                    return Val::Core(node.into());
                 };
-                let scalar_texts: Vec<String> = scalars.iter().map(|n| n.text.clone()).collect();
+                let scalar_texts: Vec<Factor> = scalars.iter().map(Factor::from).collect();
                 // Only `scalar … scalar model` is a scaled model.
                 if scalars.iter().any(Operand::has_construction) {
-                    return Val::Core(text);
+                    return Val::Core(node.into());
                 }
                 match self.eval(last) {
                     Val::Model(m) => Val::Model(self.scale_model(m, &scalar_texts)),
@@ -333,7 +356,7 @@ impl Expander {
                         Val::Matter(m)
                     }
                     Val::Failed => Val::Failed,
-                    _ => Val::Core(text),
+                    _ => Val::Core(node.into()),
                 }
             }
             OperandShape::Name => {
@@ -349,16 +372,16 @@ impl Expander {
                 } else if let Some(t) = self.topos.get(&name) {
                     Val::Topo(t.clone())
                 } else {
-                    Val::Core(text)
+                    Val::Core(node.into())
                 }
             }
-            _ => Val::Core(text),
+            _ => Val::Core(node.into()),
         }
     }
 
     /// Multiply a model by scalar factors. Away from unit coefficient a boundary refinement
     /// is no longer claimed: it only holds where the term dominates.
-    fn scale_model(&self, mut m: ModelVal, scalars: &[String]) -> ModelVal {
+    fn scale_model(&self, mut m: ModelVal, scalars: &[Factor]) -> ModelVal {
         for t in &mut m.terms {
             t.coeff.splice(0..0, scalars.iter().cloned());
         }
@@ -369,10 +392,9 @@ impl Expander {
     }
 
     fn eval_binary(&mut self, node: &Operand) -> Val {
-        let text = node.text.clone();
         let (OperandShape::Binary(Some(op)), [lhs, rhs]) = (&node.shape, node.parts.as_slice())
         else {
-            return Val::Core(text);
+            return Val::Core(node.into());
         };
         let span = node.span;
         let (l, r) = (self.eval(lhs), self.eval(rhs));
@@ -403,7 +425,7 @@ impl Expander {
                         };
                         Val::Op(add_op(add_op(lhs, a, 1), Val::Op(b), sign))
                     }
-                    _ => Val::Core(text),
+                    _ => Val::Core(node.into()),
                 }
             }
             Operator::Dot | Operator::Star => match (l, r) {
@@ -417,7 +439,7 @@ impl Expander {
                     m.coeff.insert(0, s);
                     Val::Matter(m)
                 }
-                _ => Val::Core(text),
+                _ => Val::Core(node.into()),
             },
             Operator::BoxTimes => match (l, r) {
                 (Val::Topo(a), Val::Topo(b)) => Val::Topo(a.deligne(&b)),
@@ -436,7 +458,7 @@ impl Expander {
                     Val::Failed
                 }
             },
-            _ => Val::Core(text),
+            _ => Val::Core(node.into()),
         }
     }
 
@@ -477,7 +499,7 @@ impl Expander {
                         let parameter = self.small_params.iter().find(|p| {
                             b.terms
                                 .iter()
-                                .all(|t| t.coeff.iter().any(|c| c == p.as_str()))
+                                .all(|t| t.coeff.iter().any(|c| c.text == p.as_str()))
                         });
                         topo.require(match parameter {
                             Some(p) => FixedPointCondition::ParameterZero(p.clone()),
@@ -513,6 +535,7 @@ impl Expander {
             sign,
             coeff: Vec::new(),
             fam: Fam::Core,
+            expr: Core::Written(node.span),
             text: format!("({core})"),
             family: None,
         };
@@ -553,6 +576,7 @@ impl Expander {
             Val::Model(model) => model,
             Val::Matter(m) => {
                 let field = self.fresh_name("τ");
+                self.qubit(&field, CellSet::Vertices, &m.ty.lattice);
                 self.pre_lines.push(format!(
                     "given {field} : qubit on vertices({})",
                     m.ty.lattice
@@ -561,6 +585,9 @@ impl Expander {
                 let term = MTerm {
                     sign: m.sign,
                     coeff: m.coeff,
+                    expr: Core::generator(&field, PauliAxis::X, &i)
+                        .big(false, &i, Some(DomainExpr::Vertices(m.ty.lattice.clone())))
+                        .at(self.origin),
                     text: format!("Σ_{{{i} ∈ vertices({})}} {field}ˣ_{i}", m.ty.lattice),
                     fam: Fam::Matter(field.into(), Box::new(m.ty.clone())),
                     family: None,
@@ -804,13 +831,17 @@ impl Expander {
 
     /// The core terms of an operand of `integrate out`: its text, or the expansion of the
     /// constructions written in it.
-    fn core_text(&mut self, operand: &Operand) -> Option<String> {
+    pub(super) fn core_text(&mut self, operand: &Operand) -> Option<String> {
         if !operand.has_construction() {
             return Some(operand.text.clone());
         }
         match self.eval(operand) {
-            Val::Model(model) => Some(format!("({})", render_terms(&model.terms))),
-            Val::Op(op) => Some(format!("({})", render_terms(&op.terms))),
+            Val::Model(ModelVal { terms, .. }) | Val::Op(OpVal { terms, .. }) => {
+                self.plan
+                    .expressions
+                    .insert(operand.span, Core::terms(&terms));
+                Some(format!("({})", render_terms(&terms)))
+            }
             Val::Failed => None,
             _ => {
                 self.error(
@@ -947,10 +978,7 @@ impl Expander {
             }
         };
         let lattice = ty.lattice.to_string();
-        let flux: Vec<String> = operands
-            .get(2)
-            .map(|n| vec![n.text.clone()])
-            .unwrap_or_default();
+        let flux: Vec<Factor> = operands.get(2).map(|n| vec![n.into()]).unwrap_or_default();
         let field = if let Some(m) = rest.as_ref().filter(|m| !m.only_matter()) {
             if let Some(field) = self
                 .gauge_fields
@@ -960,6 +988,7 @@ impl Expander {
                 field.clone()
             } else {
                 let field = self.fresh_name("σ");
+                self.qubit(&field, CellSet::Edges, &lattice);
                 self.pre_lines
                     .push(format!("given {field} : qubit on edges({lattice})"));
                 SmolStr::new(field)
@@ -1070,19 +1099,22 @@ impl Expander {
         }
         let field = self.ensure_field();
         let condenses_e = algebra.iter().any(|a| a == "e");
-        let term = match (&given.dangling, condenses_e) {
+        let dangling = given.dangling.map(|(d, i)| (d, self.fresh_index(&i)));
+        let term = match (&dangling, condenses_e) {
             (Some((d, i)), true) => {
                 let full = self.ensure_family(
                     "P",
                     i,
                     &format!("{field}ᶻ_{{{d}_{i}}} {field}ᶻ_{{h_{i}}} {field}ᶻ_{{{d}_{{{i}+1}}}}"),
-                    &format!("cells({boundary})"),
+                    family_index(i, CellSet::Cells, &boundary),
+                    Core::rough(&field, d, i),
                 );
                 self.note_excitation(&field, "m", &full);
                 MTerm {
                     sign: 1,
                     coeff: Vec::new(),
                     fam: Fam::Rough(boundary.clone()),
+                    expr: Core::family(&full, i).at(span),
                     text: format!("Σ_{i} {full}"),
                     family: Some(SmolStr::new(full)),
                 }
@@ -1091,6 +1123,7 @@ impl Expander {
                 sign: 1,
                 coeff: Vec::new(),
                 fam: Fam::DanglingX(boundary.clone()),
+                expr: Core::dangling(&field, d, i, &boundary).at(span),
                 text: format!("Σ_{i} {field}ˣ_{{{d}_{i}}}"),
                 family: None,
             },
@@ -1109,7 +1142,15 @@ impl Expander {
                 // A smooth termination is already the m-condensing fixed point: the truncated
                 // stars of the bulk are its boundary terms, and nothing has to be added.
                 let lattice = bulk.ty.lattice.to_string();
-                self.family_term(Fam::Star(field), 1, vec!["0".to_string()], &lattice)
+                self.family_term(
+                    Fam::Star(field),
+                    1,
+                    vec![Factor {
+                        text: "0".into(),
+                        expr: Core::Zero,
+                    }],
+                    &lattice,
+                )
             }
         };
 
@@ -1121,6 +1162,27 @@ impl Expander {
         } else {
             format!("({})", render_terms(&bulk.terms))
         };
+        let bulk_expr = if self.models.contains_key(bulk_node.text.as_str()) {
+            Core::Written(bulk_node.span)
+        } else {
+            Core::terms(&bulk.terms).at(bulk_node.span)
+        };
+        self.after(
+            span,
+            Step::Define {
+                name: SmolStr::new(&fix),
+                family: None,
+                expr: bulk_expr.plus(Core::terms(std::slice::from_ref(&term)), true),
+            },
+        );
+        self.after(
+            span,
+            Step::Condenses {
+                boundary: boundary.clone(),
+                anyons: algebra.clone(),
+                place: CondensationPlace::FixedPoint(SmolStr::new(&fix)),
+            },
+        );
         self.post_lines.push(format!(
             "define {fix} ≔ {bulk_text} − ({})",
             render_terms(std::slice::from_ref(&term))
@@ -1196,11 +1258,13 @@ impl Expander {
                 );
                 return Val::Failed;
             };
+            let i = self.fresh_index(&i);
             let field = self.ensure_field();
             for t in &operand_terms {
                 match &t.fam {
                     Fam::Rough(b) if *b == boundary => terms.push(MTerm {
                         fam: Fam::DanglingX(boundary.clone()),
+                        expr: Core::dangling(&field, &d, &i, &boundary).at(span),
                         text: format!("Σ_{i} {field}ˣ_{{{d}_{i}}}"),
                         family: None,
                         ..t.clone()
@@ -1212,10 +1276,12 @@ impl Expander {
                             &format!(
                                 "{field}ᶻ_{{{d}_{i}}} {field}ᶻ_{{h_{i}}} {field}ᶻ_{{{d}_{{{i}+1}}}}"
                             ),
-                            &format!("cells({boundary})"),
+                            family_index(&i, CellSet::Cells, &boundary),
+                            Core::rough(&field, &d, &i),
                         );
                         terms.push(MTerm {
                             fam: Fam::Rough(boundary.clone()),
+                            expr: Core::family(&full, &i).at(span),
                             text: format!("Σ_{i} {full}"),
                             family: Some(SmolStr::new(full)),
                             ..t.clone()
@@ -1303,5 +1369,13 @@ impl Expander {
                 Val::Failed
             }
         }
+    }
+}
+
+fn family_index(index: &str, cells: CellSet, lattice: &str) -> FamilyIndex {
+    FamilyIndex {
+        var: index.into(),
+        cells: Some(SiteSet::new(cells, lattice)),
+        labels: Vec::new(),
     }
 }

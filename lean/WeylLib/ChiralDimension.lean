@@ -73,8 +73,12 @@ variable {r : ℕ} [NeZero r] (C : Input p r)
 
 abbrev DimensionCheck (n : ℕ) :=
   C.dim 0 = 1 ∧
-  (∀ i, C.dim i = 1 ∨ (∃ k : Fin n, 4*k.val < n ∧
-    C.dim i * power (generator p) k.val ≐ 1 + power (generator p) (2*k.val))) ∧
+  (∀ i, C.dim i = 1 ∨
+    (∃ k : Fin n, 4*k.val < n ∧
+      C.dim i * power (generator p) k.val ≐ 1 + power (generator p) (2*k.val)) ∨
+    (∃ k₁ k₂ : Fin n, 4*k₁.val < n ∧ 4*k₂.val < n ∧
+      C.dim i * power (generator p) (k₁.val + k₂.val) ≐
+        (1 + power (generator p) (2*k₁.val)) * (1 + power (generator p) (2*k₂.val)))) ∧
   (∀ a b, C.dim a * C.dim b ≐ total fun c => if C.N a b c then C.dim c else 0)
 
 theorem positive {n : ℕ} (root : Scalar.eval z p.lower + z ^ p.lower.length = 0)
@@ -82,11 +86,27 @@ theorem positive {n : ℕ} (root : Scalar.eval z p.lower + z ^ p.lower.length = 
     (hc : C.DimensionCheck n) : (C.symbols z).Positive := by
   constructor
   · intro i
-    rcases hc.2.1 i with h|⟨k,hk,h⟩
+    rcases hc.2.1 i with h|⟨k,hk,h⟩|⟨k₁,k₂,hk₁,hk₂,h⟩
     · simp [symbols,h]
     · apply angle hk hz
       simpa only [symbols,eval_add,eval_mul root,power_eval root, generator_eval root,
         eval_one] using eval_same (z := z) h
+    · have hne : z ≠ 0 := hz ▸ Complex.exp_ne_zero _
+      have ha := angle hk₁ hz ((1 + z ^ (2 * k₁.val)) * (z ^ k₁.val)⁻¹)
+        (by rw [mul_assoc,inv_mul_cancel₀ (pow_ne_zero _ hne),mul_one])
+      have hb := angle hk₂ hz ((1 + z ^ (2 * k₂.val)) * (z ^ k₂.val)⁻¹)
+        (by rw [mul_assoc,inv_mul_cancel₀ (pow_ne_zero _ hne),mul_one])
+      have hev := eval_same (z := z) h
+      simp only [eval_add,eval_mul root,power_eval root,generator_eval root,eval_one] at hev
+      have hx : (C.symbols z).dim i =
+          ((1 + z ^ (2 * k₁.val)) * (z ^ k₁.val)⁻¹) *
+          ((1 + z ^ (2 * k₂.val)) * (z ^ k₂.val)⁻¹) := by
+        apply mul_right_cancel₀ (pow_ne_zero (k₁.val + k₂.val) hne)
+        change eval z (C.dim i) * z ^ (k₁.val + k₂.val) = _
+        rw [hev,pow_add]
+        field_simp [pow_ne_zero _ hne]
+      rw [hx,← ha.2,← hb.2,← Complex.ofReal_mul,Complex.ofReal_re]
+      exact ⟨mul_pos ha.1 hb.1,rfl⟩
   · simp [symbols,hc.1]
   · intro a b
     simpa only [symbols,eval_mul root,eval_total,eval_ite,eval_zero] using!

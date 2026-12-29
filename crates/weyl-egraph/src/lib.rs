@@ -501,6 +501,105 @@ impl SirRewriter {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SirRule {
+    pub name: String,
+    #[serde(default)]
+    pub duality: Option<Duality>,
+    #[serde(default)]
+    pub pattern: Vec<TermTemplate>,
+    #[serde(default)]
+    pub replacement: Vec<TermTemplate>,
+    #[serde(default)]
+    pub conserved_axis: Option<weyl_canonical::PauliAxis>,
+    #[serde(default)]
+    pub lean: bool,
+}
+fn apply_hadamard(model: &mut SirModel) {
+    use weyl_canonical::PauliAxis::{X, Y, Z};
+    let swap = |a| match a {
+        X => Z,
+        Y => Y,
+        Z => X,
+    };
+    for t in &mut model.terms {
+        let mut negative = false;
+        for f in &mut t.local.factors {
+            negative ^= f.axis == Y;
+            f.axis = swap(f.axis);
+        }
+        if negative {
+            for (_, q) in &mut t.coeff.terms {
+                *q = -q.clone();
+            }
+        }
+        if let Some(op) = &mut t.tags.op_ty {
+            let grades: &mut [PauliGrade] = match &mut op.reps.pauli {
+                GradeSet::Single(g) => std::slice::from_mut(g),
+                GradeSet::Mixed(gs) => gs.as_mut_slice(),
+            };
+            for g in grades {
+                for a in g.factors.values_mut() {
+                    *a = swap(*a);
+                }
+            }
+        }
+    }
+    for a in &mut model.conserved_axes {
+        *a = swap(*a);
+    }
+    model.duality = match model.duality {
+        None => Some(Duality::Hadamard),
+        Some(Duality::Hadamard) => None,
+    };
+}
+
+pub fn physical_model(mut model: SirModel) -> SirModel {
+    if model.duality.is_some() {
+        apply_hadamard(&mut model);
+    }
+    model
+}
+
+impl SirRule {
+    pub fn instantiate(&self, source: &SirModel) -> Result<SirModel, String> {
+        if self.name.is_empty()
+            || (self.pattern.is_empty()
+                && (self.duality.is_none() && self.conserved_axis.is_none()
+                    || !self.replacement.is_empty()))
+        {
+            return Err("named nonempty rule required".into());
+        }
+        let mut candidate = source.clone();
+        let mut index = candidate.terms.len();
+        for t in &self.pattern {
+            let i = candidate
+                .terms
+                .iter()
+                .position(|x| x == t)
+                .ok_or("rule pattern not present")?;
+            index = index.min(i);
+            candidate.terms.remove(i);
+        }
+        candidate
+            .terms
+            .splice(index..index, self.replacement.clone());
+        if let Some(Duality::Hadamard) = self.duality {
+            if !source.fermi.is_empty() {
+                return Err("Hadamard duality requires a spin model".into());
+            }
+            apply_hadamard(&mut candidate);
+        }
+        if let Some(axis) = self.conserved_axis
+            && !candidate.conserved_axes.contains(&axis)
+        {
+            candidate.conserved_axes.push(axis);
+        }
+        Ok(candidate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use smol_str::SmolStr;
@@ -930,104 +1029,5 @@ mod tests {
             assert_eq!(normal_form(&simple), normal_form(&m), "case {case}");
             assert!(model_cost(&simple) <= model_cost(&m), "case {case}");
         }
-    }
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SirRule {
-    pub name: String,
-    #[serde(default)]
-    pub duality: Option<Duality>,
-    #[serde(default)]
-    pub pattern: Vec<TermTemplate>,
-    #[serde(default)]
-    pub replacement: Vec<TermTemplate>,
-    #[serde(default)]
-    pub conserved_axis: Option<weyl_canonical::PauliAxis>,
-    #[serde(default)]
-    pub lean: bool,
-}
-fn apply_hadamard(model: &mut SirModel) {
-    use weyl_canonical::PauliAxis::{X, Y, Z};
-    let swap = |a| match a {
-        X => Z,
-        Y => Y,
-        Z => X,
-    };
-    for t in &mut model.terms {
-        let mut negative = false;
-        for f in &mut t.local.factors {
-            negative ^= f.axis == Y;
-            f.axis = swap(f.axis);
-        }
-        if negative {
-            for (_, q) in &mut t.coeff.terms {
-                *q = -q.clone();
-            }
-        }
-        if let Some(op) = &mut t.tags.op_ty {
-            let grades: &mut [PauliGrade] = match &mut op.reps.pauli {
-                GradeSet::Single(g) => std::slice::from_mut(g),
-                GradeSet::Mixed(gs) => gs.as_mut_slice(),
-            };
-            for g in grades {
-                for a in g.factors.values_mut() {
-                    *a = swap(*a);
-                }
-            }
-        }
-    }
-    for a in &mut model.conserved_axes {
-        *a = swap(*a);
-    }
-    model.duality = match model.duality {
-        None => Some(Duality::Hadamard),
-        Some(Duality::Hadamard) => None,
-    };
-}
-
-pub fn physical_model(mut model: SirModel) -> SirModel {
-    if model.duality.is_some() {
-        apply_hadamard(&mut model);
-    }
-    model
-}
-
-impl SirRule {
-    pub fn instantiate(&self, source: &SirModel) -> Result<SirModel, String> {
-        if self.name.is_empty()
-            || (self.pattern.is_empty()
-                && (self.duality.is_none() && self.conserved_axis.is_none()
-                    || !self.replacement.is_empty()))
-        {
-            return Err("named nonempty rule required".into());
-        }
-        let mut candidate = source.clone();
-        let mut index = candidate.terms.len();
-        for t in &self.pattern {
-            let i = candidate
-                .terms
-                .iter()
-                .position(|x| x == t)
-                .ok_or("rule pattern not present")?;
-            index = index.min(i);
-            candidate.terms.remove(i);
-        }
-        candidate
-            .terms
-            .splice(index..index, self.replacement.clone());
-        if let Some(Duality::Hadamard) = self.duality {
-            if !source.fermi.is_empty() {
-                return Err("Hadamard duality requires a spin model".into());
-            }
-            apply_hadamard(&mut candidate);
-        }
-        if let Some(axis) = self.conserved_axis
-            && !candidate.conserved_axes.contains(&axis)
-        {
-            candidate.conserved_axes.push(axis);
-        }
-        Ok(candidate)
     }
 }

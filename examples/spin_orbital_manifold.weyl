@@ -1,0 +1,27 @@
+model  One electron in two degenerate orbitals on a dimer
+
+units  U = 1
+given  Λ : open chain of 2 sites
+given  a↑, a↓, b↑, b↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+given  𝒮 : spin rotations of (a↑, a↓, b↑, b↓)
+
+define H₀ ≔ U Σ_i (a↑†_i a↑_i a↓†_i a↓_i + b↑†_i b↑_i b↓†_i b↓_i)
+define V ≔ − t Σ_i (a↑†_i b↑_i + b↑†_i a↑_i + a↓†_i b↓_i + b↓†_i a↓_i)
+define H ≔ H₀ + V
+claim  H : invariant under 𝒮
+expand H_eff ≔ SW of H around H₀ to O(t³)
+
+define M ≔ spin_manifold(H_eff, 1)
+define copies ≔ spin_multiplicity(M, 1)
+claim  M : Hermitian
+define D ≔ spin_invariant_dimension(M)
+define states ≔ spin_dimension(M)
+define T2 ≔ spin_moment(M, 2, 2)
+claim  copies = 4
+claim  states = 8
+claim  D = 16
+claim  T2 = 8
+define mixing ≔ spin_entry(M, 1, 0, 1, 1)
+claim  mixing = −1

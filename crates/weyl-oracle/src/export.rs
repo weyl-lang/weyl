@@ -456,7 +456,7 @@ fn sw_terms(terms: &[weyl_sir::FermiTerm]) -> Vec<Value> {
         .iter()
         .map(|term| {
             json!({
-                "re":term.re.to_string(),"im":term.im.to_string(),
+                "re":term.coeff.re.to_string(),"im":term.coeff.im.to_string(),
                 "create":term.create,"annihilate":term.annihilate,
                 "spin":term.spin,"bose":term.bose
             })

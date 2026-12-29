@@ -176,6 +176,16 @@ impl Elaborator {
         span: Span,
     ) {
         let subject = self.claim_subject(name, target.node.as_ref(), props);
+        self.checked_property(name, subject, props, span);
+    }
+
+    pub(super) fn checked_property(
+        &mut self,
+        name: &SmolStr,
+        subject: ClaimSubject,
+        props: &[Property],
+        span: Span,
+    ) {
         let hamiltonian_ok = self.check_claim_property(name, subject, props, span);
         if let Some(sym) = props.iter().find_map(|p| match p {
             Property::InvariantUnder(group) => Some(group),

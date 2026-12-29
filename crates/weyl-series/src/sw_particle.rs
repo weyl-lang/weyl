@@ -130,7 +130,7 @@ fn local(d: usize, n_fermi: usize, factors: &Factors) -> Result<Matrix, String> 
 }
 
 /// The distinct eigenvalues of a Hermitian matrix with rational spectrum, ascending.
-fn levels(h: &Matrix) -> Result<Vec<Q>, String> {
+pub(crate) fn levels(h: &Matrix) -> Result<Vec<Q>, String> {
     let d = h.len();
     // Faddeev–LeVerrier: `M₁ = 1`, `c_{d−k} = −tr(h M_k)/k`, `M_{k+1} = h M_k + c_{d−k}`.
     let mut coeffs = vec![Q::zero(); d + 1];
@@ -169,7 +169,7 @@ fn levels(h: &Matrix) -> Result<Vec<Q>, String> {
 }
 
 /// The projector on the level `e`: `Π_{e′ ≠ e} (h − e′)/(e − e′)`.
-fn projector(h: &Matrix, all: &[Q], e: &Q) -> Result<Matrix, String> {
+pub(crate) fn projector(h: &Matrix, all: &[Q], e: &Q) -> Result<Matrix, String> {
     let d = h.len();
     let mut p = identity(d);
     for other in all.iter().filter(|o| *o != e) {
@@ -326,11 +326,7 @@ fn levels_of(cell: &FermiSwModel, effective: &EffectiveHamiltonian) -> Result<Le
                 .map(|&SpinPower { spin, shift, m2 }| (spin, shift, m2))
                 .collect(),
         };
-        add_scaled(
-            &mut h,
-            &local(d, n_fermi, &factors)?,
-            &C::new(term.re.clone(), term.im.clone()),
-        );
+        add_scaled(&mut h, &local(d, n_fermi, &factors)?, &term.coeff.clone());
     }
     if (0..d).any(|i| (0..d).any(|j| h[i][j] != h[j][i].conj())) {
         return Err("the unperturbed Hamiltonian of a cell is not Hermitian".into());
@@ -512,7 +508,7 @@ fn amplitudes(
                     cache.insert(on.clone(), entry);
                 }
             }
-            let c = C::new(term.re.clone(), term.im.clone());
+            let c = term.coeff.clone();
             let c = if group_neg { -c } else { c };
             for (&excited, on) in &cells {
                 let mut weight = c.clone();
@@ -652,7 +648,7 @@ pub fn one_particle_bands(
                     cache.insert(on.clone(), entry);
                 }
             }
-            let c = C::new(term.re.clone(), term.im.clone());
+            let c = term.coeff.clone();
             let c = if group_neg { -c } else { c };
             let parts: Vec<(Hop, &Local)> = cells.iter().map(|(&u, on)| (u, &cache[on])).collect();
             let others = |skip: &[usize]| {
@@ -792,8 +788,7 @@ mod tests {
                 annihilate: vec![0],
                 bose: Vec::new(),
                 spin: Vec::new(),
-                re: q(1, 1),
-                im: q(0, 1),
+                coeff: C::new(q(1, 1), q(0, 1)),
             }],
             perturbations: vec![(SmolStr::new("t"), Vec::new())],
             higher: Vec::new(),
@@ -815,6 +810,7 @@ mod tests {
             probes: Vec::new(),
             dressed_probes: Vec::new(),
             physical: BTreeMap::new(),
+            kind: weyl_sir::SwExpansionKind::SchriefferWolff,
         };
         // Per-cell H_eff at order 1: -c†_0 c_1 - c†_1 c_0.
         let effective = EffectiveHamiltonian {
@@ -832,22 +828,21 @@ mod tests {
                         annihilate: vec![1],
                         bose: Vec::new(),
                         spin: Vec::new(),
-                        re: q(-1, 1),
-                        im: q(0, 1),
+                        coeff: C::new(q(-1, 1), q(0, 1)),
                     },
                     FermiTerm {
                         create: vec![1],
                         annihilate: vec![0],
                         bose: Vec::new(),
                         spin: Vec::new(),
-                        re: q(-1, 1),
-                        im: q(0, 1),
+                        coeff: C::new(q(-1, 1), q(0, 1)),
                     },
                 ],
             )],
             transfers: vec![vec!["0".into()]],
             reduced: None,
             dressed: BTreeMap::new(),
+            generator_poles: Vec::new(),
             cell: Some(CellModes {
                 fermion_at: vec![(0, 0, 0, 0), (1, 0, 0, 0)],
                 boson_at: Vec::new(),
@@ -879,16 +874,14 @@ mod tests {
                     annihilate: vec![0],
                     bose: Vec::new(),
                     spin: Vec::new(),
-                    re: q(1, 1),
-                    im: q(0, 1),
+                    coeff: C::new(q(1, 1), q(0, 1)),
                 },
                 FermiTerm {
                     create: vec![1],
                     annihilate: vec![1],
                     bose: Vec::new(),
                     spin: Vec::new(),
-                    re: q(1, 1),
-                    im: q(0, 1),
+                    coeff: C::new(q(1, 1), q(0, 1)),
                 },
             ],
             perturbations: vec![(SmolStr::new("t"), Vec::new())],
@@ -911,6 +904,7 @@ mod tests {
             probes: Vec::new(),
             dressed_probes: Vec::new(),
             physical: BTreeMap::new(),
+            kind: weyl_sir::SwExpansionKind::SchriefferWolff,
         };
         let effective = EffectiveHamiltonian {
             name: SmolStr::new("two_band"),
@@ -932,38 +926,35 @@ mod tests {
                         annihilate: vec![2],
                         bose: Vec::new(),
                         spin: Vec::new(),
-                        re: q(-1, 1),
-                        im: q(0, 1),
+                        coeff: C::new(q(-1, 1), q(0, 1)),
                     },
                     FermiTerm {
                         create: vec![2],
                         annihilate: vec![0],
                         bose: Vec::new(),
                         spin: Vec::new(),
-                        re: q(-1, 1),
-                        im: q(0, 1),
+                        coeff: C::new(q(-1, 1), q(0, 1)),
                     },
                     FermiTerm {
                         create: vec![1],
                         annihilate: vec![3],
                         bose: Vec::new(),
                         spin: Vec::new(),
-                        re: q(-2, 1),
-                        im: q(0, 1),
+                        coeff: C::new(q(-2, 1), q(0, 1)),
                     },
                     FermiTerm {
                         create: vec![3],
                         annihilate: vec![1],
                         bose: Vec::new(),
                         spin: Vec::new(),
-                        re: q(-2, 1),
-                        im: q(0, 1),
+                        coeff: C::new(q(-2, 1), q(0, 1)),
                     },
                 ],
             )],
             transfers: vec![vec!["0".into()]],
             reduced: None,
             dressed: BTreeMap::new(),
+            generator_poles: Vec::new(),
             cell: Some(CellModes {
                 fermion_at: vec![(0, 0, 0, 0), (0, 0, 0, 1), (1, 0, 0, 0), (1, 0, 0, 1)],
                 boson_at: Vec::new(),
@@ -1033,14 +1024,14 @@ mod tests {
                 },
             ],
             physical: BTreeMap::from([(0, 3)]),
+            kind: weyl_sir::SwExpansionKind::SchriefferWolff,
             h0: vec![
                 FermiTerm {
                     create: vec![0],
                     annihilate: vec![0],
                     bose: Vec::new(),
                     spin: Vec::new(),
-                    re: q(1, 1),
-                    im: q(0, 1),
+                    coeff: C::new(q(1, 1), q(0, 1)),
                 },
                 FermiTerm {
                     create: Vec::new(),
@@ -1051,8 +1042,7 @@ mod tests {
                         shift: 0,
                         m2: 1,
                     }],
-                    re: q(2, 1),
-                    im: q(0, 1),
+                    coeff: C::new(q(2, 1), q(0, 1)),
                 },
                 FermiTerm {
                     create: Vec::new(),
@@ -1063,8 +1053,7 @@ mod tests {
                         shift: 0,
                         m2: 1,
                     }],
-                    re: q(2, 1),
-                    im: q(0, 1),
+                    coeff: C::new(q(2, 1), q(0, 1)),
                 },
                 FermiTerm {
                     create: Vec::new(),
@@ -1082,8 +1071,7 @@ mod tests {
                             m2: 1,
                         },
                     ],
-                    re: q(-10, 1),
-                    im: q(0, 1),
+                    coeff: C::new(q(-10, 1), q(0, 1)),
                 },
             ],
             perturbations: vec![("t".into(), Vec::new())],
@@ -1106,6 +1094,7 @@ mod tests {
             transfers: vec![vec!["0".into()]],
             reduced: None,
             dressed: BTreeMap::new(),
+            generator_poles: Vec::new(),
             cell: Some(CellModes {
                 fermion_at: vec![(0, 0, 0, 0)],
                 boson_at: Vec::new(),

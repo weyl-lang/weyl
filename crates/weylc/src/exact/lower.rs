@@ -62,14 +62,6 @@ struct Reader<'a> {
     bound: Vec<String>,
 }
 
-fn is_inverse(script: &Script) -> bool {
-    matches!(
-        script,
-        Script::Sup(entries)
-            if matches!(entries.as_slice(), [Written::Negate(one)] if one.integer() == Some(1))
-    )
-}
-
 impl Reader<'_> {
     fn is_element(&self, name: &str) -> bool {
         self.scope.elements.iter().any(|e| e == name) || self.bound.iter().any(|b| b == name)
@@ -80,29 +72,17 @@ impl Reader<'_> {
     }
 
     fn group(&self, term: &Written) -> Result<GroupTerm, LowerError> {
-        match term {
-            Written::Number(_) if term.integer() == Some(1) => Ok(GroupTerm::One),
-            Written::Name(name) if self.is_element(name) => Ok(GroupTerm::Var(name.to_string())),
-            Written::Name(name) => Err(LowerError::unbound(name, "a group element in scope")),
-            Written::Paren(inner) if inner.len() == 1 => self.group(&inner[0]),
-            Written::Scripted { base, scripts } if scripts.iter().all(is_inverse) => {
-                let base = self.group(base)?;
-                Ok(scripts.iter().fold(base, |g, _| g.inv()))
-            }
-            Written::Product(factors) => {
-                let mut factors = factors.iter();
-                let first = self.group(factors.next().expect("a product has factors"))?;
-                factors.try_fold(first, |product, factor| {
-                    Ok(product.times(self.group(factor)?))
-                })
-            }
-            Written::Binary {
-                operator: Operator::Dot | Operator::Star,
-                lhs,
-                rhs,
-            } => Ok(self.group(lhs)?.times(self.group(rhs)?)),
-            _ => Err(LowerError::new("expected a group element")),
-        }
+        GroupTerm::read(
+            term,
+            &|name| {
+                if self.is_element(name) {
+                    Ok(())
+                } else {
+                    Err(LowerError::unbound(name, "a group element in scope"))
+                }
+            },
+            &|| LowerError::new("expected a group element"),
+        )
     }
 
     /// `|N|` of a declared group or subgroup.
@@ -284,7 +264,11 @@ impl Reader<'_> {
                     None if self.scope.unknowns.iter().any(|u| u == name) => {
                         Ok(Term::Unknown(name.to_string()))
                     }
-                    None if name == "Ω" => Ok(Term::Vacuum),
+                    None if weyl_types::prelude::reference_state(name)
+                        == Some(weyl_types::prelude::ReferenceState::RibbonVacuum) =>
+                    {
+                        Ok(Term::Vacuum)
+                    }
                     None => Err(LowerError::unbound(name, "a defined ribbon element")),
                 }
             }

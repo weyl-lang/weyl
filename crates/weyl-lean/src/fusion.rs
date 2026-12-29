@@ -96,11 +96,16 @@ pub fn contraction_source(cert: &Coordinates, n: u32) -> Result<(String, Vec<Str
 
 /// Complex realization shared by cyclic, character and chiral certificates.
 pub(crate) fn complex_field(source: &mut String, n: u32) {
+    source.push_str("abbrev K := ℂ\n");
+    complex_root(source, n);
+}
+
+/// The root of unity `z` of order `n` in `K = ℂ`, and its minimal polynomial `phi`.
+pub(crate) fn complex_root(source: &mut String, n: u32) {
     let phi = weyl_num::cyclotomic_polynomial(n);
     writeln!(
         source,
-        r#"abbrev K := ℂ
-def z : K := Complex.exp (2 * Real.pi * Complex.I / {n})
+        r#"def z : K := Complex.exp (2 * Real.pi * Complex.I / {n})
 def phi : RibbonCheck.Value := {:?}
 theorem relation : Scalar.eval z phi + z ^ phi.length = 0 := by
   have h : IsPrimitiveRoot z {n} := Complex.isPrimitiveRoot_exp {n} (by decide)"#,
@@ -157,7 +162,6 @@ fn representations(group: &weyl_group::FinGroup, w: &FusionWitness) -> Result<()
     let phi = weyl_num::cyclotomic_polynomial(n);
     let mut source = format!(
         r#"import WeylLib.DoubleSymbols
-import Mathlib.Algebra.Group.MinimalAxioms
 open WeylLib.Topo.DoubleRep RibbonCheck
 noncomputable section
 set_option maxHeartbeats 8000000

@@ -31,7 +31,7 @@ structure FourierLift (G : Type) [Group G] [Fintype G] [DecidableEq G] where
   phase : G → G → ℂ
   P : G → G → G → ℂ
   split : ∀ a, proj a * key a = a
-  stable : ∀ a t, proj (source a t) = proj a
+  stable : ∀ a t, proj (source a t) = source (proj a) (proj t)
   idem : ∀ a, proj (proj a) = proj a
   unitKey : key 1 = 1
   unitPhase : ∀ t, phase 1 t = 1
@@ -47,7 +47,7 @@ structure FourierLift (G : Type) [Group G] [Fintype G] [DecidableEq G] where
   vacuum : ∀ b, ∑ u, P 1 b u = if b = 1 then 1 else 0
   twiceGrade : ∀ a b, ∑ u, P a b u * phase a u = if b = source a (proj a) then 1 else 0
   twiceAct : ∀ a t u, ∑ c, P a c u * phase c t =
-    if u = proj a * t * (proj a)⁻¹ * (proj t)⁻¹ then 1 else 0
+    if u = proj a * (t * (proj t)⁻¹) * (proj a)⁻¹ then 1 else 0
   pentagon : ∀ a b, key (a * source b (key a)) = key b * key a
   tensorAct : ∀ a b t, phase (a * source b (key a)) t = phase a t * phase b t
   keyAct : ∀ a t, key a * proj t = proj t * key (source a (proj t))
@@ -223,7 +223,8 @@ private lemma doubleGrade {a : G} {x : X.carrier} (h : X.data.grade a x = x) (b 
   by_cases e : b = (L.proj a)⁻¹ * a * L.proj a <;> simp [e]
 
 private lemma doubleAct {a : G} {x : X.carrier} (h : X.data.grade a x = x) (t : G) :
-    L.act (L.obj X) t x = X.data.act (L.proj a * t * (L.proj a)⁻¹) x := by
+    L.act (L.obj X) t x =
+      X.data.act (L.proj a * (t * (L.proj t)⁻¹) * (L.proj a)⁻¹ * L.proj t) x := by
   change (∑ c, (L.phase c t • L.act X (L.proj t)).comp (L.grade X c)) x = _
   simp only [LinearMap.sum_apply,LinearMap.comp_apply,L.grade_apply h,map_sum,map_smul,
     LinearMap.smul_apply,L.act_apply (moved h _),L.neutral,one_smul,L.idem,
@@ -239,7 +240,7 @@ def control (X : DoubleRep G) (f : G → G) : Module.End ℂ X.carrier :=
 private lemma control_apply (f : G → G) {a : G} {x : X.carrier} (h : X.data.grade a x = x) :
     control X f x = X.data.act (f a) x := delta (fun b => X.data.act (f b)) h
 
-private lemma undo (X : DoubleRep G) (f : G → G) (stable : ∀ a t, f (source a t) = f a) :
+private lemma undo (X : DoubleRep G) (f : G → G) (stable : ∀ a, f (source a (f a)⁻¹) = f a) :
     (control X f).comp (control X (fun a => (f a)⁻¹)) = LinearMap.id := by
   apply homogeneous_ext (X := X)
   intro a x h
@@ -251,8 +252,8 @@ private lemma undo (X : DoubleRep G) (f : G → G) (stable : ∀ a t, f (source 
 complement, giving a natural isomorphism to the identity. -/
 def square (X : DoubleRep G) : L.obj (L.obj X) ≅ X :=
   isoOfEquiv (LinearEquiv.ofLinearMap (control X L.proj) (control X fun a => (L.proj a)⁻¹)
-    (undo X L.proj L.stable) (by
-      simpa using undo X (fun a => (L.proj a)⁻¹) (by simp [L.stable]))) (by
+    (undo X L.proj (by simp [L.idem,source])) (by
+      simpa using undo X (fun a => (L.proj a)⁻¹) (by simp [L.idem,source]))) (by
     apply maps_of_comp
     · intro b
       change (control X L.proj).comp (L.grade (L.obj X) b) =
@@ -271,7 +272,9 @@ def square (X : DoubleRep G) : L.obj (L.obj X) ≅ X :=
       intro a x h
       rw [LinearMap.comp_apply,LinearMap.comp_apply,control_apply _ h,L.doubleAct h,
         control_apply _ (moved h _),L.stable,X.data.product _ _ x (X.mem x),
-        X.data.product _ _ x (X.mem x),inv_mul_cancel_right])
+        X.data.product _ _ x (X.mem x)]
+      congr 2
+      simp [source,L.idem,mul_assoc])
 
 /-- The Fourier transform is its own quasi-inverse. -/
 def involutive : L.functor ⋙ L.functor ≅ 𝟭 _ :=
@@ -473,7 +476,9 @@ private lemma joinsBraid (X Y : DoubleRep G) :
         X.data.act (source b u) x) := by
     by_cases e : L.P b c u = 0
     · simp [e]
-    rw [(L.sector _ _ _ e).2,← L.stable b u,L.split]
+    have h := L.split (source b u)
+    rw [L.stable,(L.sector _ _ _ e).1,source,inv_one,one_mul,mul_one] at h
+    rw [(L.sector _ _ _ e).2,h]
   simp only [flatten,← Finset.sum_smul,L.crossing,ite_smul,one_smul,zero_smul]
   simp
 

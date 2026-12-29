@@ -82,6 +82,11 @@ pub static GIVEN: &[Production] = &[
         parse: dataset,
     },
     Production {
+        kind: SyntaxKind::ModelOmissionDecl,
+        form: "omitted interaction|model assumption [\"DESCRIPTION\"] [at scale VALUE] [on TARGET, …]",
+        parse: model_omission,
+    },
+    Production {
         kind: SyntaxKind::FusionCategoryDecl,
         form: "fusion category Fibonacci|Vec(G) [with F[a, b, c, d, e, f] = r]",
         parse: fusion_category,
@@ -108,7 +113,7 @@ pub static GIVEN: &[Production] = &[
     },
     Production {
         kind: SyntaxKind::SpinRotationsDecl,
-        form: "spin rotations of (c↑, c↓)",
+        form: "spin rotations of (c↑, c↓ [, d↑, d↓, …])",
         parse: spin_rotations,
     },
     Production {
@@ -574,7 +579,7 @@ fn subgroup(p: &mut Phrase<'_, '_>) -> bool {
     p.words(&["subgroup", "of"]) && p.name()
 }
 
-fn unit_expr(p: &mut Phrase<'_, '_>) -> bool {
+pub(crate) fn unit_expr(p: &mut Phrase<'_, '_>) -> bool {
     if !p.eat(TokenKind::Ident) {
         return false;
     }
@@ -620,6 +625,29 @@ fn dataset(p: &mut Phrase<'_, '_>) -> bool {
     while p.eat(TokenKind::Comma) {
         if !data_column(p) {
             return false;
+        }
+    }
+    true
+}
+
+fn model_omission(p: &mut Phrase<'_, '_>) -> bool {
+    let head = (p.word("omitted") && p.one_of(&["interaction", "term", "coupling", "effect"]))
+        || (p.word("model") && p.one_of(&["assumption", "idealization"]));
+    if !head {
+        return false;
+    }
+    let _ = crate::statement::string(p);
+    if p.words(&["at", "scale"]) && !p.rational() {
+        return false;
+    }
+    if p.word("on") {
+        if !p.name() {
+            return false;
+        }
+        while p.eat(TokenKind::Comma) {
+            if !p.name() {
+                return false;
+            }
         }
     }
     true

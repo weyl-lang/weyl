@@ -170,7 +170,7 @@ fn energy_fn<'a>(
         let mut a = t.annihilate.clone();
         c.sort_unstable();
         a.sort_unstable();
-        t.im.is_zero()
+        t.coeff.im.is_zero()
             && c == a
             && t.bose
                 .iter()
@@ -183,7 +183,7 @@ fn energy_fn<'a>(
         let mut e = Rational::zero();
         for t in h0 {
             if let Ok(Some((_, negative, k))) = act_mixed(t, s, two_s, bose_max_occ) {
-                let x = &t.re * &k.rational();
+                let x = &t.coeff.re * &k.rational();
                 e = if negative { &e - &x } else { &e + &x };
             }
         }
@@ -255,8 +255,8 @@ fn manifold(
 
 fn coefficient(t: &FermiTerm, p: u64, i_unit: u64) -> Option<u64> {
     Some(add(
-        residue(&t.re, p)?,
-        mul(residue(&t.im, p)?, i_unit, p),
+        residue(&t.coeff.re, p)?,
+        mul(residue(&t.coeff.im, p)?, i_unit, p),
         p,
     ))
 }
@@ -748,8 +748,7 @@ mod tests {
 
     fn boson_term(mode: u32, create: u16, annihilate: u16) -> FermiTerm {
         FermiTerm {
-            re: Rational::one(),
-            im: Rational::zero(),
+            coeff: weyl_canonical::CRational::new(Rational::one(), Rational::zero()),
             create: Vec::new(),
             annihilate: Vec::new(),
             bose: vec![BosePower {

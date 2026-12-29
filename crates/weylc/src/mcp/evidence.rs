@@ -43,31 +43,67 @@ pub(super) fn claims(output: &CheckOutput) -> Vec<Value> {
 #[derive(Default)]
 pub(super) struct Evidence {
     source: String,
+    result_format: ResultFormat,
     claims: Vec<Value>,
     runs: Vec<Value>,
-    pending: BTreeMap<(String, String), Vec<CompilerObligation>>,
+    pending: BTreeMap<(String, Option<u32>, String), Vec<CompilerObligation>>,
     resolved: Vec<Value>,
 }
 
 impl Evidence {
     pub(super) fn begin(&mut self, header: &ReplayHeader, checked: &CheckOutput) {
         self.source = header.source_sha256.clone();
+        self.result_format = header.result_format;
         self.claims = claims(checked);
     }
     pub(super) fn record(&mut self, entry: &ReplayEntry, run: &RunRecord) {
         for t in &run.telemetry {
-            let subject = t
-                .oracle
+            // A pending oracle may have no observable yet. Conversely, two
+            // comparisons of the same observable can ask different questions.
+            // A plan can ask the same node to compare a different target,
+            // sector, data file or order. A weaker test cannot close the
+            // original obligation. Extra execution time changes no claim.
+            let mut scope = t
+                .expansion_scope
                 .as_ref()
-                .map(|o| o.observable.clone())
+                .map(ToString::to_string)
                 .unwrap_or_default();
-            let key = (t.node.clone(), subject);
+            if (t.node.starts_with("oracle.")
+                || t.node.starts_with("compare.")
+                || t.node.starts_with("infer."))
+                && let (Some(id), Some(graph)) = (t.graph_node, &run.graph)
+                && let Some(params) = graph.nodes[weyl_hir::NodeId::from_raw(id)]
+                    .params
+                    .as_object()
+            {
+                // Omit runtime reports added by the executor.
+                let inputs = params
+                    .iter()
+                    .filter(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            "compared"
+                                | "comparisons"
+                                | "unreduced_control"
+                                | "sha256"
+                                | "max_wall_ms"
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                let mut inputs = json!(inputs);
+                if let Some(order) = t.inferred_order {
+                    inputs["order"] = json!(order);
+                }
+                scope = inputs.to_string();
+            }
+            let key = (t.node.clone(), t.graph_node, scope);
             if !t.obligations.is_empty() {
                 self.pending
                     .entry(key)
                     .or_default()
                     .extend(t.obligations.iter().cloned());
-            } else if t.status == "done"
+            } else if t.graph_node.is_some()
+                && matches!(t.status.as_str(), "done" | "pass")
                 && t.oracle.as_ref().is_none_or(|o| o.verdict == "pass")
                 && let Some(prior) = self.pending.remove(&key)
             {
@@ -96,10 +132,13 @@ impl Evidence {
         if !files.is_empty() {
             record["data_files"] = json!(files);
         }
+        if let Some(trace) = run.result.get("prediction_trace") {
+            record["prediction_trace"] = trace.clone();
+        }
         self.runs.push(record);
     }
     pub(super) fn finish(self, bytes: &[u8]) -> Value {
-        json!({"schema":"weyl.evidence","compiler_version":env!("CARGO_PKG_VERSION"),"source_sha256":self.source,"replay_sha256":sha256_hex(bytes),"claims":self.claims,"runs":self.runs,"obligations":{"resolved":self.resolved,"pending":self.pending.into_values().flatten().collect::<Vec<_>>()}})
+        json!({"schema":"weyl.evidence","result_format":self.result_format,"compiler_version":env!("CARGO_PKG_VERSION"),"source_sha256":self.source,"replay_sha256":sha256_hex(bytes),"claims":self.claims,"runs":self.runs,"obligations":{"resolved":self.resolved,"pending":self.pending.into_values().flatten().collect::<Vec<_>>()}})
     }
 }
 

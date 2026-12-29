@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use weyl_syntax::ast::term::{Operator, Script, Term as Written};
 
 /// Finite group stored via flat Cayley multiplication and inverse tables.
 ///
@@ -626,6 +627,100 @@ impl FinGroup {
     }
 }
 
+/// A term denoting a group element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupTerm {
+    Var(String),
+    One,
+    Mul(Box<GroupTerm>, Box<GroupTerm>),
+    Inv(Box<GroupTerm>),
+}
+
+impl GroupTerm {
+    pub fn var(name: &str) -> Self {
+        Self::Var(name.to_string())
+    }
+
+    pub fn times(self, rhs: Self) -> Self {
+        Self::Mul(Box::new(self), Box::new(rhs))
+    }
+
+    pub fn inv(self) -> Self {
+        Self::Inv(Box::new(self))
+    }
+
+    /// The group element a term spells: `1`, a name, an inverse, a product. `name` accepts
+    /// or refuses a variable, and `other` is the error for anything that is no element.
+    pub fn read<E>(
+        term: &Written,
+        name: &impl Fn(&str) -> Result<(), E>,
+        other: &impl Fn() -> E,
+    ) -> Result<Self, E> {
+        match term {
+            Written::Number(_) if term.integer() == Some(1) => Ok(Self::One),
+            Written::Name(variable) => {
+                name(variable)?;
+                Ok(Self::var(variable))
+            }
+            Written::Paren(inner) if inner.len() == 1 => Self::read(&inner[0], name, other),
+            Written::Scripted { base, scripts } if scripts.iter().all(is_inverse) => {
+                let base = Self::read(base, name, other)?;
+                Ok(scripts.iter().fold(base, |g, _| g.inv()))
+            }
+            Written::Product(factors) => Self::read_product(factors, name, other),
+            Written::Binary {
+                operator: Operator::Dot | Operator::Star,
+                lhs,
+                rhs,
+            } => Ok(Self::read(lhs, name, other)?.times(Self::read(rhs, name, other)?)),
+            _ => Err(other()),
+        }
+    }
+
+    /// The product of a nonempty run of factors.
+    pub fn read_product<E>(
+        factors: &[Written],
+        name: &impl Fn(&str) -> Result<(), E>,
+        other: &impl Fn() -> E,
+    ) -> Result<Self, E> {
+        let (first, rest) = factors.split_first().ok_or_else(other)?;
+        rest.iter()
+            .try_fold(Self::read(first, name, other)?, |product, factor| {
+                Ok(product.times(Self::read(factor, name, other)?))
+            })
+    }
+}
+
+/// Whether a script is the superscript `⁻¹`.
+fn is_inverse(script: &Script) -> bool {
+    matches!(
+        script,
+        Script::Sup(entries)
+            if matches!(entries.as_slice(), [Written::Negate(one)] if one.integer() == Some(1))
+    )
+}
+
+impl fmt::Display for GroupTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Var(v) => write!(f, "{v}"),
+            Self::One => write!(f, "1"),
+            Self::Mul(a, b) => {
+                let paren = |t: &GroupTerm| matches!(t, GroupTerm::Mul(..));
+                if paren(b) {
+                    write!(f, "{a} ({b})")
+                } else {
+                    write!(f, "{a} {b}")
+                }
+            }
+            Self::Inv(a) => match a.as_ref() {
+                GroupTerm::Var(_) | GroupTerm::One => write!(f, "{a}⁻¹"),
+                _ => write!(f, "({a})⁻¹"),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,49 +840,5 @@ mod tests {
         assert_eq!(s3.double_cosets(&[0], &[0]), 6);
         assert_eq!(s3.double_cosets(z2, z3), 1);
         assert!(FinGroup::from_table("bad", &[vec![0, 1], vec![1, 1]]).is_none());
-    }
-}
-
-/// A term denoting a group element.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GroupTerm {
-    Var(String),
-    One,
-    Mul(Box<GroupTerm>, Box<GroupTerm>),
-    Inv(Box<GroupTerm>),
-}
-
-impl GroupTerm {
-    pub fn var(name: &str) -> Self {
-        Self::Var(name.to_string())
-    }
-
-    pub fn times(self, rhs: Self) -> Self {
-        Self::Mul(Box::new(self), Box::new(rhs))
-    }
-
-    pub fn inv(self) -> Self {
-        Self::Inv(Box::new(self))
-    }
-}
-
-impl fmt::Display for GroupTerm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Var(v) => write!(f, "{v}"),
-            Self::One => write!(f, "1"),
-            Self::Mul(a, b) => {
-                let paren = |t: &GroupTerm| matches!(t, GroupTerm::Mul(..));
-                if paren(b) {
-                    write!(f, "{a} ({b})")
-                } else {
-                    write!(f, "{a} {b}")
-                }
-            }
-            Self::Inv(a) => match a.as_ref() {
-                GroupTerm::Var(_) | GroupTerm::One => write!(f, "{a}⁻¹"),
-                _ => write!(f, "({a})⁻¹"),
-            },
-        }
     }
 }

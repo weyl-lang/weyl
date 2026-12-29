@@ -35,6 +35,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use weyl_num::Rational;
+use weyl_num::interp::UPoly;
 
 /// Why no estimate could be formed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,97 +86,12 @@ impl fmt::Display for PadeError {
 
 impl std::error::Error for PadeError {}
 
-// =============================================================================
-// Polynomials over ℚ (coefficients in ascending order, no trailing zeros)
-// =============================================================================
-
-type Poly = Vec<Rational>;
-
-fn trim(mut p: Poly) -> Poly {
-    while p.last().is_some_and(Rational::is_zero) {
-        p.pop();
-    }
-    p
-}
-
-fn degree(p: &Poly) -> Option<usize> {
-    p.len().checked_sub(1)
-}
-
-fn sub(a: &Poly, b: &Poly) -> Poly {
-    let mut out = vec![Rational::zero(); a.len().max(b.len())];
-    for (i, c) in a.iter().enumerate() {
-        out[i] = c.clone();
-    }
-    for (i, c) in b.iter().enumerate() {
-        out[i] = &out[i] - c;
-    }
-    trim(out)
-}
-
-fn mul(a: &Poly, b: &Poly) -> Poly {
-    if a.is_empty() || b.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![Rational::zero(); a.len() + b.len() - 1];
-    for (i, x) in a.iter().enumerate() {
-        for (j, y) in b.iter().enumerate() {
-            out[i + j] = &out[i + j] + &(x * y);
-        }
-    }
-    trim(out)
-}
-
-/// Quotient and remainder of `a / b`, `b ≠ 0`.
-fn div_rem(a: &Poly, b: &Poly) -> (Poly, Poly) {
-    let db = degree(b).expect("division by the zero polynomial");
-    let lead = &b[db];
-    let mut rem = a.clone();
-    let mut quo = vec![Rational::zero(); a.len().saturating_sub(db)];
-    while let Some(dr) = degree(&rem) {
-        if dr < db {
-            break;
-        }
-        let c = &rem[dr] / lead;
-        for (i, y) in b.iter().enumerate() {
-            rem[dr - db + i] = &rem[dr - db + i] - &(&c * y);
-        }
-        quo[dr - db] = c;
-        rem = trim(rem);
-    }
-    (trim(quo), rem)
-}
-
-fn gcd(a: &Poly, b: &Poly) -> Poly {
-    let (mut x, mut y) = (a.clone(), b.clone());
-    while !y.is_empty() {
-        let (_, r) = div_rem(&x, &y);
-        x = y;
-        y = r;
-    }
-    x
-}
-
-fn scale(p: &Poly, c: &Rational) -> Poly {
-    p.iter().map(|x| x * c).collect()
-}
-
 fn eval_f64(p: &[f64], x: (f64, f64)) -> (f64, f64) {
     let mut acc = (0.0, 0.0);
     for &c in p.iter().rev() {
         acc = (acc.0 * x.0 - acc.1 * x.1 + c, acc.0 * x.1 + acc.1 * x.0);
     }
     acc
-}
-
-fn derivative_poly(p: &[Rational]) -> Poly {
-    let out: Poly = p
-        .iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, c)| c * &Rational::from_i64(i as i64))
-        .collect();
-    trim(out)
 }
 
 fn derivative(p: &[f64]) -> Vec<f64> {
@@ -336,50 +252,55 @@ fn log_derivative(series: &[Rational]) -> Result<Vec<Rational>, PadeError> {
 
 /// The minimal rational reconstruction `P/Q ≡ D (mod x^{L+M+1})` with `deg P ≤ L`,
 /// `deg Q ≤ M`, reduced and normalised; `Err` says why `[L/M]` does not exist.
-fn reconstruct(d: &[Rational], l: usize, m: usize) -> Result<(Poly, Poly), String> {
+fn reconstruct(d: &[Rational], l: usize, m: usize) -> Result<(UPoly, UPoly), String> {
     let modulus_degree = l + m + 1;
-    let mut r0: Poly = vec![Rational::zero(); modulus_degree];
+    let truncated = UPoly::new(d[..modulus_degree].to_vec());
+    let mut r0 = vec![Rational::zero(); modulus_degree];
     r0.push(Rational::one());
-    let mut r1: Poly = trim(d[..modulus_degree].to_vec());
+    let mut r0 = UPoly::new(r0);
+    let mut r1 = truncated.clone();
     // Invariant: r_i ≡ t_i · D (mod x^{L+M+1}).
-    let mut t0: Poly = Vec::new();
-    let mut t1: Poly = vec![Rational::one()];
-    while degree(&r1).is_some_and(|dr| dr > l) {
-        let (q, r) = div_rem(&r0, &r1);
-        let t = sub(&t0, &mul(&q, &t1));
+    let mut t0 = UPoly::zero();
+    let mut t1 = UPoly::constant(Rational::one());
+    while r1.degree().is_some_and(|dr| dr > l) {
+        let (q, r) = r0.div_rem(&r1);
+        let t = t0.sub(&q.mul(&t1));
         r0 = r1;
         r1 = r;
         t0 = t1;
         t1 = t;
     }
     let (mut p, mut q) = (r1, t1);
-    if degree(&q).is_none_or(|dq| dq > m) {
+    if q.degree().is_none_or(|dq| dq > m) {
         return Err("no denominator of the requested degree".to_string());
     }
-    let g = gcd(&p, &q);
-    if degree(&g).is_some_and(|dg| dg > 0) {
-        p = div_rem(&p, &g).0;
-        q = div_rem(&q, &g).0;
+    let g = p.gcd(&q);
+    if g.degree().is_some_and(|dg| dg > 0) {
+        p = p.div_rem(&g).0;
+        q = q.div_rem(&g).0;
     }
-    if q[0].is_zero() {
+    let Ok(norm) = q.coeffs()[0].inv() else {
         return Err(
             "the denominator vanishes at the origin, so the series is not matched".to_string(),
         );
-    }
-    let norm = Rational::one() / q[0].clone();
-    p = scale(&p, &norm);
-    q = scale(&q, &norm);
+    };
+    p = p.scale(&norm);
+    q = q.scale(&norm);
     // Matching condition on the original series.
-    let lhs = mul(&q, &trim(d[..modulus_degree].to_vec()));
-    let diff = sub(&lhs, &p);
-    if diff.iter().take(modulus_degree).any(|c| !c.is_zero()) {
+    let diff = q.mul(&truncated).sub(&p);
+    if diff
+        .coeffs()
+        .iter()
+        .take(modulus_degree)
+        .any(|c| !c.is_zero())
+    {
         return Err("the reduced form does not match the series to the required order".to_string());
     }
     Ok((p, q))
 }
 
-fn to_f64(p: &Poly) -> Vec<f64> {
-    p.iter().map(Rational::to_f64).collect()
+fn to_f64(p: &UPoly) -> Vec<f64> {
+    p.coeffs().iter().map(Rational::to_f64).collect()
 }
 
 /// Relative distance below which a pole and a zero count as a defect pair.
@@ -405,7 +326,7 @@ impl From<String> for Unusable {
 
 /// The physical pole and residue of `P/Q`, or why the approximant is unusable. The
 /// physical pole is the smallest positive real pole; it must have a positive residue.
-fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
+fn physical_pole(p: &UPoly, q: &UPoly) -> Result<(f64, f64), Unusable> {
     let (pf, qf) = (to_f64(p), to_f64(q));
     let poles = roots(&qf)?;
     let zeros = roots(&pf)?;
@@ -436,16 +357,13 @@ fn physical_pole(p: &Poly, q: &Poly) -> Result<(f64, f64), Unusable> {
     }
     // Reject exact multiple poles using the exact polynomial gcd(Q, Q') and near-multiple
     // poles where two roots of Q cluster at the physical pole.
-    let q_poly: Poly = q.to_vec();
-    let q_mult = gcd(&q_poly, &derivative_poly(&q_poly));
-    if degree(&q_mult).is_some_and(|d| d >= 1) {
-        let mf: Vec<f64> = q_mult.iter().map(Rational::to_f64).collect();
-        if roots(&mf)?
+    let q_mult = q.gcd(&q.derivative());
+    if q_mult.degree().is_some_and(|d| d >= 1)
+        && roots(&to_f64(&q_mult))?
             .iter()
             .any(|z| (z.0 - pole).hypot(z.1) <= DEFECT_TOLERANCE * pole)
-        {
-            return Err("the physical pole is not simple".to_string().into());
-        }
+    {
+        return Err("the physical pole is not simple".to_string().into());
     }
     let cluster_count = poles
         .iter()
@@ -509,31 +427,28 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
             };
             if let Some(same) = family
                 .iter_mut()
-                .find(|a| a.numerator == p && a.denominator == q)
+                .find(|a| a.numerator == p.coeffs() && a.denominator == q.coeffs())
             {
                 same.requested.push((l as u32, m as u32));
                 continue;
             }
-            if degree(&q) == Some(0) {
+            if q.degree() == Some(0) {
                 rejected.push(reject("reduces to a polynomial: no pole".to_string()));
                 continue;
             }
             match physical_pole(&p, &q) {
                 Ok((pole, residue)) => {
                     // Linear denominator 1 + q₁x: pole −1/q₁, residue P(pole)/q₁, exactly.
-                    let rational = (degree(&q) == Some(1)).then(|| {
-                        let x = -(Rational::one() / q[1].clone());
-                        let mut value = Rational::zero();
-                        for c in p.iter().rev() {
-                            value = &(&value * &x) + c;
-                        }
-                        let residue = &value / &q[1];
+                    let rational = (q.degree() == Some(1)).then(|| {
+                        let slope = &q.coeffs()[1];
+                        let x = -(Rational::one() / slope.clone());
+                        let residue = &p.eval(&x) / slope;
                         (x, residue)
                     });
                     family.push(Approximant {
                         requested: vec![(l as u32, m as u32)],
-                        numerator: p,
-                        denominator: q,
+                        numerator: p.coeffs().to_vec(),
+                        denominator: q.coeffs().to_vec(),
                         pole,
                         residue,
                         rational,
@@ -609,6 +524,11 @@ pub fn dlog_pade(series: &[Rational]) -> Result<DlogPade, PadeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mul(a: &[Rational], b: &[Rational]) -> Vec<Rational> {
+        let product = UPoly::new(a.to_vec()).mul(&UPoly::new(b.to_vec()));
+        product.coeffs().to_vec()
+    }
 
     fn q(n: i64, d: i64) -> Rational {
         Rational::new_i64(n, d).unwrap()

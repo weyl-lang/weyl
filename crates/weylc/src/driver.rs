@@ -233,6 +233,8 @@ pub struct PipelineReport {
     #[serde(skip)]
     pub graph: DeriveGraph,
     #[serde(skip)]
+    pub(crate) publications: crate::pass::Publications,
+    #[serde(skip)]
     pub tir_kernels: Vec<TirKernel>,
     /// Every computed series under the name the program gave it.
     pub series: Vec<NamedSeries>,
@@ -243,11 +245,19 @@ pub struct PipelineReport {
     pub verdicts: Vec<(String, Verdict)>,
     pub telemetry: Vec<TelemetryRecord>,
     /// Effective Hamiltonians of the program's Schrieffer–Wolff expansions.
-    pub effective: Vec<weyl_hir::EffectiveHamiltonian>,
+    pub effective: Vec<weyl_hir::sir::SwEffective>,
+    /// Projected SW models including their embedding and parameter domain.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spin_manifolds: BTreeMap<smol_str::SmolStr, weyl_series::spin_manifold::Manifold>,
+    /// Exact spin-1 exchange coefficients indexed by the source expansion.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub spin_exchange: BTreeMap<smol_str::SmolStr, crate::sw_exchange::Exchange>,
     /// The finite clusters behind each lattice expansion, which the SW oracles check.
     #[serde(skip)]
     pub sw_clusters:
         BTreeMap<smol_str::SmolStr, Vec<(weyl_hir::FermiSwModel, weyl_hir::EffectiveHamiltonian)>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub symbolic_observables: BTreeMap<String, weyl_hir::sir::Symbolic<weyl_canonical::SymRatFunc>>,
     pub observables: BTreeMap<String, weyl_num::Rational>,
     pub spectral_errors: Vec<weyl_oracle::sw::SpectralError>,
     /// Every comparison of a prediction with a data set that was carried out.
@@ -373,11 +383,44 @@ impl PipelineReport {
     }
 
     pub fn pending(&self) -> impl Iterator<Item = &TelemetryRecord> {
-        self.telemetry.iter().filter(|r| r.status == "needs_more")
+        self.pending_attempts(false)
+    }
+
+    pub(crate) fn pending_attempts(&self, legacy: bool) -> impl Iterator<Item = &TelemetryRecord> {
+        // Preserve attempt order and legacy hashes. For current reports, only
+        // a node's final attempt can leave it waiting after a fallback.
+        let mut last = BTreeMap::new();
+        if !legacy {
+            for (i, record) in self.telemetry.iter().enumerate() {
+                if let Some(id) = record.graph_node {
+                    last.insert(id, i);
+                }
+            }
+        }
+        self.telemetry.iter().enumerate().filter_map(move |(i, r)| {
+            (r.status == "needs_more"
+                && r.graph_node
+                    .is_none_or(|id| last.get(&id).is_none_or(|&j| j == i)))
+            .then_some(r)
+        })
+    }
+
+    fn comparison_failed(&self) -> bool {
+        self.verdicts
+            .iter()
+            .any(|(_, v)| matches!(v, Verdict::Fail(_)))
     }
 
     pub fn status(&self) -> &'static str {
-        if self.pending().next().is_some() {
+        if self.comparison_failed() {
+            return "failed";
+        }
+        self.status_for_attempts(false)
+    }
+
+    /// Older logs kept all pending attempts and treated comparison failures as inconclusive.
+    pub(crate) fn status_for_attempts(&self, legacy: bool) -> &'static str {
+        if self.pending_attempts(legacy).next().is_some() {
             "pending"
         } else if self.obstructed() {
             "obstructed"
@@ -423,14 +466,11 @@ impl PipelineReport {
                 "SymTFT analysis no longer matches the declared transforms".into(),
             ));
         }
-        let same_traces = original.map_or_else(
-            || self.core_derivations.is_empty(),
-            |e| {
-                e.trace_inputs.as_ref().is_some_and(|expected| {
-                    fingerprint(&self.trace_inputs()).as_ref() == Some(expected)
-                })
-            },
-        );
+        let same_traces = original.map_or(self.core_derivations.is_empty(), |e| {
+            e.trace_inputs.as_ref().is_some_and(|expected| {
+                fingerprint(&self.trace_inputs()).as_ref() == Some(expected)
+            })
+        });
         if !same_traces
             || self
                 .core_derivations
@@ -516,6 +556,9 @@ impl PipelineReport {
     /// How far independent checks support the results. Exact conclusions of the core calculus
     /// and of SymTFT stay inconclusive until Lean has checked them.
     pub fn verification(&self) -> &'static str {
+        if self.comparison_failed() {
+            return "failed";
+        }
         if self.core_evidence.as_ref().map_or_else(
             || {
                 let core = &self.hir.core;
@@ -966,6 +1009,14 @@ impl CompileSession {
             if let Some(serde_json::Value::Object(extra)) = overrides.get(node.pass.as_str())
                 && let Some(params) = node.params.as_object_mut()
             {
+                // Combinations are source expressions. A direct PlanOverrides caller
+                // has the same empty parameter space as a scheduled MCP action.
+                if node.pass == "series.combine" && !extra.is_empty() {
+                    return Err(vec![Diagnostic::error(
+                        weyl_syntax::DiagCode::E0412,
+                        "the inputs of a series combination are fixed by its definition",
+                    )]);
+                }
                 for (k, v) in extra {
                     params.insert(k.clone(), v.clone());
                 }
@@ -976,54 +1027,12 @@ impl CompileSession {
         cx.data_root = self.data_root.clone();
         cx.data_files = self.data_files.clone();
         let scheduler = HeuristicScheduler::new();
-        if let Some(last) = previous
-            && !targets.is_empty()
-            && targets
-                .iter()
-                .all(|t| t.starts_with("oracle.") || t.starts_with("compare_"))
-            && (!last.series.is_empty() || !last.effective.is_empty())
-            && overrides.keys().all(|k| k.starts_with("oracle."))
-        {
-            for (id, n) in last.graph.nodes.iter() {
-                if matches!(
-                    n.pass.as_str(),
-                    "pcut.coeffs" | "cluster.eval" | "sw.expand"
-                ) {
-                    graph.nodes[id] = n.clone();
-                }
-            }
-            cx.series = last.series.clone();
-            for series in &mut cx.series {
-                series.coefficient_coverage.clear();
-            }
-            cx.tir_kernels = last.tir_kernels.clone();
-            cx.effective = last.effective.clone();
-            cx.sw_clusters = last.sw_clusters.clone();
-        }
-        scheduler.run_selected(&mut graph, &mut cx, targets)?;
+        scheduler.run_reusing(&mut graph, &mut cx, targets, previous)?;
 
         let declared_spreads = declared_parameter_spreads(&cx.hir);
-        let mut boson_truncations: BTreeMap<smol_str::SmolStr, Vec<(String, u16)>> =
-            BTreeMap::new();
-        for model in &cx.hir.sw_models {
-            let mut seen = std::collections::BTreeSet::new();
-            let mut list = Vec::new();
-            for (mode_name, &cap) in model.bose_modes.iter().zip(&model.bose_max_occ) {
-                if cap > 0 {
-                    let field = mode_name
-                        .rsplit_once('_')
-                        .map_or(mode_name.as_str(), |(f, _)| f)
-                        .to_string();
-                    if seen.insert((field.clone(), cap)) {
-                        list.push((field, cap));
-                    }
-                }
-            }
-            if !list.is_empty() {
-                boson_truncations.insert(model.name.clone(), list);
-            }
-        }
-        let budget = crate::budget::error_budget(&crate::budget::BudgetInputs {
+        let idealizations = crate::budget::Idealizations::of(&cx.hir).with_spin_waves(&cx);
+        let mut budget = crate::budget::error_budget(&crate::budget::BudgetInputs {
+            graph: &graph,
             effective: &cx.effective,
             series: &cx.series,
             estimates: &cx.estimates,
@@ -1033,14 +1042,24 @@ impl CompileSession {
             model_comparisons: &cx.model_comparisons,
             clusters: &cx.sw_clusters,
             declared_spreads: &declared_spreads,
-            boson_truncations: &boson_truncations,
+            idealizations: &idealizations,
         });
+        for (name, err) in &cx.mapping_errors {
+            let mut entries = err.budget();
+            idealizations.enter(name, &mut entries);
+            budget.push(crate::budget::ErrorBudget {
+                targets: vec![name.clone()],
+                entries,
+                certified: None,
+            });
+        }
         let next_steps = crate::budget::next_steps(
             &cx.series,
             &cx.estimates,
             &cx.data_comparisons,
             &cx.inferences,
             &cx.model_comparisons,
+            &idealizations,
         );
         for series in &mut cx.series {
             if series.coefficient_coverage.is_empty() {
@@ -1052,6 +1071,8 @@ impl CompileSession {
             .map_err(|message| vec![Diagnostic::error(weyl_syntax::DiagCode::E0201, message)])?;
         let mut report = PipelineReport {
             core_evidence: None,
+            spin_manifolds: cx.spin_manifolds,
+            spin_exchange: cx.spin_exchange,
             budget,
             next_steps,
             realization_lean: weyl_lean::realize::has_obligations(&cx.hir.core).then(|| {
@@ -1064,6 +1085,7 @@ impl CompileSession {
             sir: cx.sir,
             rewrites: cx.rewrites,
             graph,
+            publications: cx.publications,
             tir_kernels: cx.tir_kernels,
             series: cx.series,
             estimates: cx.estimates,
@@ -1072,6 +1094,7 @@ impl CompileSession {
             telemetry: cx.telemetry,
             effective: cx.effective,
             sw_clusters: cx.sw_clusters,
+            symbolic_observables: cx.symbolic_observables,
             observables: cx.observables,
             spectral_errors: cx.spectral_errors,
             data_comparisons: cx.data_comparisons,

@@ -8,6 +8,7 @@ mod f2;
 pub mod fiber;
 pub mod fusion_cat;
 pub mod irrep;
+pub mod prelude;
 pub mod reps;
 pub mod rules;
 pub mod space;
@@ -34,8 +35,8 @@ pub use combinators::{
 };
 pub use err::{
     BudgetEntry, BudgetSource, BudgetStanding, EpiKind, EpiMethod, EpiSource, Err, ErrLattice,
-    ExponentVector, NegativePowerError, RuntimeUncertainty, ScaleLaw, Trunc, Valuation, ValueInfo,
-    VarSet, add_err, compose_trunc_with_substitution, div_err, mul_err,
+    ExponentVector, ModelOmission, NegativePowerError, RuntimeUncertainty, ScaleLaw, Trunc,
+    Valuation, ValueInfo, VarSet, add_err, compose_trunc_with_substitution, div_err, mul_err,
 };
 pub use fiber::{
     Quantity, Reciprocity, ResponsePart, Slot, SpinGroup, SpinGroupElem, SpinGroupError, TensorTy,
@@ -63,6 +64,40 @@ pub use ty::{
     StateTy, StrictIndices, SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner,
     Typed, VectorKind, ZeroOf, fuse_unique,
 };
+
+/// Physical dimension before setting the model's reference scales to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuantityDim {
+    Energy,
+    EnergyPerCell,
+    Dimensionless,
+    Angle,
+}
+
+/// Unit value in eV and whether it is stated per cell/site. SI defining constants.
+pub fn energy_scale_ev(unit: &str) -> Option<(f64, bool)> {
+    let (base, per_cell) = if let Some(b) = unit
+        .strip_suffix("/atom")
+        .or_else(|| unit.strip_suffix("/site"))
+        .or_else(|| unit.strip_suffix("/cell"))
+    {
+        (b, true)
+    } else {
+        (unit, false)
+    };
+    let ev = match base {
+        "eV" => 1.0,
+        "meV" => 1e-3,
+        "μeV" | "µeV" | "ueV" => 1e-6,
+        "K" => 1.380_649e-23 / 1.602_176_634e-19,
+        "THz" => 6.626_070_15e-34 * 1e12 / 1.602_176_634e-19,
+        "GHz" => 6.626_070_15e-34 * 1e9 / 1.602_176_634e-19,
+        "cm⁻¹" | "cm^-1" => 6.626_070_15e-34 * 29_979_245_800. / 1.602_176_634e-19,
+        _ => return None,
+    };
+    Some((ev, per_cell))
+}
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,14 @@ use weyl_group::CharacterTable;
 use weyl_num::Cyclotomic;
 use weyl_topo::twisted_double::TwistedCharacters;
 
+pub(super) struct MonomialTable {
+    pub dims: Vec<u32>,
+    pub offsets: Vec<usize>,
+    pub fluxes: Vec<u32>,
+    pub targets: Vec<usize>,
+    pub chars: Vec<u32>,
+}
+
 struct Line {
     subgroup: Vec<u32>,
     exponents: Vec<i64>,
@@ -80,7 +88,7 @@ pub(super) fn append(
     rows: &[ModularRow],
     roots: &[Cyclotomic],
     source: &mut String,
-) -> Result<bool, String> {
+) -> Result<Option<MonomialTable>, String> {
     let rank = d.n_anyons();
     let group = &d.group;
     let size = group.order;
@@ -93,7 +101,7 @@ pub(super) fn append(
     let mut chars = Vec::new();
     for (i, a) in d.anyons.iter().enumerate() {
         let Some(line) = inducing_line(d, i, roots)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let g = d.centralizers[a.class].representative;
         let reps = group
@@ -119,7 +127,7 @@ pub(super) fn append(
                 let correction = d.theta(g, t, x) - d.theta(g, line.subgroup[k], reps[j]);
                 let phase = line.exponents[k] + i64::from(scale) * correction;
                 targets.push(j);
-                chars.push(phase.rem_euclid(i64::from(n)));
+                chars.push(phase.rem_euclid(i64::from(n)) as u32);
             }
         }
     }
@@ -156,12 +164,18 @@ def data : MonomialData Label I where
         packed(&channels)
     )
     .unwrap();
-    Ok(true)
+    Ok(Some(MonomialTable {
+        dims,
+        offsets,
+        fluxes,
+        targets,
+        chars,
+    }))
 }
 
 /// An entire fusion cube is expensive to reduce in a single kernel call.
 /// Each row is a separate declaration, so the reduction cache is bounded.
-pub(super) fn check_rows(source: &mut String, rank: usize, n: u32) {
+pub(super) fn check_rows(source: &mut String, rank: usize, n: u32, fusion: bool) {
     for (name, body) in [
         (
             "linkRow",
@@ -174,6 +188,9 @@ pub(super) fn check_rows(source: &mut String, rank: usize, n: u32) {
             ),
         ),
     ] {
+        if name == "rankRow" && !fusion {
+            continue;
+        }
         writeln!(source, "abbrev {name} (i : I) := {body}").unwrap();
         for i in 0..rank {
             writeln!(
@@ -190,5 +207,98 @@ pub(super) fn check_rows(source: &mut String, rank: usize, n: u32) {
         for i in 0..rank {
             writeln!(source, "  · exact {name}{i}").unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weyl_group::FinGroup;
+    use weyl_topo::{GroupCohomology, condensation::ModularCategory, condensation::ModularOrigin};
+
+    /// The generating twists of the nonabelian groups whose doubles fit the default kernel
+    /// budget have an inducing line for every simple object. A centralizer with a
+    /// projective representation that no line induces is not expected below order 24.
+    #[test]
+    fn small_twisted_doubles_are_monomial() {
+        for group in [
+            FinGroup::symmetric(3),
+            FinGroup::dihedral(4),
+            FinGroup::quaternion(),
+            FinGroup::dihedral(5),
+            FinGroup::alternating(4),
+        ] {
+            let h3 = GroupCohomology::compute(&group, 3).unwrap();
+            let invariants = h3.invariants();
+            for i in 0..invariants.len() {
+                let mut class = vec![0; invariants.len()];
+                class[i] = 1;
+                let category = ModularCategory::from_twisted_double(group.clone(), &class).unwrap();
+                let ModularOrigin::Twisted(d) = &category.origin else {
+                    unreachable!()
+                };
+                let roots: Vec<_> = (0..d.n)
+                    .map(|k| Cyclotomic::root(d.n, i64::from(k)))
+                    .collect();
+                for i in 0..d.n_anyons() {
+                    assert!(
+                        inducing_line(d, i, &roots).unwrap().is_some(),
+                        "{} {class:?}, simple object {i}",
+                        group.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// `C₂ × A₄` (order 24) is itself monomial, yet the cup product of the nontrivial
+    /// `H¹(C₂, ℤ₂)` and `H²(A₄, U(1)) ≅ ℤ₂` classes gives a 3-cocycle whose slant product
+    /// at the central involution extends `A₄` to `SL(2, 3)` — producing genuine
+    /// non-monomial projective representations that no inducing line realizes.
+    #[test]
+    fn order_24_cup_product_has_non_monomial_projective_irrep() {
+        let c2 = FinGroup::cyclic(2);
+        let a4 = FinGroup::alternating(4);
+        let h2 = GroupCohomology::compute(&a4, 2).unwrap();
+        assert_eq!(h2.invariants(), &[2]);
+        let beta = h2.cocycle(&[1]);
+        assert_eq!(beta.den, 2);
+
+        let g = FinGroup::direct_product(&c2, &a4);
+        let ord = g.order as usize;
+        let a4_ord = a4.order as usize;
+        let mut values = vec![0u32; ord * ord * ord];
+        for x in 0..ord {
+            let a = (x / a4_ord) as u32;
+            for y in 0..ord {
+                let h = y % a4_ord;
+                for z in 0..ord {
+                    let k = z % a4_ord;
+                    values[(x * ord + y) * ord + z] = (a * beta.values[h * a4_ord + k]) % 2;
+                }
+            }
+        }
+        let omega = weyl_topo::NCocycle {
+            degree: 3,
+            order: g.order,
+            den: 2,
+            values,
+        };
+        assert!(omega.is_cocycle(&g));
+        let tqd = weyl_topo::TwistedQuantumDouble::new(g, omega).unwrap();
+        let d = &tqd.characters;
+        let roots: Vec<_> = (0..d.n)
+            .map(|k| Cyclotomic::root(d.n, i64::from(k)))
+            .collect();
+        let non_monomial: Vec<_> = (0..d.n_anyons())
+            .filter(|&i| inducing_line(d, i, &roots).unwrap().is_none())
+            .collect();
+        let rank = d.n_anyons();
+        let noninvertible = d.anyons.iter().filter(|a| a.dim != 1).count();
+        let work = (rank.pow(3) + (rank * noninvertible).pow(2)) * weyl_num::totient(d.n);
+        assert_eq!(rank, 42);
+        assert_eq!(non_monomial.len(), 6);
+        assert_eq!(work, 9_440_928);
+        assert!(work > 500_000);
     }
 }

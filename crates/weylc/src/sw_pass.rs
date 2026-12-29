@@ -5,22 +5,24 @@
 //! * `oracle.sw_spectrum` hands that result, as plain term lists, to the independent
 //!   reference in `weyl-oracle`.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use weyl_canonical::{CRational, FermiPoly, OperatorAlgebra};
+use weyl_canonical::{CRational, FermiPoly, FermiWord, OperatorAlgebra};
 use weyl_hir::{
-    EffectiveHamiltonian, FermiSwModel, NodeState, PassNode, ReducedForm, fermi_poly as to_poly,
-    fermi_terms, format_fermi_terms, mixed_poly_with_bose_caps, mixed_terms,
+    EffectiveHamiltonian, FermiSwModel, MixedWord, NodeState, PassNode, ReducedForm,
+    fermi_poly as to_poly, fermi_terms, format_fermi_terms,
+    sir::{SwEffective, SwExpansionKind, SwModel, Symbolic},
 };
 use weyl_mcp::{OracleTelemetry, TelemetryRecord};
 use weyl_num::Rational;
 use weyl_oracle::Verdict;
 use weyl_series::sw::{
-    OrbitFrame, SwError, SwOptions, SwProblem, SwResult, schrieffer_wolff_fermi,
-    schrieffer_wolff_in, schrieffer_wolff_mixed,
+    Expand, OrbitFrame, SwError, SwOptions, SwProblem, SwResult, schrieffer_wolff_in,
 };
+use weyl_series::sw_model::{self, ClusterWord};
 use weyl_syntax::{DiagCode, Diagnostic};
 use weyl_types::Err;
 
@@ -70,7 +72,7 @@ fn reduce(
     };
     // One span per character; the trivial one first.
     let mut characters: Vec<Character> = vec![trivial.clone()];
-    let mut bases: Vec<weyl_rep::InvariantBasis<weyl_canonical::FermiWord>> =
+    let mut bases: Vec<weyl_rep::InvariantBasis<FermiWord>> =
         vec![weyl_rep::InvariantBasis::default()];
     let slot = |chi: Character,
                 characters: &mut Vec<Character>,
@@ -219,18 +221,18 @@ fn reduce(
 /// representation (the claims, not the expansion, report that).
 fn expand(
     model: &FermiSwModel,
-    problem: &SwProblem<weyl_canonical::FermiWord>,
+    problem: &SwProblem<FermiWord>,
     opts: &SwOptions,
-) -> Result<SwResult<weyl_canonical::FermiWord>, SwError> {
-    let group = model.symmetry.as_ref().and_then(|sym| sym.group().ok());
-    let monomial = |g: &weyl_rep::SymmetryGroup<weyl_canonical::FermiWord>| {
+) -> Result<SwResult<FermiWord>, SwError> {
+    let group = reducing_symmetry(model).and_then(|sym| sym.group().ok());
+    let monomial = |g: &weyl_rep::SymmetryGroup<FermiWord>| {
         !g.has_antilinear()
             && g.elements
                 .iter()
                 .all(|a| a.moved().all(|m| a.image(m).n_terms() == 1))
     };
     if let Some(group) = group.filter(|g| g.order() > 1 && monomial(g)) {
-        let frame = OrbitFrame::new(group.order(), |g, w: &weyl_canonical::FermiWord| {
+        let frame = OrbitFrame::new(group.order(), |g, w: &FermiWord| {
             group.elements[g].apply(&FermiPoly::monomial(w.clone(), CRational::one()))
         });
         match schrieffer_wolff_in(&frame, problem, opts) {
@@ -238,7 +240,16 @@ fn expand(
             other => return other,
         }
     }
-    schrieffer_wolff_fermi(problem, opts)
+    CRational::expand(model.kind, problem, opts)
+}
+
+/// The symmetry an expansion is reduced by: that of a Schrieffer–Wolff expansion on
+/// fermion modes. The reduction and the bound on `P₀` read the fermion Fock space.
+fn reducing_symmetry(model: &FermiSwModel) -> Option<&weyl_hir::ClusterSymmetry> {
+    model
+        .symmetry
+        .as_ref()
+        .filter(|_| model.kind == SwExpansionKind::SchriefferWolff && sw_model::is_fermionic(model))
 }
 
 /// What the symmetry allows on the ground space `P₀` of `H₀`, before the expansion.
@@ -378,8 +389,8 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
                         annihilate: term.annihilate.clone(),
                         bose: bose_of(term),
                         spin: spin_of(term),
-                        re: term.re.clone(),
-                        im: term.im.clone(),
+                        re: term.coeff.re.clone(),
+                        im: term.coeff.im.clone(),
                     })
                     .collect();
                 make(format!("reduced_{index}"), operator, coefficients)
@@ -397,7 +408,7 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
     let mut basis: BTreeMap<MonomialComponent, Coefficients> = BTreeMap::new();
     for (exponent, terms) in &effective.terms {
         for term in terms {
-            for (imaginary, coefficient) in [(false, &term.re), (true, &term.im)] {
+            for (imaginary, coefficient) in [(false, &term.coeff.re), (true, &term.coeff.im)] {
                 if !coefficient.is_zero() {
                     basis
                         .entry((
@@ -421,10 +432,10 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
         .enumerate()
         .map(
             |(index, ((create, annihilate, bose, spin, imaginary), coefficients))| {
-                let (re, im) = if imaginary {
-                    (Rational::zero(), Rational::from_i64(1))
+                let coeff = if imaginary {
+                    CRational::i()
                 } else {
-                    (Rational::from_i64(1), Rational::zero())
+                    CRational::one()
                 };
                 make(
                     format!("monomial_{index}"),
@@ -433,8 +444,8 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
                         annihilate,
                         bose,
                         spin,
-                        re,
-                        im,
+                        re: coeff.re,
+                        im: coeff.im,
                     }],
                     coefficients,
                 )
@@ -443,8 +454,21 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
         .collect()
 }
 
-fn model_for<'a>(cx: &'a PassCx, label: &str) -> Option<&'a FermiSwModel> {
-    cx.sir.fermi.iter().find(|m| m.name == label)
+fn model_for<'a>(cx: &'a PassCx, label: &str) -> Option<&'a SwModel> {
+    cx.sir.fermi.iter().find(|m| m.name() == label)
+}
+
+/// The model kind selects the flow in both finite and linked-cluster solvers.
+#[derive(Default)]
+pub struct PcutOperatorPass;
+
+impl Pass for PcutOperatorPass {
+    const NAME: &'static str = "pcut.operator";
+    type Params = SwExpandParams;
+
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
+        SwExpandPass.run(node, cx, p)
+    }
 }
 
 impl Pass for SwExpandPass {
@@ -457,7 +481,7 @@ impl Pass for SwExpandPass {
             node.state = NodeState::Failed;
             return PassOutcome::Failed(Diagnostic::error(
                 DiagCode::E0412,
-                format!("no fermion cluster model for `{}` in the SIR", node.label),
+                format!("no operator cluster model for `{}` in the SIR", node.label),
             ));
         };
         if let Some(weyl_hir::hir::ExpansionSector::Named(sector)) =
@@ -475,9 +499,11 @@ impl Pass for SwExpandPass {
             ));
         }
         // A plan may stop early, never go beyond what the program's type promises.
-        let order = p.order.map_or(model.order, |o| o.clamp(1, model.order));
+        let order = p
+            .order
+            .map_or(*model.order(), |o| o.clamp(1, *model.order()));
         if cx.deadline.is_some_and(|d| Instant::now() >= d) {
-            return sw_failure(node, &SwError::Deadline);
+            return sw_failure(node, *model.kind(), &SwError::Deadline);
         }
         let mut opts = SwOptions {
             order,
@@ -488,272 +514,70 @@ impl Pass for SwExpandPass {
         if let Some(max) = p.max_terms {
             opts.max_terms = max;
         }
-        if let Some(lattice) = model.lattice {
-            return run_lattice(node, cx, &model, lattice, &opts, p.clusters.as_ref(), t0);
-        }
         if p.max_terms.is_none()
-            && let Some((cached_model, cached)) = cx.hir.expanded_sw.get(model.name.as_str())
+            && model.lattice().is_none()
+            && let Some((cached_model, cached)) = cx.hir.expanded_sw.get(model.name().as_str())
             && cached_model == &model
-            && cached.order == order
+            && *cached.order() == order
         {
             let cached = cached.clone();
-            let vars: Vec<&str> = cached.vars.iter().map(smol_str::SmolStr::as_str).collect();
+            let terms_peak = cached.reduced().as_ref().and_then(|r| r.seed_peak);
             let progress = Progress {
-                trunc: weyl_types::Trunc::total_trunc(&vars, cached.order + 1),
-                terms_peak: cached
-                    .reduced
-                    .as_ref()
-                    .and_then(|r| r.seed_peak)
-                    .unwrap_or_else(|| {
-                        cached.terms.iter().map(|(_, t)| t.len()).max().unwrap_or(0)
-                    }),
+                trunc: remainder_after(&cached),
+                terms_peak: terms_peak.unwrap_or_else(|| cached.largest_order()),
                 requested: opts.order,
                 stopped: None,
             };
             let mut outcome = record(node, cx, cached, progress, t0);
             if let PassOutcome::Done { telemetry } = &mut outcome {
-                telemetry
-                    .hints
-                    .push("reused SW expansion from elaboration cache".into());
+                telemetry.hints.push(format!(
+                    "reused {} expansion from elaboration cache",
+                    if node.pass == PcutOperatorPass::NAME {
+                        "pCUT"
+                    } else {
+                        "SW"
+                    }
+                ));
             }
             return outcome;
         }
-        if !model.bose_modes.is_empty() || !model.spins.is_empty() {
-            return run_mixed(node, cx, &model, &opts, t0);
-        }
-        let problem = fermi_problem(&model);
-        // Symmetry first: what the group allows on P₀ is fixed before expanding.
-        let ground = ground_space_bound(&model);
-        let result = match expand(&model, &problem, &opts) {
-            Ok(r) => r,
-            Err(err) => return sw_failure(node, &err),
-        };
-        let reduced = match model
-            .symmetry
-            .as_ref()
-            .map(|sym| reduce(&model, sym, &result.h_eff, &result.seeds, ground.as_ref()))
+        if let SwModel::Numeric(numeric) = &model
+            && let Some(lattice) = numeric.lattice
         {
-            None => None,
-            Some(Ok(mut r)) => {
-                r.seed_peak = (result.frame_order > 1).then_some(result.peak_terms);
-                Some(r)
-            }
-            Some(Err(msg)) => {
-                // The front end checked H₀ and every V_j; an order off its character is a bug.
+            return run_lattice(node, cx, numeric, lattice, &opts, p.clusters.as_ref(), t0);
+        }
+        match expand_finite(&model, &opts) {
+            Ok((effective, progress)) => record(node, cx, effective, progress, t0),
+            Err(diagnostic) => {
                 node.state = NodeState::Failed;
-                return PassOutcome::Failed(
-                    Diagnostic::error(
-                        DiagCode::E0520,
-                        format!(
-                            "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
-                            node.label
-                        ),
-                    )
-                    .with_help("the expansion broke a symmetry of H₀ and V; please report this"),
-                );
-            }
-        };
-        let effective = match fermi_effective(&model, &result, reduced) {
-            Ok(eff) => eff,
-            Err(err) => return sw_failure(node, &err),
-        };
-        let progress = Progress::of(&result, opts.order);
-        record(node, cx, effective, progress, t0)
-    }
-}
-
-fn fermi_problem(model: &FermiSwModel) -> SwProblem<weyl_canonical::FermiWord> {
-    SwProblem {
-        h0: to_poly(&model.h0),
-        perturbations: model
-            .perturbations
-            .iter()
-            .map(|(name, terms)| (name.clone(), to_poly(terms)))
-            .collect(),
-        higher: model
-            .higher
-            .iter()
-            .map(|(e, terms)| (e.clone(), to_poly(terms)))
-            .collect(),
-    }
-}
-
-fn transfers_of<W: weyl_canonical::Monomial>(result: &SwResult<W>) -> Vec<Vec<String>> {
-    result
-        .transfers
-        .iter()
-        .map(|ts| ts.iter().map(ToString::to_string).collect())
-        .collect()
-}
-
-fn dress_fermi_probes(
-    model: &FermiSwModel,
-    result: &SwResult<weyl_canonical::FermiWord>,
-) -> Result<std::collections::BTreeMap<smol_str::SmolStr, weyl_hir::sir::SwTermSeries>, SwError> {
-    use std::collections::BTreeMap;
-    let mut out = BTreeMap::new();
-    let n_vars = result.vars.len();
-    let opts = SwOptions {
-        order: result.order,
-        ..SwOptions::default()
-    };
-    for (name, poly_terms) in &model.dressed_probes {
-        let mut combined: BTreeMap<Vec<u8>, weyl_canonical::Poly<weyl_canonical::FermiWord>> =
-            BTreeMap::new();
-        for (base_exp, terms) in poly_terms {
-            let base_deg: u32 = base_exp.iter().map(|&k| u32::from(k)).sum();
-            if base_deg > result.order {
-                continue;
-            }
-            let rem_order = result.order - base_deg;
-            let op = weyl_hir::fermi_poly(terms);
-            let tr = weyl_series::sw::transformed_fermi(
-                &result.generator,
-                &op,
-                n_vars,
-                rem_order,
-                &opts,
-            );
-            if let Some(limit) = tr.stopped {
-                return Err(limit);
-            }
-            if tr.order < rem_order {
-                return Err(SwError::Internal(format!(
-                    "dressed observable `{name}` completed only through order {} of {rem_order}",
-                    tr.order
-                )));
-            }
-            for (e, part) in tr.series {
-                let shifted: Vec<u8> = base_exp.iter().zip(&e).map(|(&a, &b)| a + b).collect();
-                *combined
-                    .entry(shifted)
-                    .or_insert_with(weyl_canonical::Poly::zero) += part;
+                PassOutcome::Failed(diagnostic)
             }
         }
-        combined.retain(|_, op| !op.is_zero());
-        out.insert(
-            name.clone(),
-            combined
-                .into_iter()
-                .map(|(e, op)| (e, fermi_terms(&op)))
-                .collect(),
-        );
     }
-    Ok(out)
 }
 
-fn dress_mixed_probes(
-    model: &FermiSwModel,
-    result: &SwResult<weyl_hir::MixedWord>,
-) -> Result<std::collections::BTreeMap<smol_str::SmolStr, weyl_hir::sir::SwTermSeries>, SwError> {
-    use std::collections::BTreeMap;
-    let mut out = BTreeMap::new();
-    let n_vars = result.vars.len();
-    let opts = SwOptions {
-        order: result.order,
-        ..SwOptions::default()
-    };
-    for (name, poly_terms) in &model.dressed_probes {
-        let mut combined: BTreeMap<Vec<u8>, weyl_canonical::Poly<weyl_hir::MixedWord>> =
-            BTreeMap::new();
-        for (base_exp, terms) in poly_terms {
-            let base_deg: u32 = base_exp.iter().map(|&k| u32::from(k)).sum();
-            if base_deg > result.order {
-                continue;
-            }
-            let rem_order = result.order - base_deg;
-            let Some(op) = mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
-            else {
-                return Err(SwError::Internal(format!(
-                    "dressed observable `{name}` names a spin or boson cap outside `{}`",
-                    model.name
-                )));
-            };
-            let tr = weyl_series::sw::transformed_mixed(
-                &result.generator,
-                &op,
-                n_vars,
-                rem_order,
-                &opts,
-            );
-            if let Some(limit) = tr.stopped {
-                return Err(limit);
-            }
-            if tr.order < rem_order {
-                return Err(SwError::Internal(format!(
-                    "dressed observable `{name}` completed only through order {} of {rem_order}",
-                    tr.order
-                )));
-            }
-            for (e, part) in tr.series {
-                let shifted: Vec<u8> = base_exp.iter().zip(&e).map(|(&a, &b)| a + b).collect();
-                *combined
-                    .entry(shifted)
-                    .or_insert_with(weyl_canonical::Poly::zero) += part;
-            }
-        }
-        combined.retain(|_, op| !op.is_zero());
-        out.insert(
-            name.clone(),
-            combined
-                .into_iter()
-                .map(|(e, op)| (e, mixed_terms(&op)))
-                .collect(),
-        );
-    }
-    Ok(out)
+/// The static remainder of an effective Hamiltonian known through its order.
+fn remainder_after(effective: &SwEffective) -> weyl_types::Trunc {
+    let vars: Vec<&str> = effective.vars().iter().map(|v| v.as_str()).collect();
+    weyl_types::Trunc::total_trunc(&vars, effective.order() + 1)
 }
 
-fn fermi_effective(
-    model: &FermiSwModel,
-    result: &SwResult<weyl_canonical::FermiWord>,
+/// An expansion written on the model it came from.
+fn assemble<W: ClusterWord, C: Expand<W>>(
+    model: &FermiSwModel<C>,
+    h0_params: &[smol_str::SmolStr],
+    result: &SwResult<W, C>,
     reduced: Option<ReducedForm>,
-) -> Result<EffectiveHamiltonian, SwError> {
-    let dressed = dress_fermi_probes(model, result)?;
-    Ok(EffectiveHamiltonian {
-        name: model.name.clone(),
-        vars: result.vars.clone(),
-        order: result.order,
-        modes: model.modes.clone(),
-        bose_modes: Vec::new(),
-        spins: Vec::new(),
-        terms: result
-            .h_eff
-            .iter()
-            .map(|(e, op)| (e.clone(), fermi_terms(op)))
-            .collect(),
-        dressed,
-        transfers: transfers_of(result),
-        reduced,
-        cell: None,
-    })
-}
-
-/// `None` when a term names a spin or a weight the cluster does not declare.
-fn mixed_problem(model: &FermiSwModel) -> Option<SwProblem<weyl_hir::MixedWord>> {
-    let poly = |terms: &[weyl_hir::FermiTerm]| {
-        mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ)
-    };
-    Some(SwProblem {
-        h0: poly(&model.h0)?,
-        perturbations: model
-            .perturbations
-            .iter()
-            .map(|(name, terms)| Some((name.clone(), poly(terms)?)))
-            .collect::<Option<Vec<_>>>()?,
-        higher: model
-            .higher
-            .iter()
-            .map(|(e, terms)| Some((e.clone(), poly(terms)?)))
-            .collect::<Option<Vec<_>>>()?,
-    })
-}
-
-fn mixed_effective(
-    model: &FermiSwModel,
-    result: &SwResult<weyl_hir::MixedWord>,
-) -> Result<EffectiveHamiltonian, SwError> {
-    let dressed = dress_mixed_probes(model, result)?;
+    opts: &SwOptions,
+) -> Result<EffectiveHamiltonian<C>, SwError> {
+    let generator_poles: Vec<weyl_canonical::LinearForm> = result
+        .generator
+        .values()
+        .flat_map(|op| op.terms())
+        .flat_map(|(_, coeff)| coeff.denominator_forms())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     Ok(EffectiveHamiltonian {
         name: model.name.clone(),
         vars: result.vars.clone(),
@@ -761,136 +585,181 @@ fn mixed_effective(
         modes: model.modes.clone(),
         bose_modes: model.bose_modes.clone(),
         spins: model.spins.clone(),
-        terms: result
-            .h_eff
+        terms: sw_model::write_series(model, &result.h_eff),
+        dressed: sw_model::dressed(model, result, opts)?,
+        generator_poles,
+        transfers: result
+            .transfers
             .iter()
-            .map(|(e, op)| (e.clone(), mixed_terms(op)))
+            .map(|ts| ts.iter().map(|t| t.render(h0_params)).collect())
             .collect(),
-        dressed,
-        transfers: transfers_of(result),
-        reduced: None,
+        reduced,
         cell: None,
     })
 }
 
-/// Wall-clock seconds an expansion may take while a program is checked.
-const CHECK_EXPANSION_SECONDS: u64 = 60;
-
-/// The effective Hamiltonian of a finite cluster model through its full order, for the
-/// statements that read it as an operator while the program is checked.
-pub fn effective_hamiltonian(model: &FermiSwModel) -> Result<EffectiveHamiltonian, Diagnostic> {
-    expand_finite(
-        model,
-        Some(Instant::now() + std::time::Duration::from_secs(CHECK_EXPANSION_SECONDS)),
-    )
+/// The expansion of a finite cluster in words `W`, over the coefficient field of its model.
+fn expand_in<W: ClusterWord, C: Expand<W>>(
+    model: &FermiSwModel<C>,
+    h0_params: &[smol_str::SmolStr],
+    opts: &SwOptions,
+) -> Result<(EffectiveHamiltonian<C>, Progress), SwError> {
+    let problem = sw_model::problem::<W, C>(model)?;
+    let result = C::expand(model.kind, &problem, opts)?;
+    let effective = assemble(model, h0_params, &result, None, opts)?;
+    Ok((effective, Progress::of(&result, opts.order)))
 }
 
-fn expand_finite(
+/// The expansion of a cluster of fermion modes in a basis of definite symmetry.
+fn expand_reduced(
     model: &FermiSwModel,
-    deadline: Option<Instant>,
-) -> Result<EffectiveHamiltonian, Diagnostic> {
-    if model.lattice.is_some() {
+    symmetry: &weyl_hir::ClusterSymmetry,
+    opts: &SwOptions,
+) -> Result<(EffectiveHamiltonian, Progress), Diagnostic> {
+    let failed = |err: SwError| sw_diagnostic(&model.name, model.kind, &err);
+    // Symmetry first: what the group allows on P₀ is fixed before expanding.
+    let ground = ground_space_bound(model);
+    let problem = sw_model::problem(model).map_err(failed)?;
+    let result = expand(model, &problem, opts).map_err(failed)?;
+    let mut reduced = reduce(
+        model,
+        symmetry,
+        &result.h_eff,
+        &result.seeds,
+        ground.as_ref(),
+    )
+    .map_err(|msg| {
+        // The front end checked H₀ and every V_j; an order off its character is a bug.
+        Diagnostic::error(
+            DiagCode::E0520,
+            format!(
+                "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
+                model.name
+            ),
+        )
+        .with_help("the expansion broke a symmetry of H₀ and V; please report this")
+    })?;
+    reduced.seed_peak = (result.frame_order > 1).then_some(result.peak_terms);
+    let effective = assemble(model, &[], &result, Some(reduced), opts).map_err(failed)?;
+    Ok((effective, Progress::of(&result, opts.order)))
+}
+
+/// The expansion of a model on a finite cluster by its method, through the order of
+/// `opts` or the last one a limit allows.
+///
+/// With boson modes `H₀` must be quadratic in them (`ω a†a`) for `ad_{H₀}` to have a
+/// finite rational spectrum on each monomial; the expansion reports an irrational or
+/// unbounded spectrum otherwise.
+fn expand_finite(model: &SwModel, opts: &SwOptions) -> Result<(SwEffective, Progress), Diagnostic> {
+    if model.lattice().is_some() {
         return Err(Diagnostic::error(
             DiagCode::E0412,
-            format!("`{}` is expanded on a lattice of symbolic size", model.name),
+            format!(
+                "`{}` is expanded on a lattice of symbolic size",
+                model.name()
+            ),
         ));
     }
-    let opts = SwOptions {
-        order: model.order,
-        deadline,
-        ..SwOptions::default()
-    };
-    let failed = |err: SwError| sw_diagnostic(model.name.as_str(), &err);
-    let (effective, stopped) = if model.bose_modes.is_empty() && model.spins.is_empty() {
-        let ground = ground_space_bound(model);
-        let result = expand(model, &fermi_problem(model), &opts).map_err(failed)?;
-        let reduced = match model
-            .symmetry
-            .as_ref()
-            .map(|sym| reduce(model, sym, &result.h_eff, &result.seeds, ground.as_ref()))
-        {
-            None => None,
-            Some(Ok(mut r)) => {
-                r.seed_peak = (result.frame_order > 1).then_some(result.peak_terms);
-                Some(r)
-            }
-            Some(Err(msg)) => {
-                return Err(Diagnostic::error(
-                    DiagCode::E0520,
-                    format!(
-                        "internal: Schrieffer–Wolff expansion of `{}`: {msg}",
-                        model.name
-                    ),
-                )
-                .with_help("the expansion broke a symmetry of H₀ and V; please report this"));
-            }
-        };
-        (
-            fermi_effective(model, &result, reduced).map_err(failed)?,
-            result.stopped,
-        )
-    } else {
-        let problem = mixed_problem(model).ok_or_else(|| {
-            Diagnostic::error(
-                DiagCode::E0520,
-                format!(
-                    "the cluster model of `{}` names a spin or a weight it does not declare",
-                    model.name
-                ),
-            )
-        })?;
-        let result = schrieffer_wolff_mixed(&problem, &opts).map_err(failed)?;
-        (
-            mixed_effective(model, &result).map_err(failed)?,
-            result.stopped,
-        )
-    };
-    match stopped {
+    let failed = |err: SwError| sw_diagnostic(model.name(), *model.kind(), &err);
+    match model {
+        SwModel::Numeric(m) => {
+            let solved = match reducing_symmetry(m) {
+                Some(symmetry) => expand_reduced(m, symmetry, opts),
+                None if sw_model::is_fermionic(m) => {
+                    expand_in::<FermiWord, _>(m, &[], opts).map_err(failed)
+                }
+                None => expand_in::<MixedWord, _>(m, &[], opts).map_err(failed),
+            };
+            solved.map(|(e, progress)| (SwEffective::Numeric(e), progress))
+        }
+        SwModel::Symbolic(m) => {
+            let solved = if sw_model::is_fermionic(&m.data) {
+                expand_in::<FermiWord, _>(&m.data, &m.h0_params, opts)
+            } else {
+                expand_in::<MixedWord, _>(&m.data, &m.h0_params, opts)
+            };
+            let (data, progress) = solved.map_err(failed)?;
+            let h0_params = m.h0_params.clone();
+            Ok((
+                SwEffective::Symbolic(Symbolic { h0_params, data }),
+                progress,
+            ))
+        }
+    }
+}
+
+/// The result of an expansion that has to be complete.
+fn complete(
+    kind: SwExpansionKind,
+    (effective, progress): (SwEffective, Progress),
+) -> Result<SwEffective, Diagnostic> {
+    match progress.stopped {
         Some(limit) => Err(Diagnostic::error(
             DiagCode::E0330,
             format!(
                 "the expansion of `{}` stops at order {} of {}: {limit}",
-                model.name, effective.order, model.order
+                effective.name(),
+                effective.order(),
+                progress.requested
             ),
         )
-        .with_reasoning("T-SW", None, limit.to_string())
+        .with_reasoning(kind.rule(), None, limit.to_string())
         .with_help("lower the order or raise the session budget")),
         None => Ok(effective),
     }
 }
 
-/// The expansion of a cluster with boson modes or spins, on fermion ⊗ boson ⊗ spin
-/// words. `H₀` must be quadratic in the bosons (`ω a†a`) for `ad_{H₀}` to have a finite
-/// rational spectrum on each monomial; the expansion reports an irrational or unbounded
-/// spectrum otherwise. The symmetry reduction and the ground-space bound read the
-/// fermion Fock space, so a mixed cluster's `H_eff` is recorded unreduced.
-fn run_mixed(
-    node: &mut PassNode,
-    cx: &mut PassCx,
-    model: &FermiSwModel,
-    opts: &SwOptions,
-    t0: Instant,
-) -> PassOutcome {
-    let Some(problem) = mixed_problem(model) else {
-        node.state = NodeState::Failed;
-        return PassOutcome::Failed(Diagnostic::error(
-            DiagCode::E0520,
-            format!(
-                "internal: the cluster model of `{}` names a spin or a weight it does not declare",
-                node.label
-            ),
-        ));
+/// Wall-clock seconds an expansion may take while a program is checked.
+const CHECK_EXPANSION_SECONDS: u64 = 60;
+
+/// The effective Hamiltonian of a finite or lattice model through its full order, for the
+/// statements that read it as an operator while the program is checked.
+pub fn effective_hamiltonian(model: &SwModel) -> Result<SwEffective, Diagnostic> {
+    let opts = SwOptions {
+        order: *model.order(),
+        deadline: Some(Instant::now() + std::time::Duration::from_secs(CHECK_EXPANSION_SECONDS)),
+        ..SwOptions::default()
     };
-    let result = match schrieffer_wolff_mixed(&problem, opts) {
-        Ok(r) => r,
-        Err(err) => return sw_failure(node, &err),
-    };
-    let effective = match mixed_effective(model, &result) {
-        Ok(eff) => eff,
-        Err(err) => return sw_failure(node, &err),
-    };
-    let progress = Progress::of(&result, opts.order);
-    record(node, cx, effective, progress, t0)
+    if let SwModel::Numeric(model) = model
+        && let Some(lattice) = model.lattice
+    {
+        let expansion = weyl_series::sw_lattice::expand_lattice(model, lattice, &opts).map_err(
+            |err| match err {
+                weyl_series::sw_lattice::LatticeError::Sw(e) => {
+                    sw_diagnostic(model.name.as_str(), model.kind, &e)
+                }
+                weyl_series::sw_lattice::LatticeError::Model(msg) => Diagnostic::error(
+                    DiagCode::E0412,
+                    format!("lattice expansion of `{}`: {msg}", model.name),
+                ),
+                other => Diagnostic::error(
+                    DiagCode::E0520,
+                    format!(
+                        "lattice expansion verification failed for `{}`: {:?}",
+                        model.name,
+                        match other {
+                            weyl_series::sw_lattice::LatticeError::Disagreement(e) =>
+                                format!("embedding disagreement at {e:?}"),
+                            weyl_series::sw_lattice::LatticeError::MissingSupport(n, _) =>
+                                format!("missing support at order {n}"),
+                            _ => unreachable!(),
+                        }
+                    ),
+                ),
+            },
+        )?;
+        return match expansion.stopped {
+            Some(limit) => Err(Diagnostic::error(
+                DiagCode::E0330,
+                format!(
+                    "the lattice expansion of `{}` stops at order {} of {}: {limit}",
+                    model.name, expansion.effective.order, model.order
+                ),
+            )),
+            None => Ok(SwEffective::Numeric(expansion.effective)),
+        };
+    }
+    complete(*model.kind(), expand_finite(model, &opts)?)
 }
 
 /// The expansion of a model on a translation-invariant lattice: a sum over linked
@@ -905,9 +774,10 @@ fn run_lattice(
     t0: Instant,
 ) -> PassOutcome {
     use weyl_series::sw_lattice::{LatticeError, expand_lattice};
+    let method = model.kind.method();
     let expansion = match expand_lattice(model, lattice, opts) {
         Ok(e) => e,
-        Err(LatticeError::Sw(err)) => return sw_failure(node, &err),
+        Err(LatticeError::Sw(err)) => return sw_failure(node, model.kind, &err),
         Err(error @ (LatticeError::Disagreement(_) | LatticeError::MissingSupport(..))) => {
             let (order, message) = match error {
                 LatticeError::Disagreement(e) => (
@@ -945,7 +815,7 @@ fn run_lattice(
                 Diagnostic::error(
                     DiagCode::E0412,
                     format!(
-                        "linked-cluster Schrieffer–Wolff expansion of `{}`: {reason}",
+                        "linked-cluster {method} expansion of `{}`: {reason}",
                         node.label
                     ),
                 )
@@ -955,14 +825,9 @@ fn run_lattice(
             );
         }
     };
-    let vars: Vec<&str> = expansion
-        .effective
-        .vars
-        .iter()
-        .map(|v| v.as_str())
-        .collect();
+    let effective = SwEffective::Numeric(expansion.effective);
     let progress = Progress {
-        trunc: weyl_types::Trunc::total_trunc(&vars, expansion.effective.order + 1),
+        trunc: remainder_after(&effective),
         terms_peak: expansion.peak_terms,
         requested: opts.order,
         stopped: expansion.stopped,
@@ -973,11 +838,11 @@ fn run_lattice(
             Diagnostic::error(
                 DiagCode::E0412,
                 format!(
-                    "linked-cluster Schrieffer–Wolff expansion of `{}`: the recorded clusters are not the ones this model and order enumerate",
+                    "linked-cluster {method} expansion of `{}`: the recorded clusters are not the ones this model and order enumerate",
                     node.label
                 ),
             )
-            .with_help("drop `clusters` from the plan of `sw.expand` to enumerate them"),
+            .with_help("drop `clusters` from the expansion plan to enumerate them"),
         );
     }
     let clusters = expansion.clusters.len();
@@ -988,7 +853,7 @@ fn run_lattice(
         .insert(model.name.clone(), expansion.clusters);
     let cell = expansion.cell;
     let probes = expansion.probes;
-    let mut outcome = record(node, cx, expansion.effective, progress, t0);
+    let mut outcome = record(node, cx, effective, progress, t0);
     if let PassOutcome::Done { telemetry } = &mut outcome {
         telemetry.ir.clusters = clusters as u32;
         if let Err(reason) = one_particle_series(node, cx, model, cell.as_ref(), &probes) {
@@ -999,6 +864,54 @@ fn run_lattice(
         }
     }
     outcome
+}
+
+/// The real part of a series and, when it is not zero, the imaginary part.
+fn complex_parts(coeffs: &[CRational]) -> [(bool, Option<Vec<Rational>>); 2] {
+    let re = coeffs.iter().map(|c| c.re.clone()).collect();
+    let im: Vec<Rational> = coeffs.iter().map(|c| c.im.clone()).collect();
+    let complex = im.iter().any(|c| !c.is_zero());
+    [(false, Some(re)), (true, complex.then_some(im))]
+}
+
+/// The Fourier sums of the real-space weights `table` at the points where the source
+/// evaluates `weight`.
+fn weight_points(
+    points: &[weyl_hir::query::DispersionPoint],
+    weight: &str,
+    table: &std::collections::BTreeMap<(i32, i32), Vec<CRational>>,
+    orders: usize,
+) -> Vec<(String, crate::pass::SeriesKind, Vec<Rational>)> {
+    use crate::pass::SeriesKind;
+    use weyl_hir::query::Momentum;
+    let mut series = Vec::new();
+    for pt in points.iter().filter(|pt| pt.function == weight) {
+        let mut coeffs = vec![CRational::zero(); orders];
+        for (&(x, y), part) in table {
+            let odd = pt.momentum == Momentum::Pi && (x + y).rem_euclid(2) == 1;
+            for (total, c) in coeffs.iter_mut().zip(part) {
+                *total = if odd { &*total - c } else { &*total + c };
+            }
+        }
+        for (imaginary, part) in complex_parts(&coeffs) {
+            let Some(part) = part else { continue };
+            let suffix = if imaginary { ".im" } else { "" };
+            series.push((
+                format!("{}{suffix}", pt.name),
+                SeriesKind::WeightPoint {
+                    weight: weight.to_string(),
+                    momentum: match pt.momentum {
+                        Momentum::Zero => "0",
+                        Momentum::Pi => "π",
+                    }
+                    .to_string(),
+                    imaginary,
+                },
+                part,
+            ));
+        }
+    }
+    series
 }
 
 /// The series the program defines on the product vacuum of a lattice expansion: the
@@ -1040,7 +953,12 @@ fn one_particle_series(
         return Ok(());
     };
     let refused = |reason: String| format!("`{asked}` of `{}`: {reason}", model.name);
-    let Some(effective) = cx.effective.iter().find(|e| e.name == model.name) else {
+    let Some(Ok(effective)) = cx
+        .effective
+        .iter()
+        .find(|e| *e.name() == model.name)
+        .map(SwEffective::numeric)
+    else {
         return Ok(());
     };
     let Some(cell) = cell else {
@@ -1057,10 +975,7 @@ fn one_particle_series(
     let sector = weyl_series::sw_particle::one_particle(cell, effective).map_err(refused)?;
     let var = effective.vars[0].to_string();
     let planar = effective.cell.as_ref().is_some_and(|c| c.planar);
-    let err = Err::perturbative(weyl_types::Trunc::box_trunc(&[(
-        var.as_str(),
-        effective.order + 1,
-    )]));
+    let err = node.out_err.clone();
     let mut series = Vec::new();
     for d in &densities {
         series.push((
@@ -1072,16 +987,10 @@ fn one_particle_series(
             sector.vacuum.clone(),
         ));
     }
-    let parts = |coeffs: &[weyl_canonical::CRational]| {
-        let re: Vec<Rational> = coeffs.iter().map(|c| c.re.clone()).collect();
-        let im: Vec<Rational> = coeffs.iter().map(|c| c.im.clone()).collect();
-        let complex = im.iter().any(|c| !c.is_zero());
-        [(false, Some(re)), (true, complex.then_some(im))]
-    };
     let points = dispersion_points(&cx.hir);
     for d in &dispersions {
         for (&(x, y), coeffs) in sector.hops.iter().filter(|(d, _)| forward(&[d.0, d.1])) {
-            for (imaginary, part) in parts(coeffs) {
+            for (imaginary, part) in complex_parts(coeffs) {
                 let Some(part) = part else { continue };
                 let suffix = if imaginary { ".im" } else { "" };
                 series.push((
@@ -1125,7 +1034,7 @@ fn one_particle_series(
         let orders = left.order.min(right.order) as usize + 1;
         table
             .entry((0, 0))
-            .or_insert_with(|| vec![weyl_canonical::CRational::zero(); orders]);
+            .or_insert_with(|| vec![CRational::zero(); orders]);
         let crossed = w.partner.is_some();
         for (&(x, y), coeffs) in table
             .iter()
@@ -1140,7 +1049,7 @@ fn one_particle_series(
                     w.name, model.name, -x, -y
                 ));
             }
-            for (imaginary, part) in parts(coeffs) {
+            for (imaginary, part) in complex_parts(coeffs) {
                 let Some(part) = part else { continue };
                 let suffix = if imaginary { ".im" } else { "" };
                 series.push((
@@ -1155,32 +1064,7 @@ fn one_particle_series(
                 ));
             }
         }
-        for pt in points.iter().filter(|pt| pt.function == w.name) {
-            let mut coeffs = vec![weyl_canonical::CRational::zero(); orders];
-            for (&(x, y), part) in &table {
-                let odd = pt.momentum == Momentum::Pi && (x + y).rem_euclid(2) == 1;
-                for (total, c) in coeffs.iter_mut().zip(part) {
-                    *total = if odd { &*total - c } else { &*total + c };
-                }
-            }
-            for (imaginary, part) in parts(&coeffs) {
-                let Some(part) = part else { continue };
-                let suffix = if imaginary { ".im" } else { "" };
-                series.push((
-                    format!("{}{suffix}", pt.name),
-                    SeriesKind::WeightPoint {
-                        weight: w.name.to_string(),
-                        momentum: match pt.momentum {
-                            Momentum::Zero => "0",
-                            Momentum::Pi => "π",
-                        }
-                        .to_string(),
-                        imaginary,
-                    },
-                    part,
-                ));
-            }
-        }
+        series.extend(weight_points(&points, &w.name, &table, orders));
     }
     let cell_positions: Vec<[i32; 2]> = model
         .host
@@ -1228,7 +1112,7 @@ fn one_particle_series(
         } else {
             vec![[0, 0]; ops.len()]
         };
-        let mut combined: std::collections::BTreeMap<(i32, i32), Vec<weyl_canonical::CRational>> =
+        let mut combined: std::collections::BTreeMap<(i32, i32), Vec<CRational>> =
             std::collections::BTreeMap::new();
         for (a, left) in ops.iter().enumerate() {
             for (b, right) in ops.iter().enumerate() {
@@ -1243,7 +1127,7 @@ fn one_particle_series(
                     let shifted = (dx - dr[0], dy - dr[1]);
                     let entry = combined
                         .entry(shifted)
-                        .or_insert_with(|| vec![weyl_canonical::CRational::zero(); orders]);
+                        .or_insert_with(|| vec![CRational::zero(); orders]);
                     for (dst, src) in entry.iter_mut().zip(coeffs) {
                         *dst = &*dst + src;
                     }
@@ -1252,9 +1136,9 @@ fn one_particle_series(
         }
         combined
             .entry((0, 0))
-            .or_insert_with(|| vec![weyl_canonical::CRational::zero(); orders]);
+            .or_insert_with(|| vec![CRational::zero(); orders]);
         for (&(x, y), coeffs) in combined.iter().filter(|(d, _)| forward(&[d.0, d.1])) {
-            for (imaginary, part) in parts(coeffs) {
+            for (imaginary, part) in complex_parts(coeffs) {
                 let Some(part) = part else { continue };
                 let suffix = if imaginary { ".im" } else { "" };
                 series.push((
@@ -1269,32 +1153,7 @@ fn one_particle_series(
                 ));
             }
         }
-        for pt in points.iter().filter(|pt| pt.function == sf.name) {
-            let mut coeffs = vec![weyl_canonical::CRational::zero(); orders];
-            for (&(x, y), part) in &combined {
-                let odd = pt.momentum == Momentum::Pi && (x + y).rem_euclid(2) == 1;
-                for (total, c) in coeffs.iter_mut().zip(part) {
-                    *total = if odd { &*total - c } else { &*total + c };
-                }
-            }
-            for (imaginary, part) in parts(&coeffs) {
-                let Some(part) = part else { continue };
-                let suffix = if imaginary { ".im" } else { "" };
-                series.push((
-                    format!("{}{suffix}", pt.name),
-                    SeriesKind::WeightPoint {
-                        weight: sf.name.to_string(),
-                        momentum: match pt.momentum {
-                            Momentum::Zero => "0",
-                            Momentum::Pi => "π",
-                        }
-                        .to_string(),
-                        imaginary,
-                    },
-                    part,
-                ));
-            }
-        }
+        series.extend(weight_points(&points, &sf.name, &combined, orders));
     }
     for (name, kind, coeffs) in series {
         let kernel = TirKernel::SeriesTable {
@@ -1325,22 +1184,24 @@ fn one_particle_series(
     Ok(())
 }
 
-fn sw_diagnostic(label: &str, err: &SwError) -> Diagnostic {
+fn sw_diagnostic(label: &str, kind: SwExpansionKind, err: &SwError) -> Diagnostic {
+    let method = kind.method();
     let code = match err {
         SwError::NotHermitian { .. } => DiagCode::E0301,
+        SwError::Internal(_) => DiagCode::E0520,
         SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => DiagCode::E0330,
         _ => DiagCode::E0412,
     };
     Diagnostic::error(
         code,
         match err {
-            SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => format!(
-                "Schrieffer–Wolff expansion of `{label}`: {err} before the first order completed"
-            ),
-            _ => format!("Schrieffer–Wolff expansion of `{label}`: {err}"),
+            SwError::Deadline | SwError::Exhausted(_) | SwError::Budget { .. } => {
+                format!("{method} expansion of `{label}`: {err} before the first order completed")
+            }
+            _ => format!("{method} expansion of `{label}`: {err}"),
         },
     )
-    .with_reasoning("T-SW", None, err.to_string())
+    .with_reasoning(kind.rule(), None, err.to_string())
     .with_help(match err {
         SwError::OrderLimit(_) => "use a total order of at most 200",
         SwError::IrrationalSpectrum { .. } => {
@@ -1349,13 +1210,14 @@ fn sw_diagnostic(label: &str, err: &SwError) -> Diagnostic {
         SwError::Budget { .. } => "lower the order or raise `max_terms`",
         SwError::Deadline => "increase --wall-minutes or lower the requested order",
         SwError::Exhausted(_) => "raise the session budget or lower the requested order",
+        _ if kind == SwExpansionKind::Pcut => "see the premises of T-Pcut",
         _ => "see the premises of T-SW",
     })
 }
 
-fn sw_failure(node: &mut PassNode, err: &SwError) -> PassOutcome {
+fn sw_failure(node: &mut PassNode, kind: SwExpansionKind, err: &SwError) -> PassOutcome {
     node.state = NodeState::Failed;
-    PassOutcome::Failed(sw_diagnostic(node.label.as_str(), err))
+    PassOutcome::Failed(sw_diagnostic(node.label.as_str(), kind, err))
 }
 
 /// The CPU time and the resident memory of the process against the session budget.
@@ -1384,7 +1246,10 @@ struct Progress {
 }
 
 impl Progress {
-    fn of<W: weyl_canonical::Monomial>(result: &SwResult<W>, requested: u32) -> Self {
+    fn of<W: weyl_canonical::Monomial, C: weyl_canonical::Coefficient>(
+        result: &SwResult<W, C>,
+        requested: u32,
+    ) -> Self {
         Self {
             trunc: result.trunc(),
             terms_peak: result.peak_terms,
@@ -1400,7 +1265,7 @@ impl Progress {
 fn record(
     node: &mut PassNode,
     cx: &mut PassCx,
-    effective: EffectiveHamiltonian,
+    effective: SwEffective,
     progress: Progress,
     t0: Instant,
 ) -> PassOutcome {
@@ -1410,15 +1275,17 @@ fn record(
         requested,
         stopped,
     } = progress;
-    let reached = effective.order;
-    // The node's tag is the remainder actually left: O(order + 1) in the parameters,
-    // preserving any inherited epistemic uncertainty from the input model.
-    node.out_err = Err {
-        trunc,
-        epi: node.out_err.epi.clone(),
-    };
+    let reached = *effective.order();
+    // A fallback can extend this run. Combine its actual remainder with the
+    // source contract, not with the lower order left on the node by a prior run.
+    node.out_err.trunc = cx
+        .hir
+        .types
+        .named_types
+        .get(&node.label)
+        .map_or_else(|| trunc.clone(), |typed| typed.err.trunc.join(&trunc));
     if let Some(obj) = node.params.as_object_mut() {
-        obj.insert("order".into(), serde_json::json!(effective.order));
+        obj.insert("order".into(), serde_json::json!(effective.order()));
         if stopped.is_some() {
             obj.insert("requested_order".into(), serde_json::json!(requested));
         } else {
@@ -1426,22 +1293,24 @@ fn record(
         }
         obj.insert(
             "energy_transfers".into(),
-            serde_json::json!(effective.transfers),
+            serde_json::json!(effective.transfers()),
         );
     }
-    cx.effective.retain(|e| e.name != effective.name);
-    cx.tir_kernels.retain(|kernel| {
-        !matches!(kernel,
-        weyl_tir::TirKernel::OperatorSeries { operator, .. }
-            if operator.source == effective.name.as_str())
-    });
-    cx.tir_kernels
-        .extend(coefficient_kernels(&effective, &node.out_err));
+    cx.remove_operator(effective.name());
+    // A kernel holds numbers; a series over symbolic energy scales has none.
+    if let Ok(numeric) = effective.numeric() {
+        cx.tir_kernels
+            .extend(coefficient_kernels(numeric, &node.out_err));
+    }
+    if let Err(why) = crate::sw_observables::manifold::record(cx, &effective, &node.out_err) {
+        node.state = NodeState::Failed;
+        return PassOutcome::Failed(Diagnostic::error(DiagCode::E0412, why));
+    }
     cx.effective.push(effective);
     node.state = NodeState::Done;
     let mut rec = TelemetryRecord::done(
         &cx.run_id,
-        SwExpandPass::NAME,
+        node.pass.as_str(),
         &node.out_err,
         t0.elapsed().as_millis() as u64,
     );
@@ -1488,7 +1357,7 @@ impl Pass for SwSpectrumOraclePass {
         let t0 = Instant::now();
         let (Some(model), Some(effective)) = (
             model_for(cx, &p.target),
-            cx.effective.iter().find(|e| e.name == p.target),
+            cx.effective.iter().find(|e| *e.name() == p.target),
         ) else {
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore {
@@ -1501,7 +1370,8 @@ impl Pass for SwSpectrumOraclePass {
         if cx.deadline.is_some_and(|end| t0 >= end) {
             let reason = format!(
                 "deadline reached after SW order {} before checking `{}`",
-                effective.order, p.target
+                effective.order(),
+                p.target
             );
             cx.verdicts.push((
                 Self::NAME.into(),
@@ -1513,19 +1383,16 @@ impl Pass for SwSpectrumOraclePass {
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore { hint: reason };
         }
-        let prefix;
-        let effective = if let Some(order) = p.order.filter(|&n| n < effective.order) {
-            let mut truncated = effective.clone();
-            truncated.order = order;
-            truncated
-                .terms
-                .retain(|(e, _)| e.iter().map(|&k| u32::from(k)).sum::<u32>() <= order);
-            prefix = truncated;
-            &prefix
+        let order = p
+            .order
+            .map_or(*effective.order(), |n| n.min(*effective.order()));
+        let effective = if order < *effective.order() {
+            Cow::Owned(effective.through_order(order))
         } else {
-            effective
+            Cow::Borrowed(effective)
         };
-        if model.lattice.is_some() && p.diagonalize {
+        let lattice_check = model.lattice().is_some();
+        if lattice_check && p.diagonalize {
             node.state = NodeState::Failed;
             return PassOutcome::Failed(weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::Unsupported).diagnostic(
                 format!(
@@ -1534,8 +1401,8 @@ impl Pass for SwSpectrumOraclePass {
                 ),
             ));
         }
-        let clusters = cx.sw_clusters.get(model.name.as_str());
-        if model.lattice.is_some() && clusters.is_none() {
+        let clusters = cx.sw_clusters.get(model.name().as_str());
+        if lattice_check && clusters.is_none() {
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore {
                 hint: format!(
@@ -1544,16 +1411,52 @@ impl Pass for SwSpectrumOraclePass {
                 ),
             };
         }
+        let samples = match checked_points(model, &effective, p) {
+            Ok(samples) => samples,
+            Err(diagnostic) => {
+                node.state = NodeState::Failed;
+                return PassOutcome::Failed(diagnostic);
+            }
+        };
+        let Sample {
+            model: check_model,
+            effective: check_eff,
+            h0_at: specialized_h0_at,
+        } = &samples[0];
+        let (check_model, check_eff) = (check_model.as_ref(), check_eff.as_ref());
+        let mut tested_h0_points: Vec<&[(String, Rational)]> = Vec::new();
+        let mut failed_h0_point: Option<&[(String, Rational)]> = None;
         let (verdict, report, footprint, footprint_report) = match clusters {
-            Some(clusters) if model.lattice.is_some() => check_clusters(clusters, effective.order),
+            Some(clusters) if lattice_check => check_clusters(clusters, order),
             _ => {
-                let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
-                // The locality criterion is independent of the trace identities: a failure
-                // of either fails the pass; an inconclusive footprint leaves the spectral
-                // verdict.
-                let (footprint, footprint_report) =
-                    weyl_oracle::sw::check_sw_footprint(model, effective);
-                (verdict, report, footprint, footprint_report)
+                let mut worst = check_cluster(check_model, check_eff);
+                for (at, sample) in samples.iter().enumerate() {
+                    let checked = if at == 0 {
+                        None
+                    } else {
+                        Some(check_cluster(&sample.model, &sample.effective))
+                    };
+                    let (v, _, f, _) = checked.as_ref().unwrap_or(&worst);
+                    let failed = matches!(v, Verdict::Fail(_)) || matches!(f, Verdict::Fail(_));
+                    if !sample.h0_at.is_empty() {
+                        tested_h0_points.push(&sample.h0_at);
+                        if failed {
+                            failed_h0_point = Some(&sample.h0_at);
+                        }
+                    }
+                    if let Some((v, r, f, fr)) = checked {
+                        if severity(&v) > severity(&worst.0) {
+                            (worst.0, worst.1) = (v, r);
+                        }
+                        if severity(&f) > severity(&worst.2) {
+                            (worst.2, worst.3) = (f, fr);
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                worst
             }
         };
         let footprint_status = match &footprint {
@@ -1565,7 +1468,6 @@ impl Pass for SwSpectrumOraclePass {
             Verdict::Inconclusive { reason, .. } => Some(format!("footprint criterion: {reason}")),
             _ => None,
         };
-        let lattice_check = model.lattice.is_some();
         let spectrum_status = match &verdict {
             Verdict::Pass => "pass",
             Verdict::Fail(_) => "fail",
@@ -1576,22 +1478,27 @@ impl Pass for SwSpectrumOraclePass {
             (_, Verdict::Fail(d)) => Verdict::Fail(d),
             (v, _) => v,
         };
-        let verdict = crate::pass::comparison_verdict(verdict, p.order, effective.order);
+        let verdict = crate::pass::comparison_verdict(verdict, p.order, order);
         let numerical = if p.diagonalize {
             let result = (|| -> Result<_, String> {
-                let [(parameter, value)] = p.at.as_slice() else {
+                let ed_at: Vec<&(String, String)> =
+                    p.at.iter()
+                        .filter(|(k, _)| !specialized_h0_at.iter().any(|(name, _)| name == k))
+                        .collect();
+                let [(parameter, value)] = ed_at.as_slice() else {
                     return Err(
                         "specify exact diagonalization at parameter = rational value".into(),
                     );
                 };
-                if model.perturbations.len() != 1 || parameter != model.perturbations[0].0.as_str()
+                if check_model.perturbations.len() != 1
+                    || parameter != check_model.perturbations[0].0.as_str()
                 {
                     return Err("ED parameter must name the single SW perturbation".into());
                 }
                 let value = value
                     .parse::<Rational>()
                     .map_err(|_| "the ED parameter value must be a rational number")?;
-                weyl_oracle::sw::diagonalize_sw(model, effective, value)
+                weyl_oracle::sw::diagonalize_sw(check_model, check_eff, value)
             })();
             match result {
                 Ok(error) => Some(error),
@@ -1622,16 +1529,15 @@ impl Pass for SwSpectrumOraclePass {
             t0.elapsed().as_millis() as u64,
         );
         rec.status = status.to_string();
+        let mut spectral_error = None;
         if let Some(mut error) = numerical {
+            error.h0_at = specialized_h0_at.clone();
             if !verdict.is_pass() {
                 error.certified_bound = None;
             }
-            if let Some(previous) = cx
-                .spectral_errors
-                .iter()
-                .rev()
-                .find(|e| e.target == error.target && e.order == error.order)
-                && previous.max_error > previous.solver_residual
+            if let Some(previous) = cx.spectral_errors.iter().rev().find(|e| {
+                e.target == error.target && e.order == error.order && e.h0_at == error.h0_at
+            }) && previous.max_error > previous.solver_residual
                 && error.max_error > error.solver_residual
                 && previous.value.to_f64().abs() > 0.
                 && error.value.to_f64().abs() > 0.
@@ -1662,16 +1568,16 @@ impl Pass for SwSpectrumOraclePass {
                     b.resolvent
                 ));
             }
-            cx.spectral_errors.push(error);
+            spectral_error = Some(error);
         }
         let mut coverage = Vec::new();
         let mut by_order = std::collections::BTreeMap::<u32, Vec<_>>::new();
-        for (powers, _) in &effective.terms {
+        for (powers, _) in &check_eff.terms {
             let degree = powers.iter().copied().map(u32::from).sum();
             by_order.entry(degree).or_default().push(powers);
         }
-        for order in 1..=effective.order {
-            let checked = if first_bad_order == Some(order) {
+        for degree in 1..=order {
+            let checked = if first_bad_order == Some(degree) {
                 "fail"
             } else if spectrum_status == "pass" && footprint_status != "fail" {
                 "pass"
@@ -1679,18 +1585,55 @@ impl Pass for SwSpectrumOraclePass {
                 "inconclusive"
             };
             coverage.push(serde_json::json!({
-                "order":order, "powers":by_order.remove(&order).unwrap_or_default(),
-                "variables":effective.vars, "truncated_at":effective.order,
+                "order":degree, "powers":by_order.remove(&degree).unwrap_or_default(),
+                "variables":effective.vars(), "truncated_at":order,
                 "spectrum":spectrum_status, "footprint":footprint_status,
                 "embedding_counts":lattice_check.then_some("pass"), "verdict":checked,
             }));
         }
-        if let Some(last) = p.order.filter(|&n| n > effective.order) {
+        if let Some(last) = p.order.filter(|&n| n > order) {
             coverage.push(serde_json::json!({
-                "from":effective.order+1, "through":last, "truncated_at":effective.order,
+                "from":order+1, "through":last, "truncated_at":order,
                 "verdict":"inconclusive",
             }));
         }
+        let format_h0_pt = |pts: &[(String, Rational)]| -> String {
+            pts.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let h0_scope_labels: Vec<String> = tested_h0_points
+            .iter()
+            .map(|pts| format_h0_pt(pts))
+            .collect();
+        let failed_h0_label = failed_h0_point.map(format_h0_pt);
+        if !h0_scope_labels.is_empty() {
+            if let Some(ref fail_pt) = failed_h0_label {
+                rec.hints.push(format!(
+                    "symbolic H₀ checked at specialization(s): {} (failed at {fail_pt})",
+                    h0_scope_labels.join("; ")
+                ));
+            } else if status == "pass" {
+                rec.hints.push(format!(
+                    "symbolic H₀ verified at specialization(s): {}",
+                    h0_scope_labels.join("; ")
+                ));
+            } else {
+                rec.hints.push(format!(
+                    "symbolic H₀ checked at specialization(s): {} ({status})",
+                    h0_scope_labels.join("; ")
+                ));
+            }
+        }
+        let oracle_scope = if h0_scope_labels.is_empty() {
+            "modular trace identities and H₀ manifold splitting moments".to_string()
+        } else {
+            format!(
+                "modular trace identities and H₀ manifold splitting moments at H₀ specialization(s): {}",
+                h0_scope_labels.join("; ")
+            )
+        };
         rec.oracle = Some(OracleTelemetry {
             kind: "sw_spectrum".to_string(),
             verdict: status.to_string(),
@@ -1703,7 +1646,9 @@ impl Pass for SwSpectrumOraclePass {
                 "largest_block": report.largest_block,
                 "block_coverage": report.coverage,
                 "coefficient_coverage": coverage,
-                "scope": "modular trace identities and H₀ manifold splitting moments",
+                "h0_specializations": h0_scope_labels,
+                "failed_h0_specialization": failed_h0_label,
+                "scope": oracle_scope,
                 "manifolds_skipped": report.manifolds_skipped,
                 "footprint": {
                     "verdict": footprint_status,
@@ -1735,6 +1680,7 @@ impl Pass for SwSpectrumOraclePass {
             Verdict::Pass => {}
         }
         rec.hints.extend(footprint_note);
+        cx.spectral_errors.extend(spectral_error);
         cx.verdicts.push((Self::NAME.to_string(), verdict.clone()));
         if let Verdict::Fail(diag) = verdict {
             node.state = NodeState::Failed;
@@ -1747,25 +1693,144 @@ impl Pass for SwSpectrumOraclePass {
     }
 }
 
-/// The spectrum and footprint criteria on every finite cluster of a lattice expansion,
-/// through `order`: the first failure, else the first inconclusive verdict, else a pass;
-/// the reports add up.
-fn check_clusters(
-    clusters: &[(FermiSwModel, EffectiveHamiltonian)],
-    order: u32,
-) -> (
+/// A numeric instance of an expansion and the values of the energy scales it is taken at.
+struct Sample<'a> {
+    model: Cow<'a, FermiSwModel>,
+    effective: Cow<'a, EffectiveHamiltonian>,
+    h0_at: Vec<(String, Rational)>,
+}
+
+/// The numeric instances the reference checks: the expansion itself, or a symbolic one at
+/// the scales `p.at` gives, the others at primes. There is always at least one.
+fn checked_points<'a>(
+    model: &'a SwModel,
+    effective: &'a SwEffective,
+    p: &SwOracleParams,
+) -> Result<Vec<Sample<'a>>, Diagnostic> {
+    const PRIMES: [i64; 14] = [5, 11, 17, 23, 29, 37, 43, 53, 61, 71, 79, 83, 89, 97];
+    let fail = |message: String| Err(Diagnostic::error(DiagCode::E0412, message));
+    let mut seen_at = std::collections::BTreeSet::new();
+    for (name, _) in &p.at {
+        if !seen_at.insert(name.as_str()) {
+            return fail(format!(
+                "duplicate assignment for `{name}` in comparison of `{}`",
+                model.name()
+            ));
+        }
+    }
+    let h0_params = match (model.numeric(), effective.numeric()) {
+        (Ok(model), Ok(effective)) => {
+            return Ok(vec![Sample {
+                model: Cow::Borrowed(model),
+                effective: Cow::Borrowed(effective),
+                h0_at: Vec::new(),
+            }]);
+        }
+        (Err(params), Err(_)) => params,
+        _ => {
+            return fail(format!(
+                "`{}` is expanded over another coefficient field than its model",
+                model.name()
+            ));
+        }
+    };
+    let mut given: Vec<Option<Rational>> = Vec::with_capacity(h0_params.len());
+    for name in h0_params {
+        given.push(match p.at.iter().find(|(k, _)| k == name.as_str()) {
+            Some((_, raw)) => match raw.parse() {
+                Ok(value) => Some(value),
+                Err(_) => return fail(format!("value for `{name}` must be a rational number")),
+            },
+            None => None,
+        });
+    }
+    let missing: Vec<&str> = h0_params
+        .iter()
+        .zip(&given)
+        .filter(|(_, value)| value.is_none())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if p.diagonalize && !missing.is_empty() {
+        return fail(format!(
+            "exact diagonalization of `{}` requires explicit values for symbolic H₀ scale(s): {}",
+            model.name(),
+            missing.join(", ")
+        ));
+    }
+    // At least `order + 1` distinct non-proportional prime tuples, so that a univariate
+    // defect of degree ≤ order cannot vanish on all of them.
+    let (wanted, shifts) = if missing.is_empty() {
+        (1, 1)
+    } else {
+        ((*effective.order() as usize + 1).clamp(3, 6), PRIMES.len())
+    };
+    let mut samples: Vec<Sample> = Vec::with_capacity(wanted);
+    for shift in 0..shifts {
+        let values: Vec<Rational> = given
+            .iter()
+            .enumerate()
+            .map(|(at, fixed)| {
+                fixed.clone().unwrap_or_else(|| {
+                    Rational::from_i64(PRIMES[(at * (shift + 1) + shift) % PRIMES.len()])
+                })
+            })
+            .collect();
+        let (Some(model), Some(effective)) = (model.at(&values), effective.at(&values)) else {
+            continue;
+        };
+        let h0_at: Vec<(String, Rational)> = h0_params
+            .iter()
+            .map(ToString::to_string)
+            .zip(values)
+            .collect();
+        if samples.iter().all(|s| s.h0_at != h0_at) {
+            samples.push(Sample {
+                model: Cow::Owned(model),
+                effective: Cow::Owned(effective),
+                h0_at,
+            });
+        }
+        if samples.len() == wanted {
+            break;
+        }
+    }
+    if samples.is_empty() {
+        return fail(format!(
+            "symbolic energy denominator of `{}` vanishes at the evaluation point",
+            model.name()
+        ));
+    }
+    Ok(samples)
+}
+
+type ClusterCheck = (
     Verdict,
     weyl_oracle::sw::SwSpectrumReport,
     Verdict,
     weyl_oracle::sw::FootprintReport,
-) {
+);
+
+/// The spectrum and the footprint criterion on one finite cluster.
+fn check_cluster(model: &FermiSwModel, effective: &EffectiveHamiltonian) -> ClusterCheck {
+    let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
+    let (footprint, footprint_report) = weyl_oracle::sw::check_sw_footprint(model, effective);
+    (verdict, report, footprint, footprint_report)
+}
+
+fn severity(verdict: &Verdict) -> u8 {
+    match verdict {
+        Verdict::Pass => 0,
+        Verdict::Inconclusive { .. } => 1,
+        Verdict::Fail(_) => 2,
+    }
+}
+
+/// The spectrum and footprint criteria on every finite cluster of a lattice expansion,
+/// through `order`: the first failure, else the first inconclusive verdict, else a pass;
+/// the reports add up.
+fn check_clusters(clusters: &[(FermiSwModel, EffectiveHamiltonian)], order: u32) -> ClusterCheck {
     let merge = |total: &mut Verdict, one: Verdict| {
-        let rank = |v: &Verdict| match v {
-            Verdict::Pass => 0,
-            Verdict::Inconclusive { .. } => 1,
-            Verdict::Fail(_) => 2,
-        };
-        if rank(&one) > rank(total) {
+        if severity(&one) > severity(total) {
             *total = one;
         }
     };
@@ -1774,12 +1839,12 @@ fn check_clusters(
     let mut report = weyl_oracle::sw::SwSpectrumReport::default();
     let mut footprint_report = weyl_oracle::sw::FootprintReport::default();
     for (model, effective) in clusters {
-        let mut effective = effective.clone();
-        effective.order = effective.order.min(order);
-        effective
-            .terms
-            .retain(|(e, _)| e.iter().map(|&k| u32::from(k)).sum::<u32>() <= order);
-        let (v, r) = weyl_oracle::sw::check_sw_spectrum(model, &effective);
+        let effective = if order < effective.order {
+            Cow::Owned(effective.through_order(order))
+        } else {
+            Cow::Borrowed(effective)
+        };
+        let (v, r, f, fr) = check_cluster(model, &effective);
         merge(&mut verdict, v);
         report.blocks += r.blocks;
         report.largest_block = report.largest_block.max(r.largest_block);
@@ -1789,32 +1854,50 @@ fn check_clusters(
         report.comparisons += r.comparisons;
         report.manifolds_skipped += r.manifolds_skipped;
         report.coverage.extend(r.coverage);
-        let (v, r) = weyl_oracle::sw::check_sw_footprint(model, &effective);
-        merge(&mut footprint, v);
-        footprint_report.monomials += r.monomials;
-        footprint_report.footprints += r.footprints;
-        footprint_report.largest = footprint_report.largest.max(r.largest);
+        merge(&mut footprint, f);
+        footprint_report.monomials += fr.monomials;
+        footprint_report.footprints += fr.footprints;
+        footprint_report.largest = footprint_report.largest.max(fr.largest);
     }
     (verdict, report, footprint, footprint_report)
 }
 
 /// Render an effective Hamiltonian for `weylc run`, one line per parameter monomial, then
 /// its reduced form when the model has a symmetry group.
-pub fn format_effective(effective: &EffectiveHamiltonian) -> String {
+pub fn format_effective(effective: &SwEffective) -> String {
     let mut out = String::new();
-    for (exponent, terms) in &effective.terms {
-        out.push_str(&format!(
-            "  {} · [{}]\n",
-            effective.format_monomial(exponent),
-            format_fermi_terms(
-                terms,
-                &effective.modes,
-                &effective.bose_modes,
-                &effective.spins
-            )
-        ));
+    match effective {
+        SwEffective::Numeric(e) => {
+            for (exponent, terms) in &e.terms {
+                let body = format_fermi_terms(terms, &e.modes, &e.bose_modes, &e.spins);
+                out.push_str(&format!("  {} · [{body}]\n", e.format_monomial(exponent)));
+            }
+        }
+        SwEffective::Symbolic(Symbolic { h0_params, data: e }) => {
+            for (exponent, terms) in &e.terms {
+                let parts: Vec<String> = terms
+                    .iter()
+                    .map(|t| {
+                        let c = t.coeff.format_with_vars(h0_params);
+                        match t
+                            .format_operator(&e.modes, &e.bose_modes, &e.spins)
+                            .as_str()
+                        {
+                            "1" => c,
+                            op => format!("({c}) {op}"),
+                        }
+                    })
+                    .collect();
+                let body = if parts.is_empty() {
+                    "0".to_string()
+                } else {
+                    parts.join(" + ")
+                };
+                out.push_str(&format!("  {} · [{body}]\n", e.format_monomial(exponent)));
+            }
+        }
     }
-    if let Some(r) = &effective.reduced {
+    if let Some(r) = effective.reduced() {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let invariants = r.labels.iter().filter(|l| l.is_empty()).count()
             + r.basis.len().saturating_sub(r.labels.len());
@@ -1851,9 +1934,9 @@ pub fn format_effective(effective: &EffectiveHamiltonian) -> String {
                 k + 1,
                 format_fermi_terms(
                     op,
-                    &effective.modes,
-                    &effective.bose_modes,
-                    &effective.spins
+                    effective.modes(),
+                    effective.bose_modes(),
+                    effective.spins()
                 )
             ));
         }
@@ -1912,10 +1995,19 @@ pub fn format_effective(effective: &EffectiveHamiltonian) -> String {
     out
 }
 
+/// A finite cluster of an expansion with its effective Hamiltonian, both over numbers.
 pub fn export_cluster(
-    model: &FermiSwModel,
+    model: &SwModel,
     index: Option<usize>,
 ) -> Result<(FermiSwModel, EffectiveHamiltonian), String> {
+    let model = model.numeric().map_err(|h0_params| {
+        format!(
+            "`{}` has symbolic H₀ energy denominators ({}); fix units (e.g. `units {} = 1`) before exporting a numeric ED cluster",
+            model.name(),
+            h0_params.join(", "),
+            h0_params.first().map_or("U", smol_str::SmolStr::as_str)
+        )
+    })?;
     let bare = match (model.lattice, index) {
         (Some(lattice), _) => weyl_series::sw_lattice::representative_model(model, lattice, index)?,
         (None, None) => model.clone(),
@@ -1923,6 +2015,16 @@ pub fn export_cluster(
             return Err("--cluster selects a linked cluster on a periodic lattice".into());
         }
     };
-    let effective = expand_finite(&bare, None).map_err(|d| d.message)?;
-    Ok((bare, effective))
+    let opts = SwOptions {
+        order: bare.order,
+        ..SwOptions::default()
+    };
+    let bare = SwModel::Numeric(bare);
+    let effective = expand_finite(&bare, &opts)
+        .and_then(|result| complete(*bare.kind(), result))
+        .map_err(|d| d.message)?;
+    match (bare, effective) {
+        (SwModel::Numeric(bare), SwEffective::Numeric(effective)) => Ok((bare, effective)),
+        _ => Err("internal: a numeric model has a symbolic expansion".into()),
+    }
 }

@@ -5,7 +5,8 @@ import WeylLib.DoubleLiftChannels
 
 An invertible matrix on channels must commute with the Fourier
 projectors and translated action. Multiplication changes by the
-tensorator. The result is an isomorphism of monoids in DoubleRep.
+tensorator. The result is an isomorphism of monoids in DoubleRep. Both
+boundaries may carry a nontrivial cocycle.
 -/
 namespace WeylLib.Topo.DoubleRep.BoundaryData.Channels
 open CategoryTheory MonoidalCategory MonObj
@@ -35,22 +36,30 @@ lemma forward_coord (i j : Fin n) : P.coord j (P.forward Q M (Q.vec i)) = M j i 
 lemma linear_ext {x y : B.V} (h : ∀ i, P.coord i x = P.coord i y) : x = y :=
   P.basis.ext_elem h
 
-def hit (i j k : Fin n) : Prop :=
-  let u := P.move k (L.key (P.deg j))
+/-- The product of channels j and k, the second translated by the key of the
+first, is a multiple of channel i. -/
+def hit (key : G → G) (i j k : Fin n) : Prop :=
+  let u := P.move k (key (P.deg j))
   P.g j = P.g u ∧ P.mul j u = i
 
-instance (i j k : Fin n) : Decidable (P.hit L i j k) := by unfold hit; infer_instance
+instance (key : G → G) (i j k : Fin n) : Decidable (P.hit key i j k) := by
+  unfold hit; infer_instance
+
+/-- Coefficient of that product. -/
+def scale (key : G → G) (j k : Fin n) : ℂ :=
+  let t := key (P.deg j)
+  P.factor k t * (B.ω (P.elt j) (P.elt (P.move k t)) : ℂ)
 
 structure Intertwines : Prop where
-  trivial : ∀ x y, B.ω x y = 1
-  target : ∀ x y, C.ω x y = 1
   inverse : ∀ i j, (∑ a, M a i * V j a) = if i = j then 1 else 0
   grade : ∀ i j b, (if Q.deg i = b then M j i else 0) =
-    ∑ a, ∑ t, if P.move a t = j then M a i * L.P (P.deg a) b t else 0
-  equivariant : ∀ i j t, M j (Q.move i t) =
-    ∑ a, if P.move a (L.proj t) = j then M a i * L.phase (P.deg a) t else 0
-  product : ∀ i j k, (if Q.g i = Q.g j then M k (Q.mul i j) else 0) =
-    ∑ a, ∑ b, if P.hit L k a b then M a i * M b j else 0
+    ∑ a, ∑ t, if P.move a t = j then M a i * (L.P (P.deg a) b t * P.factor a t) else 0
+  equivariant : ∀ i j t, Q.factor i t * M j (Q.move i t) =
+    ∑ a, if P.move a (L.proj t) = j then
+      M a i * (L.phase (P.deg a) t * P.factor a (L.proj t)) else 0
+  product : ∀ i j k,
+    (if Q.g i = Q.g j then (C.ω (Q.elt i) (Q.elt j) : ℂ) * M k (Q.mul i j) else 0) =
+      ∑ a, ∑ b, if P.hit L.key k a b then M a i * M b j * P.scale L.key a b else 0
 
 variable {P Q L M V}
 
@@ -79,24 +88,22 @@ def graded (_P : B.Channels n) (L : FourierLift G) (b : G) : Module.End ℂ B.V 
 def acted (_P : B.Channels n) (L : FourierLift G) (t : G) : Module.End ℂ B.V :=
   L.act B.A.X t
 
-include h in
 lemma graded_vec (b : G) (a : Fin n) :
-    graded P L b (P.vec a) = ∑ t, L.P (P.deg a) b t • P.vec (P.move a t) := by
+    graded P L b (P.vec a) =
+      ∑ t, (L.P (P.deg a) b t * P.factor a t) • P.vec (P.move a t) := by
   unfold graded
   erw [L.grade_apply (P.homogeneous a)]
   apply Finset.sum_congr rfl
   intro t _
   erw [P.act]
-  simp only [factor,phase,h.trivial,div_one,Units.val_one,one_smul]
-  rfl
+  exact smul_smul _ _ _
 
-include h in
 lemma acted_vec (t : G) (a : Fin n) :
-    acted P L t (P.vec a) = L.phase (P.deg a) t • P.vec (P.move a (L.proj t)) := by
+    acted P L t (P.vec a) =
+      (L.phase (P.deg a) t * P.factor a (L.proj t)) • P.vec (P.move a (L.proj t)) := by
   unfold acted
   erw [L.act_apply (P.homogeneous a),P.act]
-  simp only [factor,phase,h.trivial,div_one,Units.val_one,one_smul]
-  rfl
+  exact smul_smul _ _ _
 
 include h in
 lemma preserves_grade (b : G) :
@@ -110,7 +117,7 @@ lemma preserves_grade (b : G) :
   erw [Q.grade]
   simp only [apply_ite,map_zero,P.forward_coord,h.grade]
   rw [P.forward_vec]
-  simp only [map_sum,map_smul,h.graded_vec,P.coordinate,smul_eq_mul,mul_ite,mul_zero,_root_.mul_one,
+  simp only [map_sum,map_smul,graded_vec,P.coordinate,smul_eq_mul,mul_ite,mul_zero,_root_.mul_one,
     Finset.mul_sum]
 
 include h in
@@ -123,9 +130,9 @@ lemma preserves_act (t : G) :
   change P.coord j (P.forward Q M (C.A.X.data.act t (Q.vec i))) =
     P.coord j (acted P L t (P.forward Q M (Q.vec i)))
   erw [Q.act]
-  simp only [factor,phase,h.target,div_one,Units.val_one,one_smul,P.forward_coord,h.equivariant]
+  simp only [map_smul,smul_eq_mul,P.forward_coord,h.equivariant]
   rw [P.forward_vec]
-  simp only [map_sum,map_smul,h.acted_vec,P.coordinate,smul_eq_mul,mul_ite,mul_zero,_root_.mul_one]
+  simp only [map_sum,map_smul,acted_vec,P.coordinate,smul_eq_mul,mul_ite,mul_zero,_root_.mul_one]
 
 def iso (h : P.Intertwines Q L M V) : C.A.X ≅ L.functor.obj B.A.X :=
   isoOfEquiv h.changeBasis (maps_of_comp (X := C.A.X) (Y := L.functor.obj B.A.X) (P.forward Q M) h.preserves_grade h.preserves_act)
@@ -133,16 +140,19 @@ def iso (h : P.Intertwines Q L M V) : C.A.X ≅ L.functor.obj B.A.X :=
 def twisted (B : BoundaryData G) (L : FourierLift G) : B.V ⊗[ℂ] B.V →ₗ[ℂ] B.V :=
   (lin μ[B.A.X]).comp (FourierLift.join B.A.X B.A.X L.key)
 
-include h in
+private lemma smul_product {X : DoubleRep G} [MonObj X] (x y : X.carrier) (r : ℂ) :
+    lin μ[X] (x ⊗ₜ[ℂ] (r • y)) = r • lin μ[X] (x ⊗ₜ[ℂ] y) := by
+  rw [TensorProduct.tmul_smul,map_smul]
+
 lemma coeff (a b k : Fin n) :
     P.coord k (twisted B L (P.vec a ⊗ₜ[ℂ] P.vec b)) =
-      if P.hit L k a b then 1 else 0 := by
+      if P.hit L.key k a b then P.scale L.key a b else 0 := by
   change P.coord k (lin μ[B.A.X] (FourierLift.join B.A.X B.A.X L.key (P.vec a ⊗ₜ[ℂ] P.vec b))) = _
   erw [FourierLift.join_apply _ (P.homogeneous _),P.act]
-  simp only [factor,phase,h.trivial,div_one,Units.val_one,one_smul]
-  erw [P.product]
-  simp only [hit,h.trivial,Units.val_one,one_smul,apply_ite,map_zero,P.coordinate]
-  split_ifs <;> tauto
+  erw [smul_product,P.product]
+  refine (map_smul (P.coord k) _ _).trans ?_
+  simp only [hit,scale,apply_ite (P.coord k),map_smul,map_zero,P.coordinate,smul_eq_mul]
+  split_ifs <;> simp_all
 
 def transport (h : P.Intertwines Q L M V) :
     Mon.mk C.A.X ≅ L.functor.mapMon.obj (Mon.mk B.A.X) := by
@@ -156,16 +166,16 @@ def transport (h : P.Intertwines Q L M V) :
   apply P.linear_ext
   intro k
   rw [Q.product,TensorProduct.map_tmul]
-  simp only [h.target,Units.val_one,one_smul,apply_ite,map_zero,P.forward_coord,h.product]
+  simp only [apply_ite,map_smul,map_zero,smul_eq_mul,P.forward_coord,h.product]
   rw [P.forward_vec,P.forward_vec,TensorProduct.sum_tmul]
   simp only [TensorProduct.tmul_sum,
-    TensorProduct.smul_tmul,TensorProduct.tmul_smul,map_sum,map_smul,h.coeff,smul_eq_mul,
+    TensorProduct.smul_tmul,TensorProduct.tmul_smul,map_sum,map_smul,coeff,smul_eq_mul,
     mul_ite,mul_zero,_root_.mul_one]
   apply Finset.sum_congr rfl
   intro a _
   apply Finset.sum_congr rfl
   intro b _
-  rw [mul_comm]
+  split_ifs <;> ring
 
 end Intertwines
 end

@@ -1,4 +1,5 @@
 use super::*;
+mod external;
 
 /// One estimated parameter of a prediction.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -23,7 +24,16 @@ pub struct InferredParameter {
 /// The parameters of a prediction estimated from a data set by least squares.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Inference {
+    pub measured_rows: Vec<MeasuredRow>,
+    pub unit: Option<String>,
+    pub bound_backed: bool,
+    pub certified_radius: Option<f64>,
+    pub backend: Option<EpiSource>,
+    pub sampled_errors: Vec<f64>,
     pub inputs: Vec<EstimatedInput>,
+    /// Columns indexed by earlier estimate name, rows in parameter order.
+    pub sensitivities: BTreeMap<String, Vec<f64>>,
+    pub cross_covariance: BTreeMap<String, Vec<f64>>,
     pub source: String,
     pub dataset: String,
     pub column: String,
@@ -67,10 +77,48 @@ pub(super) fn single(covariance: &[Vec<f64>]) -> bool {
 /// sides of it.
 pub(super) const STARTS: [f64; 9] = [0.0, 0.1, -0.1, 0.3, -0.3, 1.0, -1.0, 3.0, -3.0];
 
+pub(super) fn joint(cx: &PassCx, a: &str, b: &str) -> f64 {
+    for fit in cx.inferences.iter().rev() {
+        let pos = |name: &str| fit.parameters.iter().position(|q| q.name == name);
+        match (pos(a), pos(b)) {
+            (Some(i), Some(j)) => return fit.covariance[i][j],
+            (Some(i), None) => return fit.cross_covariance.get(b).map_or(0., |c| c[i]),
+            (None, Some(i)) => return fit.cross_covariance.get(a).map_or(0., |c| c[i]),
+            _ => {}
+        }
+    }
+    0.
+}
 pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecided> {
     check_column_dim(cx, &p.target, p)?;
     let undetermined = |why: String| (InconclusiveCause::Comparison, why);
     let (mut prediction, theory_err) = prediction(cx, &p.target).map_err(missing)?;
+    // Profiling an additive calibration over a common certified shift
+    // translates the whole statistical interval by every shift in [-r,r].
+    let radius = if p.offset {
+        let Prediction::Number {
+            value,
+            bound: Some(r),
+            ..
+        } = prediction
+        else {
+            return Err(unsupported(
+                "plus offset requires an independently certified number".into(),
+            ));
+        };
+        if p.targets.len() != 1 || p.order.is_some() || !r.is_finite() || r < 0. {
+            return Err(unsupported(
+                "plus offset requires one parameter and a finite certificate".into(),
+            ));
+        }
+        prediction = Prediction::Series {
+            vars: p.targets.clone(),
+            terms: vec![(vec![0], value), (vec![1], 1.)],
+        };
+        Some(r)
+    } else {
+        None
+    };
     let available = prediction.top();
     if let Some(order) = p.order {
         prediction.truncate(order);
@@ -86,7 +134,7 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
         )));
     }
     let minima = bound.minima(&prediction, n);
-    let (best, chi2) = minima
+    let (mut best, mut chi2) = minima
         .iter()
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .cloned()
@@ -102,7 +150,7 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let (matrix, _) = bound.normal(&prediction, &best);
+    let matrix = bound.information(&prediction, &best);
     let spread = covariance(&matrix);
     let errors = standard_errors(&matrix).ok_or_else(|| {
         undetermined(format!(
@@ -110,6 +158,19 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
             listed(&best)
         ))
     })?;
+    let mut sampled_errors = vec![];
+    let mut backend = None;
+    if let Some((name, seed, samples)) = &p.backend {
+        let result = external::fit(&bound, &prediction, p, &best, &errors)?;
+        best = result.values;
+        sampled_errors = result.sampled_errors;
+        chi2 = bound.chi2(&prediction, &best);
+        backend = Some(EpiSource::ExternalInference {
+            backend: name.clone(),
+            seed: *seed,
+            samples: *samples,
+        });
+    }
     let allowed = chi2 + f64::from(p.sigmas).powi(2);
     let profile = |j: usize, value: f64| {
         let mut start = best.clone();
@@ -182,7 +243,7 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
         )));
     }
     let top = prediction.top();
-    let shifts: Option<Vec<f64>> = (top > 0)
+    let shifts: Option<Vec<f64>> = (top > 0 && radius.is_none())
         .then(|| {
             let mut lower = prediction.clone();
             lower.truncate(top - 1);
@@ -197,7 +258,11 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
             )
         })
         .flatten();
-    let found = bound.residuals(&prediction, &best)?;
+    let mut found = bound.residuals(&prediction, &best)?;
+    if let Some(r) = radius {
+        found.chi2_total = found.chi2_data;
+        found.largest_diagnostic = r;
+    }
     let freedom = table.rows.len() - n;
     let level = tail(p.sigmas);
     let p_data = upper_gamma(freedom as f64 / 2.0, found.chi2_data / 2.0);
@@ -207,8 +272,8 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
             name: format!("{} @ {}", p.targets[j], p.label),
             parameter: p.targets[j].clone(),
             value: best[j],
-            lower: ends[j][0],
-            upper: ends[j][1],
+            lower: ends[j][0] - radius.unwrap_or_default(),
+            upper: ends[j][1] + radius.unwrap_or_default(),
             standard_error: errors[j],
             truncation_shift: shifts.as_ref().map(|shifts| shifts[j]),
         })
@@ -216,10 +281,51 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
     for (input, &change) in given.iter_mut().zip(&found.contributions) {
         input.contribution = change;
     }
-    let err = data_err(&theory_err, &table, &p.file, &given);
+    let derivatives = bound
+        .sensitivities(&prediction, &best, &matrix)
+        .ok_or_else(|| undetermined("singular sensitivity matrix".into()))?;
+    let sensitivities: BTreeMap<_, _> = given
+        .iter()
+        .zip(derivatives)
+        .filter(|(i, _)| i.data.is_some())
+        .map(|(i, v)| (i.estimate.clone(), v))
+        .collect();
+    let mut cross_covariance = BTreeMap::new();
+    for q in cx.inferences.iter().flat_map(|f| &f.parameters) {
+        let column: Vec<f64> = (0..n)
+            .map(|j| {
+                sensitivities
+                    .iter()
+                    .map(|(a, s)| s[j] * joint(cx, a, &q.name))
+                    .sum()
+            })
+            .collect();
+        if column.iter().any(|&v| v != 0.) {
+            cross_covariance.insert(q.name.clone(), column);
+        }
+    }
+    let mut err = data_err(&theory_err, &table, &p.file, &given);
+    if let Some(source) = &backend {
+        err.epi = err.epi.join(&EpiKind::from_source(
+            source.clone(),
+            EpiMethod::JointEnsemble,
+        ));
+    }
     Ok((
         Inference {
+            measured_rows: bound.measured_rows(p, &prediction, &best, radius)?,
+            unit: p
+                .columns
+                .iter()
+                .find(|c| c.name == p.column)
+                .and_then(|c| c.unit.clone()),
+            backend,
+            sampled_errors,
+            certified_radius: radius,
+            bound_backed: radius.is_some(),
             inputs: given,
+            sensitivities,
+            cross_covariance,
             source: p.target.clone(),
             dataset: p.dataset.clone(),
             column: p.column.clone(),
@@ -272,7 +378,17 @@ impl Inference {
             .collect();
         format!(
             "{} from {} against {} of {} ({} row(s) of {}, sha256 {}): χ² = {:.3} over {} degree(s) of freedom (p = {:.3e}), {:.3} with the theory diagnostic added (p = {:.3e}); the fit is {} at {}σ",
-            parameters.join("; "),
+            format_args!(
+                "{}{}{}",
+                parameters.join("; "),
+                self.backend
+                    .as_ref()
+                    .map(|s| format!(" via {s:?}"))
+                    .unwrap_or_default(),
+                self.certified_radius
+                    .map(|r| format!(" shared certified radius {r}"))
+                    .unwrap_or_default()
+            ),
             self.source,
             self.column,
             self.dataset,

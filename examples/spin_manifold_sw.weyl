@@ -1,0 +1,29 @@
+model  Hubbard chain with two copies of spin one half
+
+units  U = 1
+given  Λ : open chain of 3 sites
+given  c↑, c↓ : fermion on vertices(Λ)
+given  U : energy
+given  t : small parameter
+given  𝒮 : spin rotations of (c↑, c↓)
+
+define H₀ ≔ U Σ_i c↑†_i c↑_i c↓†_i c↓_i
+define V  ≔ − t Σ_i (c↑†_i c↑_{i+1} + c↑†_{i+1} c↑_i + c↓†_i c↓_{i+1} + c↓†_{i+1} c↓_i)
+define H  ≔ H₀ + V
+
+claim  H : invariant under 𝒮
+expand H_eff ≔ SW of H around H₀ to O(t⁵)
+define M ≔ spin_manifold(H_eff, 3)
+claim  M : Hermitian
+claim  M : invariant under 𝒮
+define D ≔ spin_invariant_dimension(M)
+define states ≔ spin_dimension(M)
+define copies ≔ spin_multiplicity(M, 1)
+define T2 ≔ spin_moment(M, 1, 2)
+define T4 ≔ spin_moment(M, 2, 4)
+claim  states = 8
+claim  D = 5
+claim  copies = 2
+claim  T2 = −16
+claim  T4 = 80
+compare H_eff with exact spectrum

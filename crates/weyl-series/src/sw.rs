@@ -35,14 +35,15 @@
 //! with `H₀`); the tests add an independent isospectrality check against dense matrices.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use smol_str::SmolStr;
 use weyl_canonical::{
-    BoseWord, CRational, FermiWord, Monomial, OperatorAlgebra, Poly, SpinWord, Tensor,
+    CRational, Coefficient, FermiWord, Monomial, OperatorAlgebra, Poly, SymRatFunc,
 };
 use weyl_num::Rational;
+use weyl_sir::{MixedWord, SwExpansionKind};
 use weyl_types::Trunc;
 
 /// Exponent vector of a monomial in the perturbation parameters.
@@ -71,17 +72,28 @@ pub fn character_at(trivial: &Character, characters: &[Character], e: &[u8]) -> 
 /// An operator resolved by energy transfer: `m ↦ X_m` with `[H₀, X_m] = m X_m`.
 pub type Spectral<W> = BTreeMap<Rational, Poly<W>>;
 
-/// `H = H₀ + Σ_j x_j V_j + Σ_e x^e V_e`.
+/// An operator resolved by the energy transfer `Σ_a m_a s_a` under `H₀ = Σ_a s_a H_{0,a}`:
+/// `(m_a) ↦ X_m` with `[H_{0,a}, X_m] = m_a X_m`.
+type Resolved<W, C> = BTreeMap<Vec<Rational>, Poly<W, C>>;
+
+/// One exponent of an order: `(e, W_e, S_e, χ^e)`.
+type Solved<W, C> = (Exponent, Poly<W, C>, Poly<W, C>, Character);
+
+/// `H = H₀ + Σ_j x_j V_j + Σ_e x^e V_e` with coefficients in `C`.
+///
+/// Over the rational functions of symbolic energy scales, `H₀ = Σ_a s_a H_{0,a}` over
+/// distinct parameter monomials `s_a`, and the numeric operators `H_{0,a}` must commute with
+/// each other: only then are the energies linear in the `s_a`.
 #[derive(Debug, Clone)]
-pub struct SwProblem<W: Monomial> {
-    pub h0: Poly<W>,
+pub struct SwProblem<W: Monomial, C: Coefficient = CRational> {
+    pub h0: Poly<W, C>,
     /// The perturbations with the names of their small parameters. A parameter that
     /// enters through `higher` only has the zero operator here.
-    pub perturbations: Vec<(SmolStr, Poly<W>)>,
+    pub perturbations: Vec<(SmolStr, Poly<W, C>)>,
     /// The part of the perturbation of total degree two and more in the parameters, by
     /// exponent over `perturbations`: the Hamiltonian is itself a series, as the result
     /// of an earlier expansion is.
-    pub higher: Vec<(Exponent, Poly<W>)>,
+    pub higher: Vec<(Exponent, Poly<W, C>)>,
 }
 
 /// A resource limit read while an expansion runs: the name of the exhausted resource
@@ -126,6 +138,11 @@ impl Default for SwOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SwError {
     OrderLimit(u32),
+    /// The sum of absolute transfer quanta of a pCUT word may exceed u32.
+    PcutDecayOverflow {
+        max_transfer: u32,
+        max_length: u32,
+    },
     Deadline,
     /// The resource named ran out, see [`SwOptions::gauge`].
     Exhausted(&'static str),
@@ -146,6 +163,13 @@ pub enum SwError {
     TooManyTransfers {
         parameter: SmolStr,
         limit: usize,
+    },
+    /// The numeric parts of a symbolic `H₀` do not commute with each other.
+    NonCommutingScales,
+    /// The denominator of an energy transfer that depends on symbolic scales cannot be
+    /// written as a product of linear forms.
+    UnsupportedDenominator {
+        parameter: SmolStr,
     },
     /// An intermediate operator outgrew [`SwOptions::max_terms`].
     Budget {
@@ -172,6 +196,14 @@ impl fmt::Display for SwError {
                 f,
                 "requested SW order {order} exceeds maximum supported order 200"
             ),
+            Self::PcutDecayOverflow {
+                max_transfer,
+                max_length,
+            } => write!(
+                f,
+                "pCUT words of length {max_length} with transfers up to {max_transfer} quanta exceed the supported decay rate of {}",
+                u32::MAX
+            ),
             Self::Deadline => write!(f, "deadline reached"),
             Self::Exhausted(resource) => write!(f, "{resource} budget reached"),
             Self::NotHermitian { what } => write!(f, "{what} is not Hermitian"),
@@ -187,6 +219,14 @@ impl fmt::Display for SwError {
             Self::TooManyTransfers { parameter, limit } => write!(
                 f,
                 "the perturbation in `{parameter}` has more than {limit} distinct energy transfers under H₀"
+            ),
+            Self::NonCommutingScales => write!(
+                f,
+                "symbolic H₀ parts do not mutually commute; eigenvalues are not linear in the symbolic parameters"
+            ),
+            Self::UnsupportedDenominator { parameter } => write!(
+                f,
+                "an energy transfer of the perturbation in `{parameter}` is neither one product of the symbolic scales nor a linear combination of them"
             ),
             Self::Budget { order, terms } => write!(
                 f,
@@ -208,18 +248,18 @@ impl std::error::Error for SwError {}
 
 /// The outcome of a Schrieffer–Wolff expansion.
 #[derive(Debug, Clone)]
-pub struct SwResult<W: Monomial> {
+pub struct SwResult<W: Monomial, C: Coefficient = CRational> {
     pub vars: Vec<SmolStr>,
     pub order: u32,
     /// `H_eff = H₀ + Σ_e h_eff[e] x^e`, `1 ≤ |e| ≤ order`. Every entry commutes with `H₀`.
-    pub h_eff: BTreeMap<Exponent, Poly<W>>,
+    pub h_eff: BTreeMap<Exponent, Poly<W, C>>,
     /// `S = Σ_e generator[e] x^e`, anti-Hermitian, with no block-diagonal part.
-    pub generator: BTreeMap<Exponent, Poly<W>>,
-    /// The energy transfers of each perturbation, ascending.
-    pub transfers: Vec<Vec<Rational>>,
+    pub generator: BTreeMap<Exponent, Poly<W, C>>,
+    /// The energy transfers of each perturbation; ascending where they are numbers.
+    pub transfers: Vec<Vec<C>>,
     /// `H_eff` order by order on orbit representatives (`h_eff[e] = R_{χ^e}(seeds[e])`);
     /// without a group, the same as `h_eff`.
-    pub seeds: BTreeMap<Exponent, Poly<W>>,
+    pub seeds: BTreeMap<Exponent, Poly<W, C>>,
     /// `χ_j` of each perturbation, `g·V_j = χ_j(g) V_j` (empty entries without a group).
     pub characters: Vec<Character>,
     /// Order of the group the recursion ran in (1 without one).
@@ -230,7 +270,7 @@ pub struct SwResult<W: Monomial> {
     pub stopped: Option<SwError>,
 }
 
-impl<W: Monomial> SwResult<W> {
+impl<W: Monomial, C: Coefficient> SwResult<W, C> {
     /// The static remainder of `H_eff`: every monomial of total degree above `order`.
     pub fn trunc(&self) -> Trunc {
         let vars: Vec<&str> = self.vars.iter().map(SmolStr::as_str).collect();
@@ -239,7 +279,7 @@ impl<W: Monomial> SwResult<W> {
 
     /// The sum of the terms of `H_eff` of total degree exactly `degree` (`degree ≥ 1`),
     /// with the parameters set to `values`.
-    pub fn h_eff_at_degree(&self, degree: u32, values: &[Rational]) -> Poly<W> {
+    pub fn h_eff_at_degree(&self, degree: u32, values: &[Rational]) -> Poly<W, C> {
         assert_eq!(values.len(), self.vars.len(), "one value per parameter");
         let mut out = Poly::zero();
         for (e, op) in &self.h_eff {
@@ -252,7 +292,7 @@ impl<W: Monomial> SwResult<W> {
                     weight = &weight * v;
                 }
             }
-            out += op.scale(&CRational::real(weight));
+            out += op.rescale(&CRational::real(weight));
         }
         out
     }
@@ -265,11 +305,15 @@ pub trait Frame<W: Monomial> {
     /// The trivial character.
     fn trivial(&self) -> Character;
     /// `χ` with `g·op = χ(g) op` for every element, or `None` when `op` is not of that form.
-    fn character_of(&self, op: &Poly<W>) -> Option<Character>;
+    fn character_of<C: Coefficient>(&self, op: &Poly<W, C>) -> Option<Character>;
     /// The seed of `op`, which need not transform by `chi`: the seed of `R_χ(op)`.
-    fn reduce(&self, op: Poly<W>, chi: &Character) -> Result<Poly<W>, SwError>;
+    fn reduce<C: Coefficient>(
+        &self,
+        op: Poly<W, C>,
+        chi: &Character,
+    ) -> Result<Poly<W, C>, SwError>;
     /// The operator `R_χ(seed)` a seed stands for.
-    fn expand(&self, seed: &Poly<W>, chi: &Character) -> Poly<W>;
+    fn expand<C: Coefficient>(&self, seed: &Poly<W, C>, chi: &Character) -> Poly<W, C>;
 }
 
 /// Full operators, no group.
@@ -282,13 +326,13 @@ impl<W: Monomial> Frame<W> for FullFrame {
     fn trivial(&self) -> Character {
         Vec::new()
     }
-    fn character_of(&self, _: &Poly<W>) -> Option<Character> {
+    fn character_of<C: Coefficient>(&self, _: &Poly<W, C>) -> Option<Character> {
         Some(Vec::new())
     }
-    fn reduce(&self, op: Poly<W>, _: &Character) -> Result<Poly<W>, SwError> {
+    fn reduce<C: Coefficient>(&self, op: Poly<W, C>, _: &Character) -> Result<Poly<W, C>, SwError> {
         Ok(op)
     }
-    fn expand(&self, seed: &Poly<W>, _: &Character) -> Poly<W> {
+    fn expand<C: Coefficient>(&self, seed: &Poly<W, C>, _: &Character) -> Poly<W, C> {
         seed.clone()
     }
 }
@@ -332,11 +376,11 @@ impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> OrbitFrame<W, F> {
         known.len() - 1
     }
 
-    fn act_on(&self, g: usize, op: &Poly<W>) -> Poly<W> {
+    fn act_on<C: Coefficient>(&self, g: usize, op: &Poly<W, C>) -> Poly<W, C> {
         let mut terms = Vec::with_capacity(op.n_terms());
         for (w, c) in op.terms() {
             for (image, d) in (self.act)(g, w).terms() {
-                terms.push((image.clone(), c * d));
+                terms.push((image.clone(), c.times_scalar(d)));
             }
         }
         Poly::from_terms(terms)
@@ -385,39 +429,42 @@ impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> Frame<W> for OrbitFrame<W, F> {
         vec![CRational::one(); self.order]
     }
 
-    fn character_of(&self, op: &Poly<W>) -> Option<Character> {
+    fn character_of<C: Coefficient>(&self, op: &Poly<W, C>) -> Option<Character> {
         let Some((w0, c0)) = op.terms().next() else {
             return Some(self.trivial());
         };
-        let inv = c0.inv()?;
         (0..self.order)
             .map(|g| {
                 let image = self.act_on(g, op);
-                let chi = &image.coeff(w0) * &inv;
-                (image == op.scale(&chi)).then_some(chi)
+                let chi = image.coeff(w0).scalar_ratio(c0)?;
+                (image == op.rescale(&chi)).then_some(chi)
             })
             .collect()
     }
 
-    fn reduce(&self, op: Poly<W>, chi: &Character) -> Result<Poly<W>, SwError> {
+    fn reduce<C: Coefficient>(
+        &self,
+        op: Poly<W, C>,
+        chi: &Character,
+    ) -> Result<Poly<W, C>, SwError> {
         let mut terms = Vec::with_capacity(op.n_terms());
         for (w, c) in op.terms() {
             if let Some((rep, mu)) = self.canonical(w, chi)? {
-                terms.push((rep, c * &mu));
+                terms.push((rep, c.times_scalar(&mu)));
             }
         }
         Ok(Poly::from_terms(terms))
     }
 
-    fn expand(&self, seed: &Poly<W>, chi: &Character) -> Poly<W> {
+    fn expand<C: Coefficient>(&self, seed: &Poly<W, C>, chi: &Character) -> Poly<W, C> {
         let weight = CRational::real(Rational::new_i64(1, self.order as i64).expect("order ≥ 1"));
         let mut terms = Vec::with_capacity(seed.n_terms() * self.order);
         for (w, c) in seed.terms() {
-            let c = c * &weight;
+            let c = c.times_scalar(&weight);
             for (g, chi_g) in chi.iter().enumerate().take(self.order) {
-                let c = &c * &chi_g.conj();
+                let c = c.times_scalar(&chi_g.conj());
                 for (image, d) in (self.act)(g, w).terms() {
-                    terms.push((image.clone(), &c * d));
+                    terms.push((image.clone(), c.times_scalar(d)));
                 }
             }
         }
@@ -430,68 +477,75 @@ impl<W: Monomial, F: Fn(usize, &W) -> Poly<W>> Frame<W> for OrbitFrame<W, F> {
 /// to single-threaded evaluation regardless of thread count.
 const PARALLEL_COMM_WORK: usize = 16_384;
 
-fn parallel_commutator<W: Monomial>(a: &Poly<W>, b: &Poly<W>) -> Poly<W> {
+thread_local! {
+    // Cluster workers already share all available cores.
+    pub(crate) static CLUSTER_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct ClusterWorkerGuard(bool);
+
+impl ClusterWorkerGuard {
+    pub(crate) fn enter() -> Self {
+        let previous = CLUSTER_WORKER.replace(true);
+        Self(previous)
+    }
+}
+
+impl Drop for ClusterWorkerGuard {
+    fn drop(&mut self) {
+        CLUSTER_WORKER.set(self.0);
+    }
+}
+
+pub(crate) fn commutator_workers(na: usize, nb: usize) -> usize {
+    if na == 0 || nb == 0 || na.saturating_mul(nb) < PARALLEL_COMM_WORK || CLUSTER_WORKER.get() {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+}
+
+fn parallel_commutator<W: Monomial, C: Coefficient>(a: &Poly<W, C>, b: &Poly<W, C>) -> Poly<W, C> {
     let (na, nb) = (a.n_terms(), b.n_terms());
     if na == 0 || nb == 0 {
         return Poly::zero();
     }
-    if na.saturating_mul(nb) < PARALLEL_COMM_WORK {
-        return a.commutator(b);
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8);
+    let workers = commutator_workers(na, nb);
     if workers <= 1 {
         return a.commutator(b);
     }
     // Split the larger polynomial across threads so each chunk has roughly equal work.
-    if na >= nb {
-        let terms: Vec<(W, CRational)> = a.terms().map(|(w, c)| (w.clone(), c.clone())).collect();
-        let chunk_size = terms.len().div_ceil(workers);
-        let parts: Vec<Poly<W>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = terms
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        let sub = Poly::from_terms(chunk.iter().cloned());
-                        sub.commutator(b)
-                    })
+    let split_left = na >= nb;
+    let larger = if split_left { a } else { b };
+    let terms: Vec<(W, C)> = larger
+        .terms()
+        .map(|(w, c)| (w.clone(), c.clone()))
+        .collect();
+    let parts: Vec<Poly<W, C>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = terms
+            .chunks(terms.len().div_ceil(workers))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let part = Poly::from_terms(chunk.iter().cloned());
+                    if split_left {
+                        part.commutator(b)
+                    } else {
+                        a.commutator(&part)
+                    }
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("commutator worker panicked"))
-                .collect()
-        });
-        let mut total = Poly::zero();
-        for part in parts {
-            total += part;
-        }
-        total
-    } else {
-        let terms: Vec<(W, CRational)> = b.terms().map(|(w, c)| (w.clone(), c.clone())).collect();
-        let chunk_size = terms.len().div_ceil(workers);
-        let parts: Vec<Poly<W>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = terms
-                .chunks(chunk_size)
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        let sub = Poly::from_terms(chunk.iter().cloned());
-                        a.commutator(&sub)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("commutator worker panicked"))
-                .collect()
-        });
-        let mut total = Poly::zero();
-        for part in parts {
-            total += part;
-        }
-        total
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("commutator worker panicked"))
+            .collect()
+    });
+    let mut total = Poly::zero();
+    for part in parts {
+        total += part;
     }
+    total
 }
 
 fn flatten<W: Monomial>(x: &Spectral<W>) -> Poly<W> {
@@ -522,38 +576,21 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     // Krylov vectors v_k = ad^k v, and an echelon basis of their span in which each
     // reduced vector remembers its expansion in the v_k.
     let mut krylov: Vec<Poly<W>> = vec![v.clone()];
-    let mut echelon: Vec<(W, Poly<W>, Vec<CRational>)> = Vec::new();
+    let mut echelon = weyl_canonical::krylov::Krylov::default();
     let minimal: Vec<CRational> = loop {
         if let Some(limit) = halted() {
             return Err(limit);
         }
         let k = krylov.len() - 1;
-        let mut rest = krylov[k].clone();
-        let mut combo = vec![CRational::zero(); k + 1];
-        combo[k] = CRational::one();
-        for (pivot, reduced, expansion) in &echelon {
-            let c = rest.coeff(pivot);
-            if c.is_zero() {
-                continue;
-            }
-            rest = rest.sub(&reduced.scale(&c));
-            for (slot, e) in combo.iter_mut().zip(expansion) {
-                *slot = &*slot - &(&c * e);
-            }
-        }
-        let Some((pivot, lead)) = rest.terms().next().map(|(w, c)| (w.clone(), c.clone())) else {
-            // v_k is a combination of the earlier ones: Σ_j combo[j] v_j = 0, monic.
+        if let Some(combo) = echelon.relation(&krylov[k]) {
             break combo;
-        };
+        }
         if krylov.len() > max_transfers {
             return Err(SwError::TooManyTransfers {
                 parameter: parameter.clone(),
                 limit: max_transfers,
             });
         }
-        let inv = lead.inv().expect("a stored coefficient is nonzero");
-        let expansion = combo.iter().map(|c| c * &inv).collect();
-        echelon.push((pivot, rest.scale(&inv), expansion));
         let next = ad(&krylov[k])?;
         if next.n_terms() > budget.1 {
             return Err(SwError::Budget {
@@ -585,25 +622,7 @@ fn decompose_in<W: Monomial, Fr: Frame<W>>(
     // Lagrange projection onto each root: T_i = Π_{k≠i} (ad − m_k)/(m_i − m_k) v.
     let mut out = Spectral::new();
     for (i, m) in roots.iter().enumerate() {
-        let mut numer = vec![Rational::one()];
-        let mut denom = Rational::one();
-        for (k, other) in roots.iter().enumerate() {
-            if k == i {
-                continue;
-            }
-            // numer ← numer · (λ − other)
-            let mut next = vec![Rational::zero(); numer.len() + 1];
-            for (j, c) in numer.iter().enumerate() {
-                next[j + 1] = &next[j + 1] + c;
-                next[j] = &next[j] - &(c * other);
-            }
-            numer = next;
-            denom = &denom * &(m - other);
-        }
-        let mut component = Poly::zero();
-        for (c, vk) in numer.iter().zip(&krylov) {
-            component += vk.scale(&CRational::real(c / &denom));
-        }
+        let component = weyl_canonical::krylov::project(&krylov, &roots, i);
         if ad(&component)? != component.scale(&CRational::real(m.clone())) {
             return Err(SwError::Internal(format!(
                 "the component of `{parameter}` at energy transfer {m} is not an eigen-operator"
@@ -920,60 +939,451 @@ fn degree_of(e: &[u8]) -> u32 {
     e.iter().map(|k| u32::from(*k)).sum()
 }
 
-/// All exponent vectors of `n_vars` variables with total degree `degree`.
-fn exponents(n_vars: usize, degree: u32) -> Vec<Exponent> {
-    fn rec(slot: usize, left: u32, current: &mut Exponent, out: &mut Vec<Exponent>) {
-        if slot + 1 == current.len() {
-            current[slot] = left as u8;
-            out.push(current.clone());
-            return;
-        }
-        for k in 0..=left {
-            current[slot] = k as u8;
-            rec(slot + 1, left - k, current, out);
-        }
-    }
-    let mut out = Vec::new();
-    if n_vars > 0 {
-        rec(0, degree, &mut vec![0; n_vars], &mut out);
-    }
-    out
-}
-
 /// `e − a` if `a ≤ e` componentwise.
 fn exponent_sub(e: &[u8], a: &[u8]) -> Option<Exponent> {
     e.iter().zip(a).map(|(x, y)| x.checked_sub(*y)).collect()
 }
 
+/// Resolve `op`, a seed transforming by `chi`, by its energy transfer under every numeric
+/// part of `H₀`.
+#[allow(clippy::too_many_arguments)]
+fn resolve<W: Monomial, C: Coefficient, Fr: Frame<W>>(
+    frame: &Fr,
+    chi: &Character,
+    h0: &[(C, Poly<W>)],
+    op: &Poly<W, C>,
+    parameter: &SmolStr,
+    max_transfers: usize,
+    budget: (u32, usize),
+    halted: &dyn Fn() -> Option<SwError>,
+) -> Result<Resolved<W, C>, SwError> {
+    let mut out: Resolved<W, C> = BTreeMap::new();
+    // Limit both the joint spectrum of all energy scales and the union over
+    // coefficient monomials. A bound on each Krylov space alone does neither.
+    let check_count = |count: usize| {
+        if count > max_transfers {
+            Err(SwError::TooManyTransfers {
+                parameter: parameter.clone(),
+                limit: max_transfers,
+            })
+        } else {
+            Ok(())
+        }
+    };
+    for (coeff, part) in C::split(op) {
+        let mut pieces = BTreeMap::from([(Vec::new(), part)]);
+        for (_, h0_a) in h0 {
+            let mut finer = BTreeMap::new();
+            for (transfer, piece) in pieces {
+                for (m, component) in decompose_in(
+                    frame,
+                    chi,
+                    h0_a,
+                    &piece,
+                    parameter,
+                    max_transfers,
+                    budget,
+                    halted,
+                )? {
+                    if !component.is_zero() {
+                        let mut transfer = transfer.clone();
+                        transfer.push(m);
+                        finer.insert(transfer, component);
+                        check_count(finer.len())?;
+                    }
+                }
+            }
+            pieces = finer;
+        }
+        for (transfer, component) in pieces {
+            *out.entry(transfer).or_default() += component.times_coefficient(&coeff);
+            check_count(out.len())?;
+        }
+    }
+    out.retain(|_, op| !op.is_zero());
+    Ok(out)
+}
+
+/// `Σ_a m_a s_a`.
+fn energy<W: Monomial, C: Coefficient>(transfer: &[Rational], h0: &[(C, Poly<W>)]) -> C {
+    transfer
+        .iter()
+        .zip(h0)
+        .fold(C::zero(), |sum, (m, (scale, _))| {
+            sum.plus(&scale.times_scalar(&CRational::real(m.clone())))
+        })
+}
+
 /// Carry out the Schrieffer–Wolff expansion of `problem` to `opts.order`.
-pub fn schrieffer_wolff<W: Monomial>(
-    problem: &SwProblem<W>,
+pub fn schrieffer_wolff<W: Monomial, C: Coefficient>(
+    problem: &SwProblem<W, C>,
     opts: &SwOptions,
-) -> Result<SwResult<W>, SwError> {
+) -> Result<SwResult<W, C>, SwError> {
     schrieffer_wolff_in(&FullFrame, problem, opts)
 }
 
-type MixedWord = Tensor<FermiWord, Tensor<BoseWord, SpinWord>>;
-
-/// [`schrieffer_wolff`] on fermion words. Not generic: the recursion is compiled here, at
-/// this crate's optimization level, whatever the level of the caller.
-pub fn schrieffer_wolff_fermi(
-    problem: &SwProblem<FermiWord>,
+/// Compute the operator-level pCUT Hamiltonian with polynomial perturbations.
+/// The flow coefficient of a word of length k multiplies the ordered product of
+/// k transfer operators. Each operator is itself a series, so k is only a lower
+/// bound on the total degree of that product.
+pub fn pcut_effective<W: Monomial, C: Coefficient>(
+    problem: &SwProblem<W, C>,
     opts: &SwOptions,
-) -> Result<SwResult<FermiWord>, SwError> {
-    schrieffer_wolff_in(&FullFrame, problem, opts)
+) -> Result<SwResult<W, C>, SwError> {
+    if opts.order > 200 {
+        return Err(SwError::OrderLimit(opts.order));
+    }
+    let n_vars = problem.perturbations.len();
+    if n_vars == 0 {
+        return Err(SwError::NoPerturbation);
+    }
+    if !problem.h0.is_hermitian() {
+        return Err(SwError::NotHermitian {
+            what: "H₀".into()
+        });
+    }
+    let halted = || limit_reached(opts);
+    let h0 = C::split(&problem.h0);
+    if (0..h0.len()).any(|a| h0[..a].iter().any(|(_, b)| !h0[a].1.commutes_with(b))) {
+        return Err(SwError::NonCommutingScales);
+    }
+    type Series<W, C> = BTreeMap<Exponent, Poly<W, C>>;
+    let mut parts: BTreeMap<Rational, Series<W, C>> = BTreeMap::new();
+    let mut transfers = vec![Vec::new(); n_vars];
+    let linear = problem
+        .perturbations
+        .iter()
+        .enumerate()
+        .map(|(j, (_, op))| {
+            let mut e = vec![0; n_vars];
+            e[j] = 1;
+            (e, op)
+        });
+    let higher = problem.higher.iter().map(|(e, op)| (e.clone(), op));
+    for (j, (e, op)) in linear.chain(higher).enumerate() {
+        let degree = degree_of(&e);
+        if j >= n_vars && (e.len() != n_vars || degree < 2) {
+            return Err(SwError::Internal(
+                "a higher-order perturbation is not of degree two or more in the parameters".into(),
+            ));
+        }
+        let label = if j < n_vars {
+            problem.perturbations[j].0.clone()
+        } else {
+            SmolStr::new(format!("powers {e:?}"))
+        };
+        if !op.is_hermitian() {
+            return Err(SwError::NotHermitian {
+                what: format!("perturbation `{label}`"),
+            });
+        }
+        if degree > opts.order || op.is_zero() {
+            continue;
+        }
+        let resolved = resolve(
+            &FullFrame,
+            &Vec::new(),
+            &h0,
+            op,
+            &label,
+            opts.max_transfers,
+            (degree, opts.max_terms),
+            &halted,
+        )?;
+        for (m, piece) in resolved {
+            let transfer = energy(&m, &h0);
+            let q = transfer
+                .as_scalar()
+                .and_then(|m| m.as_real().cloned())
+                .ok_or_else(|| {
+                    SwError::Internal(
+                        "operator-level pCUT requires a numeric unperturbed spectrum".into(),
+                    )
+                })?;
+            if j < n_vars {
+                transfers[j].push(transfer);
+            }
+            *parts.entry(q).or_default().entry(e.clone()).or_default() += piece;
+        }
+    }
+    for series in parts.values_mut() {
+        series.retain(|_, op| !op.is_zero());
+    }
+    parts.retain(|_, series| !series.is_empty());
+    let min_degree = parts
+        .values()
+        .flat_map(|s| s.keys())
+        .map(|e| degree_of(e))
+        .min()
+        .unwrap_or(opts.order + 1);
+    // Determine the uniform energy quantum `step > 0` such that every transfer `m = q · step` (`q ∈ ℤ`).
+    let nonzero: Vec<Rational> = parts
+        .keys()
+        .filter(|m| !m.is_zero())
+        .map(Rational::abs)
+        .collect();
+    let step = if nonzero.is_empty() {
+        Rational::one()
+    } else {
+        use num_bigint::BigInt;
+        use num_integer::Integer;
+        use num_traits::One;
+        let mut common_den = BigInt::one();
+        for r in &nonzero {
+            common_den = common_den.lcm(&BigInt::from(r.denom().clone()));
+        }
+        let mut num_gcd = BigInt::from(0);
+        for r in &nonzero {
+            let scaled = r.numer() * (&common_den / BigInt::from(r.denom().clone()));
+            num_gcd = num_gcd.gcd(&scaled);
+        }
+        Rational::new(num_gcd, common_den).map_err(|_| {
+            SwError::Internal("failed to compute uniform energy quantum for pCUT".into())
+        })?
+    };
+
+    let mut t_ops: BTreeMap<i32, Series<W, C>> = BTreeMap::new();
+    let mut allowed_dq: Vec<i32> = Vec::new();
+    for (m, op) in parts {
+        use num_traits::One;
+        let q_rat = &m / &step;
+        let q_i32 = q_rat
+            .denom()
+            .is_one()
+            .then(|| i32::try_from(q_rat.numer()).ok())
+            .flatten()
+            .ok_or_else(|| {
+                SwError::Internal(format!(
+                    "pCUT energy transfer `{m}` is not an integer multiple of quantum `{step}`"
+                ))
+            })?;
+        allowed_dq.push(q_i32);
+        t_ops.insert(q_i32, op);
+    }
+    allowed_dq.sort_unstable();
+    allowed_dq.dedup();
+
+    let mut pcut_ws = crate::pcut::FlowWorkspace::default();
+    let step_inv = step.inv().expect("positive step");
+
+    let mut h_eff = Series::<W, C>::new();
+    let mut peak_terms = 0usize;
+    let mut stopped = None;
+    let mut reached = 0u32;
+    let mut prefix_cache: BTreeMap<Vec<i32>, Series<W, C>> = BTreeMap::new();
+    for (&q, op) in &t_ops {
+        prefix_cache.insert(vec![q], op.clone());
+    }
+    let mut scale_pow = Rational::one();
+    // A perturbation commuting with H₀ is already in the target frame.
+    let max_length = if allowed_dq == [0] {
+        1
+    } else {
+        opts.order / min_degree
+    };
+    // Each split adds the decay rates of its two subwords. Bound every
+    // intermediate sum before entering the u32 flow recurrence.
+    let max_transfer = allowed_dq
+        .iter()
+        .map(|q| q.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if max_transfer.checked_mul(max_length).is_none() {
+        return Err(SwError::PcutDecayOverflow {
+            max_transfer,
+            max_length,
+        });
+    }
+    'orders: for k in 1..=max_length {
+        if let Some(limit) = halted() {
+            stopped = Some(limit);
+            break;
+        }
+        // Guard against combinatorial sequence-table blowup before extending pCUT tables.
+        const MAX_PCUT_SEQUENCES: usize = 2_000_000;
+        let seq_upper = allowed_dq.len().checked_pow(k);
+        if seq_upper.is_none_or(|n| n > MAX_PCUT_SEQUENCES) {
+            stopped = Some(SwError::Budget {
+                order: k,
+                terms: seq_upper.unwrap_or(usize::MAX),
+            });
+            break;
+        }
+        let tables_k = pcut_ws.extend(&allowed_dq, k, k as usize);
+        let Some(table_k) = tables_k.first() else {
+            return Err(SwError::Internal(format!(
+                "missing pCUT coefficients for length {k}"
+            )));
+        };
+        'words: for (seq, coeff) in &table_k.entries {
+            if coeff.is_zero() {
+                continue;
+            }
+            if let Some(limit) = halted() {
+                stopped = Some(limit);
+                break 'orders;
+            }
+            for idx in 1..seq.len() {
+                if prefix_cache[&seq[..idx]].is_empty() {
+                    continue 'words;
+                }
+                let prefix = &seq[..=idx];
+                if prefix_cache.contains_key(prefix) {
+                    continue;
+                }
+                let mut next = Series::<W, C>::new();
+                for (a, left) in &prefix_cache[&seq[..idx]] {
+                    for (b, right) in &t_ops[&seq[idx]] {
+                        if degree_of(a) + degree_of(b) > opts.order {
+                            continue;
+                        }
+                        if let Some(limit) = halted() {
+                            stopped = Some(limit);
+                            break 'orders;
+                        }
+                        let e = a.iter().zip(b).map(|(x, y)| x + y).collect();
+                        let op = next.entry(e).or_default();
+                        *op += left.mul(right);
+                        peak_terms = peak_terms.max(op.n_terms());
+                        if op.n_terms() > opts.max_terms {
+                            stopped = Some(SwError::Budget {
+                                order: k,
+                                terms: op.n_terms(),
+                            });
+                            break 'orders;
+                        }
+                    }
+                }
+                next.retain(|_, op| !op.is_zero());
+                prefix_cache.insert(prefix.to_vec(), next);
+            }
+            let w = CRational::real(coeff * &scale_pow);
+            for (e, op) in &prefix_cache[seq] {
+                if let Some(limit) = halted() {
+                    stopped = Some(limit);
+                    break 'orders;
+                }
+                let acc = h_eff.entry(e.clone()).or_default();
+                *acc += op.rescale(&w);
+                peak_terms = peak_terms.max(acc.n_terms());
+                if acc.n_terms() > opts.max_terms {
+                    stopped = Some(SwError::Budget {
+                        order: k,
+                        terms: acc.n_terms(),
+                    });
+                    break 'orders;
+                }
+            }
+            // A full-length word cannot be a prefix of another needed product.
+            if k == max_length {
+                prefix_cache.remove(seq);
+            }
+        }
+        scale_pow = &scale_pow * &step_inv;
+        // The next word has degree at least (k+1)*min_degree. Higher terms
+        // already accumulated may be incomplete until those words are visited.
+        reached = if k == max_length {
+            opts.order
+        } else {
+            (k + 1) * min_degree - 1
+        };
+    }
+    if max_length == 0 {
+        reached = opts.order;
+    }
+    h_eff.retain(|e, op| degree_of(e) <= reached && !op.is_zero());
+    for (e, op) in &h_eff {
+        if !op.is_hermitian() {
+            return Err(SwError::Internal(format!(
+                "pCUT effective operator at powers {e:?} is not Hermitian"
+            )));
+        }
+        if !parallel_commutator(&problem.h0, op).is_zero() {
+            return Err(SwError::Internal(format!(
+                "pCUT effective operator at powers {e:?} does not commute with H₀"
+            )));
+        }
+    }
+    if let Some(limit) = &stopped
+        && reached == 0
+    {
+        return Err(limit.clone());
+    }
+
+    Ok(SwResult {
+        vars: problem
+            .perturbations
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect(),
+        order: reached,
+        seeds: h_eff.clone(),
+        h_eff,
+        generator: BTreeMap::new(),
+        transfers,
+        characters: vec![Vec::new(); n_vars],
+        frame_order: 1,
+        peak_terms,
+        stopped,
+    })
 }
 
-/// [`schrieffer_wolff`] on words of fermions, bosons and spins. Not generic, for the
-/// reason given at [`schrieffer_wolff_fermi`].
-pub fn schrieffer_wolff_mixed(
-    problem: &SwProblem<MixedWord>,
-    opts: &SwOptions,
-) -> Result<SwResult<MixedWord>, SwError> {
-    schrieffer_wolff_in(&FullFrame, problem, opts)
+/// The coefficient fields and words the compiler expands in. The methods are not generic:
+/// the recursions are compiled here, at this crate's optimization level, whatever the level
+/// of the caller.
+pub trait Expand<W: Monomial>: Coefficient {
+    /// The effective operator of `problem` by the method `kind` names.
+    fn expand(
+        kind: SwExpansionKind,
+        problem: &SwProblem<W, Self>,
+        opts: &SwOptions,
+    ) -> Result<SwResult<W, Self>, SwError>;
+
+    /// An observable in the frame of the effective Hamiltonian, see [`Transformed`].
+    fn dress(
+        generator: &BTreeMap<Exponent, Poly<W, Self>>,
+        observable: &Poly<W, Self>,
+        n_vars: usize,
+        order: u32,
+        opts: &SwOptions,
+    ) -> Transformed<W, Self>;
 }
 
-fn limit_reached(opts: &SwOptions) -> Option<SwError> {
+macro_rules! expand_over {
+    ($($field:ty, $word:ty;)*) => {$(
+        impl Expand<$word> for $field {
+            fn expand(
+                kind: SwExpansionKind,
+                problem: &SwProblem<$word, Self>,
+                opts: &SwOptions,
+            ) -> Result<SwResult<$word, Self>, SwError> {
+                match kind {
+                    SwExpansionKind::SchriefferWolff => schrieffer_wolff(problem, opts),
+                    SwExpansionKind::Pcut => pcut_effective(problem, opts),
+                }
+            }
+
+            fn dress(
+                generator: &BTreeMap<Exponent, Poly<$word, Self>>,
+                observable: &Poly<$word, Self>,
+                n_vars: usize,
+                order: u32,
+                opts: &SwOptions,
+            ) -> Transformed<$word, Self> {
+                transformed(generator, observable, n_vars, order, opts)
+            }
+        }
+    )*};
+}
+
+expand_over! {
+    CRational, FermiWord;
+    CRational, MixedWord;
+    SymRatFunc, FermiWord;
+    SymRatFunc, MixedWord;
+}
+
+pub(crate) fn limit_reached(opts: &SwOptions) -> Option<SwError> {
     if opts
         .deadline
         .is_some_and(|d| std::time::Instant::now() >= d)
@@ -986,11 +1396,11 @@ fn limit_reached(opts: &SwOptions) -> Option<SwError> {
 
 /// An observable in the frame of the effective Hamiltonian.
 #[derive(Debug, Clone)]
-pub struct Transformed<W: Monomial> {
+pub struct Transformed<W: Monomial, C: Coefficient = CRational> {
     /// The highest total degree that completed.
     pub order: u32,
     /// `e^S O e^{−S} = Σ_e series[e] x^e`, `|e| ≤ order`.
-    pub series: BTreeMap<Exponent, Poly<W>>,
+    pub series: BTreeMap<Exponent, Poly<W, C>>,
     /// The limit that ended the series below the order of the generator.
     pub stopped: Option<SwError>,
 }
@@ -1000,15 +1410,15 @@ pub struct Transformed<W: Monomial> {
 /// frame in which the Hamiltonian is `H_eff`. The series is built degree by degree under
 /// the deadline, the gauge and the term limit of `opts`, and ends at the last degree that
 /// completed.
-fn transformed<W: Monomial>(
-    generator: &BTreeMap<Exponent, Poly<W>>,
-    observable: &Poly<W>,
+fn transformed<W: Monomial, C: Coefficient>(
+    generator: &BTreeMap<Exponent, Poly<W, C>>,
+    observable: &Poly<W, C>,
     n_vars: usize,
     order: u32,
     opts: &SwOptions,
-) -> Transformed<W> {
+) -> Transformed<W, C> {
     let zero: Exponent = vec![0; n_vars];
-    let mut nested: Vec<BTreeMap<Exponent, Poly<W>>> = vec![BTreeMap::new(); order as usize + 1];
+    let mut nested: Vec<BTreeMap<Exponent, Poly<W, C>>> = vec![BTreeMap::new(); order as usize + 1];
     nested[0].insert(zero.clone(), observable.clone());
     let mut series = BTreeMap::from([(zero, observable.clone())]);
     let mut weights = vec![Rational::one()];
@@ -1023,9 +1433,9 @@ fn transformed<W: Monomial>(
     let mut reached = 0;
     let mut stopped = None;
     'degrees: for n in 1..=order {
-        let mut fresh: Vec<BTreeMap<Exponent, Poly<W>>> = Vec::new();
+        let mut fresh: Vec<BTreeMap<Exponent, Poly<W, C>>> = Vec::new();
         for k in 1..=n {
-            let mut level: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
+            let mut level: BTreeMap<Exponent, Poly<W, C>> = BTreeMap::new();
             for (a, s_a) in generator {
                 let step = degree_of(a);
                 if step == 0 || step > n {
@@ -1057,7 +1467,7 @@ fn transformed<W: Monomial>(
         for (k, level) in fresh.into_iter().enumerate() {
             let weight = CRational::real(weights[k + 1].clone());
             for (e, op) in level {
-                *series.entry(e.clone()).or_insert_with(Poly::zero) += op.scale(&weight);
+                *series.entry(e.clone()).or_insert_with(Poly::zero) += op.rescale(&weight);
                 nested[k + 1].insert(e, op);
             }
         }
@@ -1071,37 +1481,15 @@ fn transformed<W: Monomial>(
     }
 }
 
-/// [`transformed`] on fermion words; not generic, as [`schrieffer_wolff_fermi`].
-pub fn transformed_fermi(
-    generator: &BTreeMap<Exponent, Poly<FermiWord>>,
-    observable: &Poly<FermiWord>,
-    n_vars: usize,
-    order: u32,
-    opts: &SwOptions,
-) -> Transformed<FermiWord> {
-    transformed(generator, observable, n_vars, order, opts)
-}
-
-/// [`transformed`] on words of fermions, bosons and spins.
-pub fn transformed_mixed(
-    generator: &BTreeMap<Exponent, Poly<MixedWord>>,
-    observable: &Poly<MixedWord>,
-    n_vars: usize,
-    order: u32,
-    opts: &SwOptions,
-) -> Transformed<MixedWord> {
-    transformed(generator, observable, n_vars, order, opts)
-}
-
 /// The expansion with every operator kept as a seed in `frame`. `H₀` must be invariant
 /// under its group ([`SwError::NotInvariant`] otherwise) and every perturbation must
 /// transform by a one-dimensional representation ([`SwError::NotCovariant`]). The returned
 /// `h_eff` and `generator` are full operators.
-pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
+pub fn schrieffer_wolff_in<W: Monomial, C: Coefficient, Fr: Frame<W>>(
     frame: &Fr,
-    problem: &SwProblem<W>,
+    problem: &SwProblem<W, C>,
     opts: &SwOptions,
-) -> Result<SwResult<W>, SwError> {
+) -> Result<SwResult<W, C>, SwError> {
     if opts.order > 200 {
         return Err(SwError::OrderLimit(opts.order));
     }
@@ -1119,8 +1507,12 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             what: "H₀".into()
         });
     }
+    let h0 = C::split(&problem.h0);
+    if (0..h0.len()).any(|a| h0[..a].iter().any(|(_, b)| !h0[a].1.commutes_with(b))) {
+        return Err(SwError::NonCommutingScales);
+    }
     let n_vars = problem.perturbations.len();
-    let mut v: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
+    let mut v: BTreeMap<Exponent, Poly<W, C>> = BTreeMap::new();
     let mut names: BTreeMap<Exponent, SmolStr> = BTreeMap::new();
     let mut characters = Vec::with_capacity(n_vars);
     for (j, (name, op)) in problem.perturbations.iter().enumerate() {
@@ -1162,18 +1554,17 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         *v.entry(e.clone()).or_insert_with(Poly::zero) += seed;
     }
 
-    let zero = Rational::zero();
     // Seeds throughout: s[e] the generator, c[k][e] the order-e part of ad_S^k (H₀ + V),
     // k ≥ 1, w the right-hand side. `s_full` holds R(s[e]), the left factor of every
     // commutator. Only W_e is resolved by energy transfer, which is all the homological
     // equation needs.
-    let mut s: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
-    let mut s_full: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
-    let mut c: Vec<BTreeMap<Exponent, Poly<W>>> = vec![BTreeMap::new(); opts.order as usize + 1];
-    let mut h_eff: BTreeMap<Exponent, Poly<W>> = BTreeMap::new();
+    let mut s: BTreeMap<Exponent, Poly<W, C>> = BTreeMap::new();
+    let mut s_full: BTreeMap<Exponent, Poly<W, C>> = BTreeMap::new();
+    let mut c: Vec<BTreeMap<Exponent, Poly<W, C>>> = vec![BTreeMap::new(); opts.order as usize + 1];
+    let mut h_eff: BTreeMap<Exponent, Poly<W, C>> = BTreeMap::new();
     let mut transfers = vec![Vec::new(); n_vars];
     let mut peak = 0usize;
-    let mut track = |order: u32, op: &Poly<W>| {
+    let mut track = |order: u32, op: &Poly<W, C>| {
         peak = peak.max(op.n_terms());
         (op.n_terms() > opts.max_terms).then(|| SwError::Budget {
             order,
@@ -1189,9 +1580,24 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             stopped = Some(limit);
             break;
         }
-        let mut solved: Vec<(Exponent, Poly<W>, Poly<W>, Character)> = Vec::new();
-        let mut nested: Vec<(usize, Exponent, Poly<W>)> = Vec::new();
-        for e in exponents(n_vars, n) {
+        let mut solved: Vec<Solved<W, C>> = Vec::new();
+        let mut nested: Vec<(usize, Exponent, Poly<W, C>)> = Vec::new();
+        // The exponents of degree `n` that anything contributes to: many parameters have
+        // far more exponents than terms.
+        let mut reachable: BTreeSet<Exponent> =
+            v.keys().filter(|e| degree_of(e) == n).cloned().collect();
+        for a in s_full.keys() {
+            for b in v.keys().chain(c.iter().flat_map(BTreeMap::keys)) {
+                if degree_of(a) + degree_of(b) == n {
+                    reachable.insert(a.iter().zip(b).map(|(x, y)| x + y).collect());
+                }
+            }
+            if let Some(limit) = halted() {
+                stopped = Some(limit);
+                break 'degrees;
+            }
+        }
+        for e in reachable {
             if let Some(limit) = halted() {
                 stopped = Some(limit);
                 break 'degrees;
@@ -1229,7 +1635,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                 }
                 let ck = frame.reduce(ck, &chi)?;
                 let weight = CRational::real(factorial.inv().expect("k! is nonzero"));
-                w += ck.scale(&weight);
+                w += ck.rescale(&weight);
                 if let Some(limit) = track(n, &ck) {
                     stopped = Some(limit);
                     break 'degrees;
@@ -1263,10 +1669,10 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
                     .collect();
                 SmolStr::new(parts.join("·"))
             });
-            let parts = match decompose_in(
+            let parts = match resolve(
                 frame,
                 &chi,
-                &problem.h0,
+                &h0,
                 &w,
                 &label,
                 opts.max_transfers,
@@ -1284,15 +1690,21 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
             if n == 1
                 && let Some(j) = e.iter().position(|k| *k == 1)
             {
-                transfers[j] = parts.keys().cloned().collect();
+                transfers[j] = parts.keys().map(|m| energy(m, &h0)).collect();
             }
             let mut s_e = Poly::zero();
             let mut off_diagonal = Poly::zero();
             for (m, op) in &parts {
-                if *m == zero {
-                    h_eff.insert(e.clone(), op.clone());
+                // The scales need not be independent, so a nonzero `m` can carry no energy.
+                let transfer = energy(m, &h0);
+                if transfer.is_zero() {
+                    *h_eff.entry(e.clone()).or_default() += op.clone();
                 } else {
-                    let inv = CRational::real(m.inv().expect("a nonzero energy transfer"));
+                    let inv = C::one().checked_div(&transfer).ok_or_else(|| {
+                        SwError::UnsupportedDenominator {
+                            parameter: label.clone(),
+                        }
+                    })?;
                     s_e += op.scale(&inv);
                     off_diagonal += op;
                 }
@@ -1332,7 +1744,7 @@ pub fn schrieffer_wolff_in<W: Monomial, Fr: Frame<W>>(
         }
     }
     let seeds = h_eff;
-    let h_eff: BTreeMap<Exponent, Poly<W>> = seeds
+    let h_eff: BTreeMap<Exponent, Poly<W, C>> = seeds
         .iter()
         .map(|(e, seed)| (e.clone(), frame.expand(seed, &grade(e))))
         .collect();
@@ -1489,6 +1901,142 @@ mod tests {
     }
 
     #[test]
+    fn character_accepts_nonhomogeneous_symbolic_numerators() {
+        let frame = OrbitFrame::new(2, |g, w: &FermiWord| {
+            act(
+                &[(0, if g == 0 { 1 } else { -1 }), (1, 1), (2, 1), (3, 1)],
+                w,
+            )
+        });
+        let u = SymRatFunc::var(0);
+        let j = SymRatFunc::var(1);
+        for coefficient in [u.add(&SymRatFunc::one()), u.mul(&u).add(&j)] {
+            let op = FermiPoly::hop(0, 1).times_coefficient(&coefficient);
+            assert_eq!(frame.character_of(&op), Some(vec![real(1, 1), real(-1, 1)]));
+        }
+    }
+
+    #[test]
+    fn joint_transfers_cannot_exceed_the_limit_across_scales() {
+        // Each scale sees two transfers, but the pair sees four.
+        let mix = |a, b| FermiPoly::hop(a, b).add(&FermiPoly::hop(b, a));
+        let problem = SwProblem {
+            h0: FermiPoly::number(0)
+                .times_coefficient(&SymRatFunc::var(0))
+                .add(&FermiPoly::number(2).times_coefficient(&SymRatFunc::var(1))),
+            perturbations: vec![(
+                "t".into(),
+                mix(0, 1)
+                    .mul(&mix(2, 3))
+                    .times_coefficient(&SymRatFunc::one()),
+            )],
+            higher: vec![],
+        };
+        let mut opts = SwOptions {
+            order: 1,
+            max_transfers: 3,
+            ..SwOptions::default()
+        };
+        assert!(matches!(
+            schrieffer_wolff(&problem, &opts),
+            Err(SwError::TooManyTransfers { limit: 3, .. })
+        ));
+        opts.max_transfers = 4;
+        assert_eq!(
+            schrieffer_wolff(&problem, &opts).unwrap().transfers[0].len(),
+            4
+        );
+    }
+
+    #[test]
+    fn pcut_rejects_unrepresentable_decay_rates() {
+        let mix = |a, b| FermiPoly::hop(a, b).add(&FermiPoly::hop(b, a));
+        let problem = SwProblem {
+            h0: FermiPoly::number(0)
+                .rescale(&real(1 << 30, 1))
+                .add(&FermiPoly::number(2)),
+            perturbations: vec![("x".into(), mix(0, 1)), ("y".into(), mix(2, 3))],
+            higher: vec![],
+        };
+        let opts = SwOptions {
+            order: 4,
+            ..SwOptions::default()
+        };
+        assert!(matches!(
+            pcut_effective(&problem, &opts),
+            Err(SwError::PcutDecayOverflow { max_length: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn pcut_collects_polynomial_transfer_words_by_total_degree() {
+        // For H = 2 n₀ + (x + y²) (c₀† c₁ + h.c.) the one-particle eigenvalues
+        // are 1 ± sqrt(1 + (x + y²)²). This checks both the energy quantum and
+        // the two orderings that contribute to x y².
+        let hop = FermiPoly::hop(0, 1).add(&FermiPoly::hop(1, 0));
+        let problem = SwProblem {
+            h0: FermiPoly::number(0).rescale(&real(2, 1)),
+            perturbations: vec![("x".into(), hop.clone()), ("y".into(), FermiPoly::zero())],
+            higher: vec![(vec![0, 2], hop)],
+        };
+        let opts = SwOptions {
+            order: 4,
+            ..SwOptions::default()
+        };
+        let out = pcut_effective(&problem, &opts).unwrap();
+        let z = FermiPoly::number(0).sub(&FermiPoly::number(1));
+        assert_eq!(out.order, 4);
+        assert_eq!(
+            out.h_eff,
+            BTreeMap::from([
+                (vec![2, 0], z.rescale(&real(1, 2))),
+                (vec![1, 2], z.clone()),
+                (vec![0, 4], z.rescale(&real(1, 2))),
+                (vec![4, 0], z.rescale(&real(-1, 8))),
+            ])
+        );
+        assert_eq!(out.transfers, vec![vec![real(-2, 1), real(2, 1)], vec![]]);
+        assert_eq!(out.h_eff, schrieffer_wolff(&problem, &opts).unwrap().h_eff);
+    }
+
+    #[test]
+    fn pcut_after_sw_preserves_a_block_diagonal_series() {
+        let opts = SwOptions {
+            order: 4,
+            ..SwOptions::default()
+        };
+        let problem = hubbard_dimer();
+        let first = schrieffer_wolff(&problem, &opts).unwrap();
+        let next = SwProblem {
+            h0: problem.h0,
+            perturbations: vec![("t".into(), first.h_eff[&vec![1]].clone())],
+            higher: first
+                .h_eff
+                .iter()
+                .filter(|(e, _)| e[0] > 1)
+                .map(|(e, op)| (e.clone(), op.clone()))
+                .collect(),
+        };
+        let second = pcut_effective(&next, &opts).unwrap();
+        assert_eq!(first.h_eff, second.h_eff);
+        let short = pcut_effective(&next, &SwOptions { order: 2, ..opts }).unwrap();
+        assert_eq!(short.h_eff.len(), 2);
+        assert_eq!(short.h_eff[&vec![2]], first.h_eff[&vec![2]]);
+    }
+
+    #[test]
+    fn pcut_rejects_invalid_higher_powers() {
+        for e in [vec![1], vec![0], vec![1, 1]] {
+            let mut problem = hubbard_dimer();
+            problem.higher.push((e, FermiPoly::number(0)));
+            assert!(matches!(
+                pcut_effective(&problem, &SwOptions::default()),
+                Err(SwError::Internal(_))
+            ));
+        }
+    }
+
+    #[test]
     fn a_perturbation_quadratic_in_its_parameter_expands_as_a_second_parameter_set_to_the_square() {
         let dimer = hubbard_dimer();
         let hop_up = FermiPoly::hop(0, 2).add(&FermiPoly::hop(2, 0));
@@ -1531,7 +2079,10 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(result.transfers, vec![vec![q(-1, 1), q(0, 1), q(1, 1)]]);
+        assert_eq!(
+            result.transfers,
+            vec![vec![real(-1, 1), real(0, 1), real(1, 1)]]
+        );
         assert_eq!(result.trunc(), Trunc::total_trunc(&["t"], 7));
 
         // E_singlet = (U − √(U² + 16t²))/2 = −4t² + 16t⁴ − 128t⁶ + … at U = 1, and the
@@ -1863,10 +2414,20 @@ mod tests {
         .unwrap();
         // Intra-orbital hopping only sees U′; inter-orbital hopping also pays ±Δ, so the
         // spectrum is not equidistant and pCUT does not apply.
-        assert_eq!(result.transfers[0], vec![q(-3, 1), q(0, 1), q(3, 1)]);
+        assert_eq!(
+            result.transfers[0],
+            vec![real(-3, 1), real(0, 1), real(3, 1)]
+        );
         assert_eq!(
             result.transfers[2],
-            vec![q(-11, 3), q(-7, 3), q(-2, 3), q(2, 3), q(7, 3), q(11, 3)]
+            vec![
+                real(-11, 3),
+                real(-7, 3),
+                real(-2, 3),
+                real(2, 3),
+                real(7, 3),
+                real(11, 3)
+            ]
         );
         assert_eq!(
             result.trunc(),
@@ -1980,7 +2541,10 @@ mod tests {
             perturbations: vec![("x".into(), x(0).mul(&x(1)))],
         };
         let out = schrieffer_wolff(&spins, &SwOptions::default()).unwrap();
-        assert_eq!(out.transfers, vec![vec![q(-2, 1), q(0, 1), q(2, 1)]]);
+        assert_eq!(
+            out.transfers,
+            vec![vec![real(-2, 1), real(0, 1), real(2, 1)]]
+        );
         assert_eq!(out.h_eff[&vec![2u8]], z(0).add(&z(1)).scale(&real(-1, 4)));
 
         // Bosons: a displaced oscillator ω a†a + g (a + a†) has the exact shift −g²/ω
@@ -2029,5 +2593,114 @@ mod tests {
             schrieffer_wolff(&irrational, &SwOptions::default()),
             Err(SwError::IrrationalSpectrum { .. })
         ));
+    }
+
+    #[test]
+    fn many_parameters_do_not_enumerate_exponents_nothing_reaches() {
+        // 20 parameters have more than 141 million exponents of degree 12.
+        let single = |axis| {
+            PauliPoly::monomial(weyl_canonical::PauliWord::single(0, axis), CRational::one())
+        };
+        let mut perturbations = vec![(SmolStr::new("g0"), single(PauliAxis::X).over())];
+        for i in 1..20 {
+            perturbations.push((SmolStr::new(format!("g{i}")), Poly::zero()));
+        }
+        let problem = SwProblem {
+            h0: single(PauliAxis::Z).times_coefficient(&SymRatFunc::var(0)),
+            perturbations,
+            higher: Vec::new(),
+        };
+        let opts = SwOptions {
+            order: 6,
+            ..SwOptions::default()
+        };
+        let symbolic = schrieffer_wolff(&problem, &opts).unwrap();
+        assert_eq!((symbolic.order, &symbolic.stopped), (6, &None));
+        // At U = 3 the symbolic expansion is the numeric one.
+        let at = |op: &Poly<_, SymRatFunc>| {
+            Poly::from_terms(op.terms().map(|(w, c)| {
+                (
+                    weyl_canonical::PauliWord::clone(w),
+                    c.eval(&[q(3, 1)]).unwrap(),
+                )
+            }))
+        };
+        let numeric = schrieffer_wolff(
+            &SwProblem {
+                h0: at(&problem.h0),
+                perturbations: vec![(SmolStr::new("g0"), single(PauliAxis::X))],
+                higher: Vec::new(),
+            },
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(symbolic.h_eff.len(), numeric.h_eff.len());
+        for (e, op) in &symbolic.h_eff {
+            assert_eq!(at(op), numeric.h_eff[&e[..1]]);
+        }
+    }
+
+    #[test]
+    fn dependent_scales_that_cancel_leave_a_block_diagonal_term() {
+        let z = |i| {
+            PauliPoly::monomial(
+                weyl_canonical::PauliWord::single(i, PauliAxis::Z),
+                CRational::one(),
+            )
+        };
+        let x = |i| {
+            PauliPoly::monomial(
+                weyl_canonical::PauliWord::single(i, PauliAxis::X),
+                CRational::one(),
+            )
+        };
+        let (u, j) = (SymRatFunc::var(0), SymRatFunc::var(1));
+        let over = |a: &SymRatFunc| a.checked_div(&u.plus(&j)).unwrap();
+        // The scales of Z₁, Z₂ and Z₃ add up to zero, so X₁X₂X₃ takes |↑↑↑⟩ to |↓↓↓⟩ at no
+        // energy.
+        let mut h0 = z(0).times_coefficient(&over(&u));
+        h0 += z(1).times_coefficient(&over(&j));
+        h0 += z(2).times_coefficient(&SymRatFunc::one().negated());
+        let problem = SwProblem {
+            h0,
+            perturbations: vec![(SmolStr::new("g"), x(0).mul(&x(1)).mul(&x(2)).over())],
+            higher: Vec::new(),
+        };
+        let opts = SwOptions {
+            order: 1,
+            ..SwOptions::default()
+        };
+        let result = schrieffer_wolff(&problem, &opts).unwrap();
+        let first = &result.h_eff[&vec![1]];
+        assert!(!first.is_zero() && first.commutes_with(&problem.h0));
+    }
+
+    #[test]
+    fn symbolic_scales_must_commute() {
+        let single = |axis| {
+            PauliPoly::monomial(weyl_canonical::PauliWord::single(0, axis), CRational::one())
+        };
+        let mut h0 = single(PauliAxis::Z).times_coefficient(&SymRatFunc::var(0));
+        h0 += single(PauliAxis::X).times_coefficient(&SymRatFunc::var(1));
+        let problem = SwProblem {
+            h0,
+            perturbations: vec![(SmolStr::new("g"), single(PauliAxis::Y).over())],
+            higher: Vec::new(),
+        };
+        assert_eq!(
+            schrieffer_wolff(&problem, &SwOptions::default()).unwrap_err(),
+            SwError::NonCommutingScales
+        );
+    }
+
+    #[test]
+    fn cluster_worker_guard_caps_nested_commutator_workers_and_restores_flag() {
+        assert!(!CLUSTER_WORKER.get());
+        {
+            let _guard = ClusterWorkerGuard::enter();
+            assert!(CLUSTER_WORKER.get());
+            assert_eq!(commutator_workers(256, 256), 1);
+        }
+        assert!(!CLUSTER_WORKER.get());
     }
 }

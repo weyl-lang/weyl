@@ -584,6 +584,21 @@ impl Theory {
     }
 }
 
+/// Normalize a single Unicode vulgar fraction token (`½`, `⅕`, …) into ASCII `p/q` form.
+pub fn normalize_vulgar_fraction(raw: &str) -> &str {
+    match raw {
+        "½" => "1/2",
+        "⅓" => "1/3",
+        "⅔" => "2/3",
+        "¼" => "1/4",
+        "¾" => "3/4",
+        "⅕" => "1/5",
+        "⅙" => "1/6",
+        "⅛" => "1/8",
+        other => other,
+    }
+}
+
 fn theory(parent: &SyntaxNode) -> Option<Theory> {
     let expr = node(parent, SyntaxKind::TheoryExpr)?;
     Some(Theory {
@@ -1238,6 +1253,11 @@ pub enum Given {
         file: SmolStr,
         columns: Vec<DataColumn>,
     },
+    ModelOmission {
+        description: Option<SmolStr>,
+        scale: Option<SmolStr>,
+        targets: Vec<SmolStr>,
+    },
     FusionCategory {
         theory: Theory,
         f_symbols: Vec<FSymbol>,
@@ -1326,6 +1346,12 @@ pub fn given(decl: &SyntaxNode) -> Option<Given> {
                     })
                 })
                 .collect(),
+        },
+        SyntaxKind::ModelOmissionDecl => Given::ModelOmission {
+            description: node(decl, SyntaxKind::StringLit)
+                .map(|s| s.trimmed_text().trim_matches('"').into()),
+            scale: node(decl, SyntaxKind::NumberLit).map(|n| n.trimmed_text().into()),
+            targets: names(decl),
         },
         SyntaxKind::FusionCategoryDecl => Given::FusionCategory {
             theory: theory(decl)?,

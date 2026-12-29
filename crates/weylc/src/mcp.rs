@@ -14,7 +14,9 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use weyl_hir::{DeriveGraph, SirModel};
-use weyl_mcp::replay::{ReplayEntry, ReplayHeader, ReplayWriter, input_hash, read_log};
+use weyl_mcp::replay::{
+    ReplayEntry, ReplayHeader, ReplayWriter, ResultFormat, input_hash, read_log,
+};
 use weyl_mcp::{
     ACTION_SCHEMA, ActionBudget, ActionEnvelope, ActionHandler, ActionKind, PlannedStep,
     SessionBudget, TelemetryRecord,
@@ -72,6 +74,9 @@ pub struct McpSession {
     /// The templates in force: the lowered ones, or an accepted rewrite of them.
     sir: SirModel,
     base_graph: DeriveGraph,
+    // Output error grades can include inherited errors and fixed slices.
+    // Keep the declaration limits separately, outside the replay graph.
+    cluster_orders: std::collections::BTreeMap<String, (u32, Option<u32>)>,
     rewrites_accepted: u32,
     rules: std::collections::BTreeMap<String, weyl_egraph::SirRule>,
     log: Option<ReplayWriter<Box<dyn Write + Send>>>,
@@ -214,12 +219,19 @@ fn numerical_kernels(kernels: &[weyl_tir::TirKernel]) -> Vec<Value> {
 }
 
 /// The canonical result of a pipeline run.
-fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic>>) -> Value {
+fn result_document(
+    run_id: &str,
+    outcome: &Result<PipelineReport, Vec<Diagnostic>>,
+    format: ResultFormat,
+) -> Value {
     match outcome {
         Ok(report) => {
             let mut doc = json!({
                 "run_id": run_id,
-                "status": report.status(),
+                "status": match format {
+                    ResultFormat::Legacy => report.status_for_attempts(true),
+                    ResultFormat::V2 => report.status(),
+                },
                 "nodes": nodes_json(&report.graph),
                 "kernels": numerical_kernels(&report.tir_kernels),
                 "series": report.series.iter().map(|s| {
@@ -250,7 +262,7 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
                     doc["oracle"] = json!(oracle);
                     doc
                 }).collect::<Vec<_>>(),
-                "pending": report.pending()
+                "pending": report.pending_attempts(format == ResultFormat::Legacy)
                     .map(|r| json!({ "node": r.node, "hints": r.hints }))
                     .collect::<Vec<_>>(),
             });
@@ -268,6 +280,20 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
             if !report.next_steps.is_empty() {
                 doc["next_steps"] = json!(report.next_steps);
             }
+            let steps: Vec<_> = report
+                .telemetry
+                .iter()
+                .filter(|t| t.node == "scheduler.next_steps")
+                .map(|t| json!({"node":t.graph_node,"details":t.hints}))
+                .collect();
+            let backends: Vec<_> = report
+                .inferences
+                .iter()
+                .filter_map(|i| i.backend.as_ref())
+                .collect();
+            if !steps.is_empty() || !backends.is_empty() {
+                doc["prediction_trace"] = json!({"steps":steps,"backends":backends});
+            }
             if !report.inferences.is_empty() {
                 doc["inferences"] = json!(report.inferences);
             }
@@ -282,6 +308,26 @@ fn result_document(run_id: &str, outcome: &Result<PipelineReport, Vec<Diagnostic
             }
             if !report.symtft_analyses.is_empty() {
                 doc["symtft_analyses"] = json!(report.symtft_analyses);
+            }
+            if format == ResultFormat::V2 {
+                if !report.effective.is_empty() {
+                    doc["effective"] = json!(report.effective);
+                }
+                if !report.spin_manifolds.is_empty() {
+                    doc["spin_manifolds"] = json!(report.spin_manifolds);
+                }
+                if !report.spin_exchange.is_empty() {
+                    doc["spin_exchange"] = json!(report.spin_exchange);
+                }
+                if !report.observables.is_empty() {
+                    doc["observables"] = json!(report.observables);
+                }
+                if !report.symbolic_observables.is_empty() {
+                    doc["symbolic_observables"] = json!(report.symbolic_observables);
+                }
+                if !report.spectral_errors.is_empty() {
+                    doc["spectral_errors"] = json!(report.spectral_errors);
+                }
             }
             if !report.critical.is_empty() {
                 doc["critical_slices"] = json!(report.critical.iter().map(|c| {
@@ -333,7 +379,25 @@ impl McpSession {
         budget: SessionBudget,
     ) -> Result<Self, Vec<Diagnostic>> {
         let compile = CompileSession::from_source(source_name, source);
-        let (sir, base_graph) = compile.lower_sir()?;
+        let checked = compile.check();
+        if checked.has_errors() {
+            return Err(checked.diagnostics);
+        }
+        let (sir, base_graph) = weyl_hir::lower_to_sir(&checked.hir);
+        let cluster_orders = checked
+            .hir
+            .items
+            .iter()
+            .filter_map(|(_, item)| {
+                let weyl_hir::Item::Expand(e) = item else {
+                    return None;
+                };
+                let limit = |t: &weyl_types::Trunc| t.total_order()?.checked_sub(1);
+                let primary = limit(&e.primary_trunc)?;
+                let alternate = e.alt_trunc.as_ref().and_then(limit);
+                Some((e.name.to_string(), (primary, alternate)))
+            })
+            .collect();
         let source_sha256 = sha256_hex(source.as_bytes());
         let stem = std::path::Path::new(source_name)
             .file_stem()
@@ -356,6 +420,7 @@ impl McpSession {
             runs: Vec::new(),
             sir,
             base_graph,
+            cluster_orders,
             rewrites_accepted: 0,
             rules: Default::default(),
             log: None,
@@ -489,6 +554,7 @@ impl McpSession {
             .last()
             .map_or(String::new(), |r| r.result_sha256.clone());
         let entry = ReplayEntry {
+            prediction_trace: result.get("prediction_trace").cloned(),
             seq: self.runs.len() as u64 + 1,
             unix_ms: unix_ms(),
             input_sha256: input_hash(&self.source_sha256, &previous, &action, candidate.as_ref()),
@@ -527,6 +593,14 @@ impl McpSession {
 
     /// `weyl.schedule.submit`: validate a plan, run it, and return its record.
     pub fn submit(&mut self, action: ActionEnvelope) -> Result<&RunRecord, Refusal> {
+        self.submit_with_format(action, ResultFormat::V2)
+    }
+
+    fn submit_with_format(
+        &mut self,
+        action: ActionEnvelope,
+        format: ResultFormat,
+    ) -> Result<&RunRecord, Refusal> {
         if action.kind != ActionKind::ScheduleSubmit {
             return Err(Refusal("not a schedule.submit action".to_string()));
         }
@@ -578,7 +652,7 @@ impl McpSession {
             &action.targets,
             self.previous.as_ref(),
         );
-        let result = result_document(&run_id, &outcome);
+        let result = result_document(&run_id, &outcome, format);
         let (telemetry, graph) = match outcome {
             Ok(mut report) => {
                 let data = (
@@ -748,15 +822,21 @@ impl McpSession {
         self.admit(&action)?;
         let started = (Instant::now(), process_cpu_ms());
         let run_id = self.next_run_id();
-        let doc = if tool == crate::lean_tools::SELECTION_RULE_TOOL {
+        let (doc, next) = if tool == crate::lean_tools::SELECTION_RULE_TOOL {
+            if args.get("file").is_some() {
+                return Err(Refusal("Lean tools do not read host files".into()));
+            }
             crate::lean_tools::selection_rule(
                 &weyl_lean::lean::LeanProject::discover(),
                 &self.compile.check().hir,
                 &self.sir,
                 args.get("expansion").and_then(Value::as_str),
             )
+            .map(|doc| (doc, None))
         } else {
-            self.lean.call(tool, args)
+            self.lean
+                .prepare_call(tool, args)
+                .map(|(doc, next)| (doc, Some(next)))
         }
         .map_err(Refusal)?;
         let recorded = json!({
@@ -764,7 +844,11 @@ impl McpSession {
             "tool": tool,
             "result": doc,
         });
-        self.record(action, None, recorded, Vec::new(), None, started)
+        self.record(action, None, recorded, Vec::new(), None, started)?;
+        if let Some(next) = next {
+            self.lean = next;
+        }
+        Ok(self.runs.last().expect("just recorded"))
     }
 
     fn latest_graph(&self) -> &DeriveGraph {
@@ -1189,7 +1273,9 @@ fn replay_inner(
             ));
         }
         let run = match (&entry.action.kind, entry.candidate.clone()) {
-            (ActionKind::ScheduleSubmit, _) => session.submit(entry.action.clone()),
+            (ActionKind::ScheduleSubmit, _) => {
+                session.submit_with_format(entry.action.clone(), header.result_format)
+            }
             (ActionKind::RewritePropose, Some(candidate)) => {
                 session.propose_rewrite(entry.action.clone(), candidate)
             }
@@ -1215,7 +1301,9 @@ fn replay_inner(
             seq: entry.seq,
             run_id: run.run_id.clone(),
             result: run.result.clone(),
-            matches: run.result_sha256 == entry.result_sha256 && run.run_id == entry.run_id,
+            matches: run.result_sha256 == entry.result_sha256
+                && run.run_id == entry.run_id
+                && run.result.get("prediction_trace") == entry.prediction_trace.as_ref(),
         });
     }
     Ok(out)

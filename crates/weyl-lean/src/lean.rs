@@ -8,6 +8,9 @@
 //! are refused twice: textually before Lean runs, and through the axioms they leave
 //! behind (`sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`).
 //!
+//! One run is limited to `WEYL_LEAN_TIMEOUT` seconds of wall-clock time (default 1800,
+//! `0` disables the limit); a run that exceeds it is killed and reported as an error.
+//!
 //! Audited successes and goal reads have separate content-addressed caches. Set
 //! `WEYL_LEAN_CACHE` to choose the directory (default `.lake/weyl-proof-cache`), or
 //! `WEYL_LEAN_NO_CACHE=1` to disable it. Keys cover the checked file, the toolchain,
@@ -19,8 +22,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use weyl_syntax::sha256_hex;
 
 /// The axioms every Lean development may use.
@@ -141,6 +146,14 @@ pub struct LeanProject {
     batch_results: Arc<Mutex<BTreeMap<String, LeanOutput>>>,
     // Lazily resolved `lean` binary and `LEAN_PATH` / `LEAN_SRC_PATH` from `lake env`.
     lean_env: Arc<Mutex<Option<Option<LeanEnv>>>>,
+}
+
+/// Only standalone certificates may use the toolchain without resolving Lake
+/// dependencies. A multiline or public second import also needs the project.
+fn std_only(source: &str) -> bool {
+    source
+        .strip_prefix("import Std\n")
+        .is_some_and(|body| !body.contains("import"))
 }
 
 impl LeanProject {
@@ -273,12 +286,7 @@ impl LeanProject {
         let Some(roots) = direct_weyl_imports(source) else {
             return self.library_fingerprint();
         };
-        // Keep this intentionally narrow. A second import (including a
-        // multiline or public import) must not take the Std-only shortcut.
-        let std_only = source
-            .strip_prefix("import Std\n")
-            .is_some_and(|body| !body.contains("import"));
-        if roots.is_empty() && !std_only || roots.iter().any(|m| m == "WeylLib") {
+        if roots.is_empty() && !std_only(source) || roots.iter().any(|m| m == "WeylLib") {
             return self.library_fingerprint();
         }
         let mut sources = BTreeMap::new();
@@ -493,14 +501,19 @@ impl LeanProject {
     }
 
     /// Resolve `lean` binary and `LEAN_PATH` / `LEAN_SRC_PATH` from `lake env` once and
-    /// cache them for subsequent invocations.
-    fn resolve_lean_env(&self) -> Option<LeanEnv> {
+    /// cache them for subsequent invocations. An unusable environment falls
+    /// back to `lake env lean`. Timeouts and I/O errors are never cached.
+    fn resolve_lean_env(
+        &self,
+        deadline: Option<Instant>,
+        timed_out: impl Fn() -> String,
+    ) -> Result<Option<LeanEnv>, String> {
         if let Ok(guard) = self.lean_env.lock()
             && let Some(cached) = guard.as_ref()
         {
-            return cached.clone();
+            return Ok(cached.clone());
         }
-        let resolved = Command::new("lake")
+        let mut child = Command::new("lake")
             .args([
                 "env",
                 "sh",
@@ -508,11 +521,21 @@ impl LeanProject {
                 "printf '%s\\n%s\\n%s\\n' \"$(command -v lean)\" \"$LEAN_PATH\" \"$LEAN_SRC_PATH\"",
             ])
             .current_dir(&self.dir)
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                let text = String::from_utf8_lossy(&out.stdout);
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not start `lake env`: {e}"))?;
+        let bytes = drain(child.stdout.take().expect("piped stdout"));
+        let status = wait_until(&mut child, deadline)
+            .map_err(|e| format!("could not wait for `lake env`: {e}"))?
+            .ok_or_else(&timed_out)?;
+        let bytes = receive(&bytes, deadline, timed_out)?
+            .map_err(|e| format!("could not read `lake env` output: {e}"))?;
+        let resolved = status
+            .success()
+            .then(|| String::from_utf8_lossy(&bytes))
+            .and_then(|text| {
                 let mut lines = text.lines();
                 let bin = lines.next()?.trim();
                 let lean_path = lines.next()?.trim();
@@ -533,14 +556,34 @@ impl LeanProject {
         if let Ok(mut guard) = self.lean_env.lock() {
             *guard = Some(resolved.clone());
         }
-        resolved
+        Ok(resolved)
     }
 
     /// Elaborate one module via stdin, including in a read-only project.
     /// Feed the source while draining both output pipes so declarations and
     /// diagnostics larger than the OS pipe buffer cannot deadlock each other.
     pub fn run(&self, source: &str) -> Result<LeanOutput, String> {
-        let mut cmd = if let Some(env) = self.resolve_lean_env() {
+        self.run_within(source, time_limit())
+    }
+
+    /// The limit covers the whole run: resolving the toolchain, the check and reading
+    /// its output. A kernel check that outlives it is killed with its descendants, so
+    /// the claim stays an open obligation instead of blocking the compiler.
+    fn run_within(&self, source: &str, limit: Option<Duration>) -> Result<LeanOutput, String> {
+        let deadline = limit.map(|l| Instant::now() + l);
+        let timed_out = || {
+            format!(
+                "Lean exceeded the time limit of {} s (WEYL_LEAN_TIMEOUT)",
+                limit.map_or(0, |l| l.as_secs())
+            )
+        };
+        let mut cmd = if std_only(source) {
+            // Elan reads lean-toolchain in self.dir. Keep the Std search path
+            // independent of an enclosing Lake workspace and its local modules.
+            let mut cmd = Command::new("lean");
+            cmd.env_remove("LEAN_PATH").env_remove("LEAN_SRC_PATH");
+            cmd
+        } else if let Some(env) = self.resolve_lean_env(deadline, timed_out)? {
             let mut cmd = Command::new(&env.lean_bin);
             cmd.env("LEAN_PATH", &env.lean_path);
             if let Some(src_path) = &env.lean_src_path {
@@ -560,23 +603,124 @@ impl LeanProject {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("could not start `lean`/`lake`: {e}"))?;
+        // The pipe threads are detached: a descendant that survives the kill and keeps
+        // a pipe open must not hold up the report.
         let mut input = child.stdin.take().expect("piped stdin");
-        let (sent, output) = std::thread::scope(|scope| {
-            let writer = scope.spawn(move || input.write_all(source.as_bytes()));
-            let result = child.wait_with_output();
-            (writer.join().expect("Lean stdin writer panicked"), result)
+        let text = source.to_owned();
+        let (send, sent) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(input.write_all(text.as_bytes()));
         });
-        let output = output.map_err(|e| format!("could not wait for Lean: {e}"))?;
-        if output.status.success() {
+        let out = drain(child.stdout.take().expect("piped stdout"));
+        let err = drain(child.stderr.take().expect("piped stderr"));
+        let status = wait_until(&mut child, deadline)
+            .map_err(|e| format!("could not wait for Lean: {e}"))?
+            .ok_or_else(timed_out)?;
+        let out = receive(&out, deadline, timed_out)?;
+        let err = receive(&err, deadline, timed_out)?;
+        let sent = receive(&sent, deadline, timed_out)?;
+        let stdout = out.map_err(|e| format!("could not read Lean output: {e}"))?;
+        let stderr = err.map_err(|e| format!("could not read Lean output: {e}"))?;
+        if status.success() {
             sent.map_err(|e| format!("could not send complete source to Lean: {e}"))?;
         }
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let mut text = String::from_utf8_lossy(&stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&stderr));
         Ok(LeanOutput {
-            success: output.status.success(),
+            success: status.success(),
             messages: parse_messages(&text, "<stdin>"),
         })
     }
+}
+
+/// Read a pipe to its end on a detached thread.
+fn drain(mut pipe: impl Read + Send + 'static) -> Receiver<std::io::Result<Vec<u8>>> {
+    let (send, result) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = send.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    result
+}
+
+/// The value a detached thread sends, unless `deadline` passes first.
+fn receive<T>(
+    from: &Receiver<T>,
+    deadline: Option<Instant>,
+    timed_out: impl FnOnce() -> String,
+) -> Result<T, String> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let disconnected = || "Lean pipe worker disconnected".to_owned();
+    match deadline {
+        Some(at) => from
+            .recv_timeout(at.saturating_duration_since(Instant::now()))
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => timed_out(),
+                RecvTimeoutError::Disconnected => disconnected(),
+            }),
+        None => from.recv().map_err(|_| disconnected()),
+    }
+}
+
+/// The exit status of `child`, or `None` once `deadline` has passed and the child is
+/// killed together with its descendants.
+fn wait_until(child: &mut Child, deadline: Option<Instant>) -> std::io::Result<Option<ExitStatus>> {
+    let mut pause = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if deadline.is_some_and(|at| Instant::now() >= at) {
+            let below = descendants(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            if !below.is_empty() {
+                let _ = Command::new("kill")
+                    .arg("-KILL")
+                    .args(below.iter().map(u32::to_string))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            return Ok(None);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+/// Processes started below `pid`, as far as `/proc` lists them: `lake env lean` runs
+/// Lean as a child of Lake, which the kill of Lake alone would leave running.
+fn descendants(pid: u32) -> Vec<u32> {
+    let mut found = Vec::new();
+    let mut queue = vec![pid];
+    while let Some(parent) = queue.pop() {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+                continue;
+            };
+            for child in children.split_whitespace().filter_map(|c| c.parse().ok()) {
+                if !found.contains(&child) {
+                    found.push(child);
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Wall-clock limit of one Lean run: `WEYL_LEAN_TIMEOUT` seconds (default 1800), `0` for
+/// no limit. A run that exceeds it is an error, so its claims stay open obligations.
+fn time_limit() -> Option<Duration> {
+    let seconds = std::env::var("WEYL_LEAN_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1800);
+    (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
 fn cache_digest(inputs: &[(String, Vec<u8>)], source: &str, mode: &str) -> String {
@@ -833,6 +977,9 @@ mod tests {
     fn standalone_certificates_track_std_and_their_own_source() {
         let project = repository();
         let src = "import Std\ntheorem t : True := .intro\n";
+        assert!(std_only(src));
+        assert!(!std_only("import Std\npublic import WeylLib.Boundary\n"));
+        assert!(!std_only("import Std\nimport\n  Mathlib\n"));
         let inputs = project.library_fingerprint_for(src).unwrap();
         assert!(inputs.iter().all(|(name, _)| !name.contains("WeylLib")));
         for name in ["lean-toolchain", "lakefile.toml", "lake-manifest.json"] {
@@ -900,6 +1047,41 @@ mod tests {
         assert!(!output.success);
         assert_eq!(output.errors().next().unwrap().line, 5);
         assert_eq!(output.axioms_of("t"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn lean_environment_io_errors_are_not_timeouts() {
+        let project = LeanProject::at(Path::new(file!()).join("not-a-directory"));
+        let err = project.run("import WeylLib.DoubleSymbols").unwrap_err();
+        assert!(err.contains("could not start `lake env`"), "{err}");
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let timeout = || "timeout".to_owned();
+        assert_eq!(
+            receive(&rx, Some(Instant::now()), timeout).unwrap_err(),
+            "timeout"
+        );
+        drop(tx);
+        assert!(
+            receive(&rx, Some(Instant::now()), timeout)
+                .unwrap_err()
+                .contains("disconnected")
+        );
+    }
+
+    #[test]
+    fn a_run_past_the_time_limit_is_killed_and_reported() {
+        let project = LeanProject::discover();
+        if let Some(reason) = project.unavailable() {
+            eprintln!("skipped: {reason}");
+            return;
+        }
+        let source = "partial def spin (n : Nat) : Nat := spin (n + 1)\n#eval spin 0\n";
+        let started = Instant::now();
+        let error = project
+            .run_within(source, Some(Duration::from_secs(2)))
+            .unwrap_err();
+        assert!(error.contains("WEYL_LEAN_TIMEOUT"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     #[test]

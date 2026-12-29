@@ -42,6 +42,8 @@ fn pauli_phase(
         memo.cut = true;
         return None;
     }
+    let is_scalar = |id| super::is_scalar(hir, id);
+    let is_op = |id| super::is_op(hir, id);
     match &hir.exprs[id] {
         Expr::Gen { .. } => {
             let op = get_op_ty(hir, id)?;
@@ -55,38 +57,9 @@ fn pauli_phase(
             Some((p * Phase::MinusOne, factors))
         }
         Expr::Scale(_, inner) => pauli_phase(hir, *inner, depth + 1, memo),
-        Expr::Div(a, b)
-            if hir.types.get_expr(*a).is_some_and(|t| t.ty.is_op())
-                && hir.types.get_expr(*b).is_some_and(|t| {
-                    matches!(
-                        t.ty,
-                        weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
-                    )
-                }) =>
-        {
-            pauli_phase(hir, *a, depth + 1, memo)
-        }
-        Expr::Mul(a, b)
-            if hir.types.get_expr(*a).is_some_and(|t| {
-                matches!(
-                    t.ty,
-                    weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
-                )
-            }) && hir.types.get_expr(*b).is_some_and(|t| t.ty.is_op()) =>
-        {
-            pauli_phase(hir, *b, depth + 1, memo)
-        }
-        Expr::Mul(a, b)
-            if hir.types.get_expr(*a).is_some_and(|t| t.ty.is_op())
-                && hir.types.get_expr(*b).is_some_and(|t| {
-                    matches!(
-                        t.ty,
-                        weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
-                    )
-                }) =>
-        {
-            pauli_phase(hir, *a, depth + 1, memo)
-        }
+        Expr::Div(a, b) if is_op(*a) && is_scalar(*b) => pauli_phase(hir, *a, depth + 1, memo),
+        Expr::Mul(a, b) if is_scalar(*a) && is_op(*b) => pauli_phase(hir, *b, depth + 1, memo),
+        Expr::Mul(a, b) if is_op(*a) && is_scalar(*b) => pauli_phase(hir, *a, depth + 1, memo),
         Expr::Mul(a, b) => {
             let (pa, mut fa) = pauli_phase(hir, *a, depth + 1, memo)?;
             let (pb, fb) = pauli_phase(hir, *b, depth + 1, memo)?;
@@ -114,13 +87,7 @@ fn pauli_phase(
         }
         Expr::Adjoint(inner) => {
             let (p, factors) = pauli_phase(hir, *inner, depth + 1, memo)?;
-            let conj_p = match p {
-                Phase::One => Phase::One,
-                Phase::MinusOne => Phase::MinusOne,
-                Phase::I => Phase::MinusI,
-                Phase::MinusI => Phase::I,
-            };
-            Some((conj_p, factors))
+            Some((p.conj(), factors))
         }
         Expr::Pow { base, exp } if *exp >= 0 => {
             let (p, factors) = pauli_phase(hir, *base, depth + 1, memo)?;
@@ -303,15 +270,8 @@ fn family_body_coeff_phased(
         memo.cut = true;
         return None;
     }
-    let is_scalar = |eid: ExprId| {
-        hir.types.get_expr(eid).is_some_and(|t| {
-            matches!(
-                t.ty,
-                weyl_types::Ty::Scalar(_) | weyl_types::Ty::Series { .. }
-            )
-        })
-    };
-    let is_op = |eid: ExprId| hir.types.get_expr(eid).is_some_and(|t| t.ty.is_op());
+    let is_scalar = |id| super::is_scalar(hir, id);
+    let is_op = |id| super::is_op(hir, id);
     match &hir.exprs[id] {
         Expr::Add(_, _) | Expr::Sub(_, _) => None,
         Expr::Neg(inner) => {
@@ -320,13 +280,7 @@ fn family_body_coeff_phased(
         }
         Expr::Adjoint(inner) => {
             let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1, memo)?;
-            let conj_p = match p {
-                Phase::One => Phase::One,
-                Phase::MinusOne => Phase::MinusOne,
-                Phase::I => Phase::MinusI,
-                Phase::MinusI => Phase::I,
-            };
-            Some((conj_p, poly))
+            Some((p.conj(), poly))
         }
         Expr::Scale(s, inner) => {
             let (p, poly) = family_body_coeff_phased(hir, *inner, depth + 1, memo)?;

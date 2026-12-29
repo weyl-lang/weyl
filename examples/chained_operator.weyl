@@ -1,0 +1,15 @@
+model  Ising chain: successive operator expansions and a change of basis
+
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given J : small parameter
+
+define H₀ ≔ − Σ_i σᶻ_i
+define H ≔ H₀ − J Σ_i σˣ_i σˣ_{i+1}
+expand First ≔ SW of H around H₀ to O(J³)
+expand Second ≔ pCUT of First around H₀ to O(J³)
+claim Second : Hermitian
+
+define Band ≔ fourier of Second
+define ω(k) ≔ one-particle dispersion of Band
+define Δ ≔ ω(0)

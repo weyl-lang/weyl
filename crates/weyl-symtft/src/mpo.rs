@@ -10,7 +10,7 @@ use weyl_num::Cyclotomic;
 use weyl_topo::{FusionData, MatrixUnitOp, StringNetPeps};
 use weyl_types::FusionCat;
 
-use crate::category::string_net;
+use crate::category::{group, string_net};
 
 fn algebra_of<'a>(theory: &'a CoreTheory, name: &str) -> Option<&'a GenAlgebra> {
     theory.generators.get(name)?.algebra.as_ref()
@@ -54,14 +54,22 @@ pub fn carrier_of(kind: &FusionCat) -> Result<Arc<CachedMpoCarrier>, String> {
     {
         return Ok(Arc::clone(hit));
     }
+    let check_size = |s: usize| {
+        if s > MAX_SIMPLES {
+            return Err(format!(
+                "fusion category `{kind}` has {s} simple objects; exact MPO sector materialization is bounded to ≤ {MAX_SIMPLES} simple objects"
+            ));
+        }
+        Ok(())
+    };
+    // Pointed categories have one simple per group element, even with a twist.
+    // Check before computing cohomology or allocating the cubic fusion table.
+    if let FusionCat::Vec(name) | FusionCat::TwistedVec(name) = kind {
+        check_size(group(name)?.order as usize)?;
+    }
     let net = string_net(kind)?;
     let data = net.category;
-    let s = data.simples();
-    if s > MAX_SIMPLES {
-        return Err(format!(
-            "fusion category `{kind}` has {s} simple objects; exact MPO sector materialization is bounded to ≤ {MAX_SIMPLES} simple objects"
-        ));
-    }
+    check_size(data.simples())?;
     let peps = StringNetPeps::from_fusion(data)?;
     let sectors = peps
         .three_site_sectors()
@@ -358,4 +366,24 @@ pub(crate) fn category_of(theory: &CoreTheory, term: &CoreTerm) -> Option<Fusion
     let mut found = BTreeSet::new();
     collect_mpo_categories(theory, term, &mut found, 0);
     (found.len() == 1).then(|| found.pop_first())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointed_carriers_check_size_before_building_the_category() {
+        // A declaration alone needs only the loop labels, even above the MPO limit.
+        let plain = FusionCat::Vec("Z13".into());
+        assert_eq!(crate::mpo_loops(&plain).unwrap().len(), 13);
+        assert!(matches!(carrier_of(&plain), Err(e) if e.contains("13 simple objects")));
+
+        // Computing H³ first would instead fail with the cochain table limit.
+        let twisted = FusionCat::TwistedVec("Z32xZ32".into());
+        assert!(matches!(carrier_of(&twisted), Err(e) if e.contains("1024 simple objects")));
+
+        let small = FusionCat::Vec("Z2".into());
+        assert_eq!(carrier_of(&small).unwrap().data.simples(), 2);
+    }
 }

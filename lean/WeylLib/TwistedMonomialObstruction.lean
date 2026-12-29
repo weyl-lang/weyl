@@ -37,14 +37,43 @@ theorem regular_gram (A : LagrangianAlgebra C) :
 
 end WeylLib.Topo.LagrangianAlgebra
 
-namespace WeylLib.Cohomology.TwistedDouble.MonomialData.Realization
-open WeylLib.Topo WeylLib.Topo.DoubleRep.Scalar PointedData RibbonCheck
-variable {G : Type} [Group G] [Fintype G] [DecidableEq G] {ω : Twist G}
-  {r : ℕ} [NeZero r] {D : MonomialData G (Fin r)} {z : ℂ}
-  {X : Fin r → TwistedDouble ω} {fusion : Fin r → Fin r → Fin r → ℕ}
-  (R : D.Realization z X fusion) (unit : ∀ i, fusion 0 i i = 1) (v : Fin r → ℕ)
+namespace WeylLib.Cohomology.TwistedDouble
+open WeylLib.Topo
+variable {G : Type} [Group G] [Fintype G] [DecidableEq G] {ω : Twist G} {r : ℕ}
 
-private def model (R : D.Realization z X fusion) (unit : ∀ i, fusion 0 i i = 1) :=
+/-- What the obstructions use of a complete list of simple objects of the center,
+whichever data presents them. -/
+structure Simples (X : Fin r → TwistedDouble ω) (dim : Fin r → ℕ)
+    (fusion : Fin r → Fin r → Fin r → ℕ) (T : Fin r → ℂ) (S : Fin r → Fin r → ℂ) : Prop where
+  simple : ∀ i, Simple (X i)
+  complete : ∀ Y : TwistedDouble ω, Simple Y → ∃ i, Nonempty (Y ≅ X i)
+  distinct : ∀ i j, (X i ≅ X j) → i = j
+  dimension : ∀ i, FusionCategory.fpdim (X i) = dim i
+  channels : ∀ i j k, Module.finrank ℂ (X i ⊗ X j ⟶ X k) = fusion i j k
+  spin : ∀ i, rotation (X i) = T i • 𝟙 _
+  link : ∀ i j, trace (X i ⊗ X j) ((β_ (X j) (X i)).inv ≫ (β_ (X i) (X j)).inv) = S i j
+
+namespace Simples
+variable {X : Fin r → TwistedDouble ω} {dim : Fin r → ℕ}
+  {fusion : Fin r → Fin r → Fin r → ℕ} {T : Fin r → ℂ} {S : Fin r → Fin r → ℂ}
+
+/-- A simple object with spin other than one does not occur in a boundary algebra. -/
+theorem not_occurs_of_spin (R : Simples X dim fusion T S) (v : Fin r → ℕ) (i : Fin r)
+    (present : v i ≠ 0) (bad : T i ≠ 1) :
+    ¬ ∃ A, BoundaryObstruction.Occurs X v A := by
+  rintro ⟨A,occurs⟩
+  have := Module.nontrivial_of_finrank_pos (Nat.pos_of_ne_zero ((occurs i).trans_ne present))
+  obtain ⟨f,hf⟩ := exists_ne (0 : X i ⟶ A.X)
+  have e := (ribbonTwist ω).hom.naturality f
+  change f ≫ rotation A.X = rotation (X i) ≫ f at e
+  rw [RegularTrace.trivial A.toCondensableAlgebra,R.spin,Category.comp_id,
+    Linear.smul_comp,Category.id_comp] at e
+  exact bad (smul_left_injective ℂ hf (e.symm.trans (one_smul ℂ f).symm))
+
+variable [NeZero r] (R : Simples X dim fusion T S) (unit : ∀ i, fusion 0 i i = 1)
+  (v : Fin r → ℕ)
+
+private def model (R : Simples X dim fusion T S) (unit : ∀ i, fusion 0 i i = 1) :=
   Symmetry.ofTwisted X R.simple R.complete R.distinct
     (Symmetry.unit_of_channels X R.simple R.complete
       (fun i => (R.channels 0 i i).trans (unit i))) R.spin R.link
@@ -56,10 +85,10 @@ theorem not_occurs_of_vacuum (bad : v 0 ≠ 1) :
 
 include R unit in
 theorem not_occurs_of_dimension
-    (bad : (∑ i, v i * D.dim i)^2 ≠ ∑ i, (D.dim i)^2) :
+    (bad : (∑ i, v i * dim i)^2 ≠ ∑ i, (dim i)^2) :
     ¬ ∃ A, BoundaryObstruction.Occurs X v A := by
   apply BoundaryObstruction.dimension X v inferInstance (R.model unit).labels
-    (R.model unit).iso (fun i => (D.dim i : ℝ)) R.dimension
+    (R.model unit).iso (fun i => (dim i : ℝ)) R.dimension
   exact_mod_cast bad
 
 private theorem hom_symm (Y Z : TwistedDouble ω) :
@@ -120,6 +149,44 @@ theorem not_occurs_of_gram (x : Fin r → ℚ)
       rw [Finset.sum_comm]
       exact Finset.sum_congr rfl fun j _ => Finset.sum_congr rfl fun l _ => by ac_rfl
 
+end Simples
+
+namespace MonomialData.Realization
+open WeylLib.Topo.DoubleRep.Scalar PointedData RibbonCheck
+variable [NeZero r] {D : MonomialData G (Fin r)} {z : ℂ}
+  {X : Fin r → TwistedDouble ω} {fusion : Fin r → Fin r → Fin r → ℕ}
+  (R : D.Realization z X fusion) (unit : ∀ i, fusion 0 i i = 1) (v : Fin r → ℕ)
+
+omit [NeZero r] in
+include R in
+theorem simples :
+    Simples X D.dim fusion (fun i => eval z (D.T i)) (fun i j => eval z (D.S i j)) :=
+  ⟨R.simple,R.complete,R.distinct,R.dimension,R.channels,R.spin,R.link⟩
+
+include R unit in
+theorem not_occurs_of_vacuum (bad : v 0 ≠ 1) :
+    ¬ ∃ A, BoundaryObstruction.Occurs X v A :=
+  R.simples.not_occurs_of_vacuum unit v bad
+
+include R unit in
+theorem not_occurs_of_dimension
+    (bad : (∑ i, v i * D.dim i)^2 ≠ ∑ i, (D.dim i)^2) :
+    ¬ ∃ A, BoundaryObstruction.Occurs X v A :=
+  R.simples.not_occurs_of_dimension unit v bad
+
+include R unit in
+theorem not_occurs_of_product (i j : Fin r)
+    (bad : (∑ k, v k * fusion k j i) < v i * v j) :
+    ¬ ∃ A, BoundaryObstruction.Occurs X v A :=
+  R.simples.not_occurs_of_product unit v i j bad
+
+include R unit in
+theorem not_occurs_of_gram (x : Fin r → ℚ)
+    (bad : (∑ i, ∑ j, x i * x j * (∑ k, v k * fusion k j i : ℕ)) <
+      (∑ i, x i * v i)^2) :
+    ¬ ∃ A, BoundaryObstruction.Occurs X v A :=
+  R.simples.not_occurs_of_gram unit v x bad
+
 omit [NeZero r] in
 include R in
 theorem not_occurs_of_phase (i : Fin r) (present : v i ≠ 0)
@@ -140,5 +207,6 @@ theorem not_occurs_of_phase (i : Fin r) (present : v i ≠ 0)
     (by simp [PointedData.one]; omega)).2,one_eval,mul_one,power_eval] at one
   exact primitive.pow_ne_one_of_pos_of_lt (bad a) (h.bounds i a _).2 one
 
-end WeylLib.Cohomology.TwistedDouble.MonomialData.Realization
+end MonomialData.Realization
+end WeylLib.Cohomology.TwistedDouble
 end

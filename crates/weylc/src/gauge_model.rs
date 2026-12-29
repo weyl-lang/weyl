@@ -545,21 +545,13 @@ impl GaugeProgram {
         if !Self::well_formed(&lattice) {
             return Err("the comparison lattice is not well formed".to_string());
         }
-        let mut defined: Vec<Vec<u32>> = Vec::new();
-        for case in &cases {
-            for (_, elements) in &case.assignment {
-                if defined.contains(elements) {
-                    continue;
-                }
-                let i = defined.len();
-                out.push_str(&weyl_lean::translate::subgroup_source(
-                    i,
-                    group.order,
-                    elements,
-                ));
-                defined.push(elements.clone());
-            }
-        }
+        let (definitions, defined) = weyl_lean::translate::subgroup_sources(
+            group.order,
+            cases
+                .iter()
+                .flat_map(|case| case.assignment.iter().map(|(_, elements)| elements)),
+        );
+        out.push_str(&definitions);
         let edges = format!("Fin {n_edges}");
         let vertices = format!("Fin {n_vertices}");
         let plaquettes = format!("Fin {n_plaquettes}");

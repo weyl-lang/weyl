@@ -437,6 +437,18 @@ pub enum ClusterShape {
     Strip,
 }
 
+impl ClusterShape {
+    /// The number of sites the name itself fixes.
+    pub fn named_sites(self) -> Option<i64> {
+        match self {
+            Self::Dimer => Some(2),
+            Self::Trimer => Some(3),
+            Self::Tetramer => Some(4),
+            _ => None,
+        }
+    }
+}
+
 /// How far a lattice reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LatticeGeometry {
@@ -758,6 +770,13 @@ pub enum GivenIdentity {
         file: SmolStr,
         columns: Vec<DataColumn>,
     },
+    /// `J_perp : omitted interaction "interchain coupling" at scale 1/5 on H`; without
+    /// targets, left out of every result of the program.
+    ModelOmission {
+        description: Option<SmolStr>,
+        scale: Option<Rational>,
+        targets: Vec<SmolStr>,
+    },
     /// `𝒞 : fusion category Fibonacci`, `Vec(G)`, with the declared F-symbols.
     FusionCategory {
         category: weyl_types::FusionCatRef,
@@ -840,6 +859,7 @@ impl GivenIdentity {
             Self::FiniteGroup { .. } => "a finite group",
             Self::Subgroup { .. } => "a subgroup",
             Self::Dataset { .. } => "a data set",
+            Self::ModelOmission { .. } => "a model assumption",
             Self::FusionCategory { .. } => "a fusion category",
             Self::EdgeBasis { .. } => "an edge basis",
             Self::Qudit { .. } => "a qudit space",
@@ -1647,6 +1667,8 @@ pub enum ExpansionSector {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandDecl {
+    #[serde(default)]
+    pub start_order: Option<u32>,
     pub name: SmolStr,
     pub method: ExpansionMethod,
     pub target: ExprId,
@@ -1740,6 +1762,10 @@ pub fn estimate_point_label(at: &[(SmolStr, PointValue)]) -> String {
 /// column best.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InferDecl {
+    #[serde(default)]
+    pub backend: Option<(String, u64, u64)>,
+    #[serde(default)]
+    pub offset: bool,
     pub targets: Vec<SmolStr>,
     pub source: SmolStr,
     /// The total order the prediction is truncated at; the whole series when absent.
@@ -1805,6 +1831,7 @@ pub enum Reference {
         at: Vec<(SmolStr, PointValue)>,
         sigmas: u32,
         rival: Option<Rival>,
+        extra: Vec<Rival>,
         /// The parameters taken from estimates made earlier in the program.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         estimated: Vec<Estimated>,
@@ -1900,6 +1927,7 @@ impl std::fmt::Display for Reference {
                 at: point,
                 sigmas,
                 rival: _,
+                extra: _,
                 estimated,
             } => {
                 write!(f, "{column} of {dataset}")?;

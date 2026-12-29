@@ -19,22 +19,22 @@ const VOCABULARY: &[&str] = &[
 ];
 
 /// Words that only a `match` arm or a comparison in `weyl-types` and `weylc` meets: the
-/// library's states, groups, the twist of a double, point-group operations, momenta, units and functions, the two quantities a dlog-Padé estimate binds, and the conserved charges
-/// every quadratic fermion operator has.
+/// library's groups, the twist of a double, point-group operations, momenta, units and functions.
+/// Charges, reference states and dlog-Padé outputs must resolve through the prelude.
 const LIBRARY: &[&str] = &[
-    "vac", "GS", "Ω", "ω", "x_c", "zν", "N", "Sᶻ", "Z2", "Z₂", "ℤ₂", "ℤ_2", "ℤ", "z", "x", "y",
-    "X", "Y", "Z", "Γ", "G", "Gamma", "½", "sites", "edges", "cells", "gauge", "dual", "stack",
-    "local", "exact", "E", "P", "I", "C3z", "3z", "C6z", "6z", "C2z", "2z", "C2x", "2x", "C2p",
-    "C2y", "2y", "C4z", "4z", "C2xy", "C3", "C3111", "mx", "my", "mz", "mxy", "Ts", "Tr", "ℏ",
-    "eV", "meV", "μeV", "µeV", "ueV", "K", "THz", "GHz", "rad", "deg", "rlu", "hbar", "h_bar", "c",
-    "q_e", "k_B", "kB", "k_b", "log", "tan", "sinh", "cosh",
+    "ω", "Z2", "Z₂", "ℤ₂", "ℤ_2", "ℤ", "z", "x", "y", "X", "Y", "Z", "Γ", "G", "Gamma", "½",
+    "sites", "edges", "cells", "gauge", "dual", "stack", "local", "exact", "E", "P", "I", "C3z",
+    "3z", "C6z", "6z", "C2z", "2z", "C2x", "2x", "C2p", "C2y", "2y", "C4z", "4z", "C2xy", "C3",
+    "C3111", "mx", "my", "mz", "mxy", "Ts", "Tr", "ℏ", "eV", "meV", "μeV", "µeV", "ueV", "K",
+    "THz", "GHz", "rad", "deg", "rlu", "hbar", "h_bar", "c", "q_e", "k_B", "kB", "k_b", "log",
+    "tan", "sinh", "cosh",
 ];
 
 /// Words only `weylc` meets: the library's gates and modular data, and the host
 /// interface's backends, modes, verdicts and JSON keys.
 const HOST: &[&str] = &[
     "alt", "S", "T", "F", "H", "CNOT", "query", "grid", "ok", "pass", "fail", "done", "weyl",
-    "ping", "limit", "file", "error", "rule", "node", "id", "name", "f64", "none",
+    "ping", "limit", "order", "file", "error", "rule", "node", "id", "name", "f64", "none",
 ];
 
 /// Words the rewrite engine writes and reads back itself: Pauli letters of a serialized proof
@@ -166,6 +166,10 @@ fn the_check_catches_spelled_identifiers() {
     for bad in [
         r#"let h0 = query::ham_terms(hir, "H₀");"#,
         r#"if name == "H" {"#,
+        r#"if matches!(name, "x_c" | "zν") {"#,
+        r#""N" => false,"#,
+        r#"if name == "Sᶻ" {"#,
+        r#"if matches!(state, "vac" | "GS" | "Ω") {"#,
         r#"if "ρ" != state {"#,
         r#"self.module.symbols.get("Λ")"#,
         r#"if let Some(&node) = produced_by.get("H_eff") {"#,

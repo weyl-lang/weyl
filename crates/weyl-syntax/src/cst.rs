@@ -101,6 +101,8 @@ pub enum SyntaxKind {
     SubgroupDecl,
     /// `data from "FILE" with columns J, Δ ± σ`
     DatasetDecl,
+    /// `omitted interaction|model assumption ["DESC"] [at scale VALUE] [on TARGET, …]`
+    ModelOmissionDecl,
     /// `Δ [± σ]`: a column of a data set, with the column of its standard uncertainty.
     DataColumn,
     /// `fusion category 𝒞 [with F[a, b, c, d, e, f] = r, …]`

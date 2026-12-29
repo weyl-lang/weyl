@@ -651,7 +651,7 @@ impl Elaborator {
         // A group declared by its action on the modes (spin rotations of a doublet, or
         // generators given by their images) is decided only by that action: the coarse
         // per-term rules below know nothing of it and would pass any operator.
-        let acts_on_modes = self.spin_rotations.iter().any(|(n, _, _)| n == sym_name)
+        let acts_on_modes = self.spin_rotations.iter().any(|(n, _)| n == sym_name)
             || self.symmetry_actions.iter().any(|a| a.group == sym_name);
         if acts_on_modes {
             self.diagnostics.push(
@@ -863,7 +863,11 @@ impl Elaborator {
         // The equilibrium state is that of the model Hamiltonian: only a symmetry verified
         // for that operator constrains it. Later statements may still change which operator
         // that is, so the choice is recorded and rechecked once the module is complete.
-        let equilibrium = (declared_groups.is_empty() && matches!(state, None | Some("vac")))
+        let is_equilibrium = state.is_none_or(|name| {
+            self.module.symbols.reference_state(name)
+                == Some(weyl_types::prelude::ReferenceState::Equilibrium)
+        });
+        let equilibrium = (declared_groups.is_empty() && is_equilibrium)
             .then(|| {
                 self.hamiltonian
                     .clone()

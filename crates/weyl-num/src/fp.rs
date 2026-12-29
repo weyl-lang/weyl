@@ -39,7 +39,7 @@ const MASK_63: u128 = (1u128 << 63) - 1;
 
 /// Exact reduction of a product `x < p^2` modulo `p = 2^63 - c` (`c <= 669`) without division.
 #[inline(always)]
-fn reduce_pseudo_mersenne(x: u128, p: u64, c: u64) -> u64 {
+pub fn reduce_pseudo_mersenne(x: u128, p: u64, c: u64) -> u64 {
     // 2^63 ≡ c (mod p). First fold: y < 670 * 2^63 < 2^73.
     let y = (x >> 63) * (c as u128) + (x & MASK_63);
     // Second fold: z < 669 * 669 + 2^63 < 2 * p (fits in u64).

@@ -96,6 +96,14 @@ pub(super) fn checked(
                         .into(),
                 );
             }
+            if verified.contains(&Fact::Restriction) {
+                proved.push(
+                    "no complex-linear braided autoequivalence induces the permutation".into(),
+                );
+                // The requested symmetry does not exist, so the claim must not be complete.
+                open.push("a braided autoequivalence induces the permutation (refuted)".into());
+                return with_required(proved, open, required, verified);
+            }
             required.push((
                 Fact::Lift,
                 "a braided autoequivalence induces the permutation".into(),
@@ -116,6 +124,15 @@ pub(super) fn checked(
                 "every complex-linear braided autoequivalence fixes every listed boundary multiplicity vector".into()));
         }
     }
+    with_required(proved, open, required, verified)
+}
+
+fn with_required(
+    mut proved: Vec<String>,
+    mut open: Vec<String>,
+    required: Vec<(Fact, String)>,
+    verified: &BTreeSet<Fact>,
+) -> LeanCheck {
     for (fact, statement) in required {
         if verified.contains(&fact) {
             proved.push(statement);
@@ -130,6 +147,23 @@ pub(super) fn checked(
 mod tests {
     use super::*;
     use weyl_group::FinGroup;
+
+    #[test]
+    fn a_refuted_permutation_is_not_a_complete_claim() {
+        let category = ModularCategory::from_twisted_double(FinGroup::cyclic(2), &[1]).unwrap();
+        let claim = ModularClaim::Symmetry(vec![0, 1, 2, 3]);
+        let facts = BTreeSet::from([Fact::Traces, Fact::Restriction]);
+        let check = checked(&category, &claim, &facts);
+        assert!(!check.is_complete());
+        assert!(
+            check
+                .proved
+                .iter()
+                .any(|s| s.starts_with("no complex-linear"))
+        );
+        assert_eq!(check.open.len(), 1);
+        assert!(check.open[0].ends_with("(refuted)"));
+    }
 
     #[test]
     fn trace_realization_alone_does_not_certify_a_categorical_refusal() {

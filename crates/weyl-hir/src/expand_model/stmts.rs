@@ -1,19 +1,21 @@
 use super::*;
 
 impl Expander {
-    pub(super) fn flush_lines(&mut self, lines: Vec<String>, origin: Span) {
+    pub(super) fn flush_lines(&mut self, lines: Vec<String>) {
         if lines.is_empty() {
             return;
         }
         if !self.out.is_empty() && !self.out.ends_with('\n') {
-            self.push_generated("\n", origin);
+            self.out.push('\n');
         }
         for line in lines {
-            self.push_generated(&format!("{line}\n"), origin);
+            self.out.push_str(&line);
+            self.out.push('\n');
         }
     }
 
-    /// The source of `span` with every bound `integrate out` read by its name.
+    /// Explain view of `span`. Resolution uses the expression plan keyed by the
+    /// original operand span, independent of the printed names and spacing.
     fn respelled(&self, span: Span, hoisted: &[(Span, String)]) -> String {
         let mut inside: Vec<&(Span, String)> = hoisted
             .iter()
@@ -72,6 +74,16 @@ impl Expander {
         else {
             return written;
         };
+        self.before(
+            node.span,
+            Step::Integrate {
+                name: SmolStr::new(&name),
+                source: node.span,
+            },
+        );
+        self.plan
+            .expressions
+            .insert(node.span, Core::Ref(SmolStr::new(&name)));
         self.pre_lines.push(format!(
             "expand {name} ≔ {method} of {of} around {around} to {order}"
         ));
@@ -91,10 +103,10 @@ impl Expander {
         let within = |at: &Span| span.start <= at.start && at.end <= span.end;
         if hoisted.iter().any(|(at, _)| within(at)) {
             let text = self.respelled(span, hoisted);
-            self.push_generated(&text, span);
+            self.out.push_str(&text);
         } else {
             let text = self.source[span.start as usize..span.end as usize].to_string();
-            self.push_copied(&text, span.start);
+            self.out.push_str(&text);
         }
     }
 
@@ -105,7 +117,7 @@ impl Expander {
             return;
         }
         let pre = std::mem::take(&mut self.pre_lines);
-        self.flush_lines(pre, stmt);
+        self.flush_lines(pre);
         let text = self.respelled(stmt, hoisted);
         self.replace_stmt(stmt, text.trim_end());
     }
@@ -115,17 +127,17 @@ impl Expander {
         let original = &self.source[stmt.start as usize..stmt.end as usize];
         let trailing = &original[original.trim_end().len()..];
         let replaced = format!("{text}{trailing}");
-        self.push_generated(&replaced, stmt);
+        self.out.push_str(&replaced);
     }
 
     fn copy_stmt(&mut self, stmt: Span) {
         let text = self.source[stmt.start as usize..stmt.end as usize].to_string();
-        self.push_copied(&text, stmt.start);
+        self.out.push_str(&text);
     }
 
     /// The condensation claim a model type makes about its own definition, if its fixed
     /// point can be stated as parameter values.
-    fn refinement_claims(&self, name: &str, m: &ModelVal) -> Vec<String> {
+    fn refinement_claims(&mut self, name: &str, m: &ModelVal) -> Vec<String> {
         let Some(topo) = &m.ty.topo else {
             return Vec::new();
         };
@@ -140,6 +152,33 @@ impl Expander {
             .iter()
             .map(|c| {
                 let (bdy, anyons) = (&c.boundary, &c.anyons);
+                let place = if topo.fixed_point.is_empty() {
+                    CondensationPlace::FixedPoint(name.into())
+                } else {
+                    let point = topo
+                        .fixed_point
+                        .iter()
+                        .filter_map(|c| match c {
+                            FixedPointCondition::ParameterZero(p) => Some((
+                                p.clone(),
+                                crate::hir::PointValue::Exact(weyl_num::Rational::zero()),
+                            )),
+                            _ => None,
+                        })
+                        .collect();
+                    CondensationPlace::Point {
+                        point,
+                        within: Some(name.into()),
+                    }
+                };
+                self.after(
+                    self.statement,
+                    Step::Condenses {
+                        boundary: bdy.clone(),
+                        anyons: anyons.clone(),
+                        place,
+                    },
+                );
                 if topo.fixed_point.is_empty() {
                     format!(
                         "claim  {bdy} condenses {} at fixed point of {name}",
@@ -172,11 +211,8 @@ impl Expander {
         let before = self.diagnostics.len();
         let outer = matches!(rhs.shape, OperandShape::Construction { .. });
         if matches!(&rhs.shape, OperandShape::Construction { head, .. } if head == "duality") {
-            let binder = decl
-                .family
-                .as_ref()
-                .map(|family| (family.var.to_string(), domain_text(family)));
-            self.declare_duality(lhs, rhs, binder, span);
+            self.plan.omit.insert(stmt.start);
+            self.declare_duality(lhs, rhs, decl.family.as_ref(), span);
             return;
         }
         if !outer && nested_duality(rhs) {
@@ -188,6 +224,7 @@ impl Expander {
                      not a sum or other compound expression"
                 ),
             );
+            self.plan.omit.insert(stmt.start);
             self.replace_stmt(stmt, &format!("-- {lhs} : duality rejected"));
             return;
         }
@@ -210,13 +247,16 @@ impl Expander {
         }
         let val = self.eval(rhs);
         let pre = std::mem::take(&mut self.pre_lines);
-        self.flush_lines(pre, span);
+        self.flush_lines(pre);
         match val {
             Val::Model(m) => {
                 if let Some(parsed) = map {
-                    self.morphisms.insert(self.out.len() as u32, parsed.map);
+                    self.morphisms.insert(stmt.start, parsed.map);
                 }
                 if constructed {
+                    self.plan
+                        .expressions
+                        .insert(rhs.span, Core::terms(&m.terms));
                     self.replace_stmt(stmt, &format!("define {lhs} ≔ {}", render_terms(&m.terms)));
                 } else {
                     self.keep_stmt(stmt, &hoisted);
@@ -235,9 +275,12 @@ impl Expander {
                 // The provenance `dual of X under D` is kept: the map is the same bond-algebra
                 // isomorphism, only its conclusion is an operator rather than a model.
                 if let Some(parsed) = map {
-                    self.morphisms.insert(self.out.len() as u32, parsed.map);
+                    self.morphisms.insert(stmt.start, parsed.map);
                 }
                 if constructed {
+                    self.plan
+                        .expressions
+                        .insert(rhs.span, Core::terms(&o.terms));
                     self.replace_stmt(stmt, &format!("define {lhs} ≔ {}", render_terms(&o.terms)));
                 } else {
                     self.keep_stmt(stmt, &hoisted);
@@ -246,6 +289,7 @@ impl Expander {
                 self.op_order.push((name, o, span));
             }
             Val::Matter(m) => {
+                self.plan.omit.insert(stmt.start);
                 self.replace_stmt(
                     stmt,
                     &format!(
@@ -256,6 +300,7 @@ impl Expander {
                 self.matters.insert(name, m);
             }
             Val::Modular(t) => {
+                self.plan.omit.insert(stmt.start);
                 let desc = t.description();
                 self.replace_stmt(stmt, &format!("-- {lhs} : topological order {desc}"));
                 self.topo_defs.push(TopoDef {
@@ -266,6 +311,7 @@ impl Expander {
                 self.modular_orders.insert(name, t);
             }
             Val::Topo(t) => {
+                self.plan.omit.insert(stmt.start);
                 let anyons: Vec<SmolStr> = t
                     .anyons()
                     .iter()
@@ -293,6 +339,14 @@ impl Expander {
                 of,
                 order,
             } => {
+                self.plan.omit.insert(stmt.start);
+                self.before(
+                    stmt,
+                    Step::Integrate {
+                        name: name.clone(),
+                        source: rhs.span,
+                    },
+                );
                 self.replace_stmt(
                     stmt,
                     &format!("expand {lhs} ≔ {method} of {of} around {around} to {order}"),
@@ -308,6 +362,8 @@ impl Expander {
                     );
                 }
                 if constructed {
+                    self.plan.omit.insert(stmt.start);
+                    self.plan.after.remove(&stmt.start);
                     self.post_lines.clear();
                     self.replace_stmt(stmt, &format!("-- {lhs} : construction rejected"));
                 } else {
@@ -338,7 +394,7 @@ impl Expander {
             })
             .collect();
         let pre = std::mem::take(&mut self.pre_lines);
-        self.flush_lines(pre, span);
+        self.flush_lines(pre);
 
         // `claim 𝒞₁ = 𝒞₂` between topological orders: equality up to relabelling of anyons.
         let all_sides: Vec<Val> = sides
@@ -354,6 +410,7 @@ impl Expander {
             })
             .collect();
         if let [Val::Topo(a), Val::Topo(b)] = all_sides.as_slice() {
+            self.plan.omit.insert(stmt.start);
             if a.is_isomorphic(b) {
                 self.replace_stmt(
                     stmt,
@@ -380,6 +437,8 @@ impl Expander {
             return;
         }
         if self.diagnostics.len() > before {
+            self.plan.omit.insert(stmt.start);
+            self.plan.after.remove(&stmt.start);
             self.post_lines.clear();
             self.replace_stmt(stmt, "-- claim rejected");
             return;
@@ -393,11 +452,12 @@ impl Expander {
                 Val::Op(o) => &o.terms,
                 _ => continue,
             };
+            self.plan.expressions.insert(node.span, Core::terms(terms));
             self.keep_text(Span::new(self.file, cursor, node.span.start), &hoisted);
             let node_text = &self.source[node.span.start as usize..node.span.end as usize];
             let kept = node_text.trim_end().len();
             let spliced = format!("({}){}", render_terms(terms), &node_text[kept..]);
-            self.push_generated(&spliced, node.span);
+            self.out.push_str(&spliced);
             cursor = node.span.end;
         }
         self.keep_text(Span::new(self.file, cursor, stmt.end), &hoisted);
@@ -406,7 +466,6 @@ impl Expander {
     pub(super) fn run(mut self, declared: &HirModule) -> Expansion {
         self.declare(declared);
         self.scan(declared);
-        let whole = Span::new(self.file, 0, self.source.len() as u32);
         let mut statements: Vec<(Span, Option<&Item>)> = Vec::new();
         for (item, span) in declared.statements() {
             if statements.last().is_none_or(|(last, _)| *last != span) {
@@ -426,11 +485,13 @@ impl Expander {
             }
             if span.start > cursor {
                 let between = self.source[cursor as usize..span.start as usize].to_string();
-                self.push_copied(&between, cursor);
+                self.out.push_str(&between);
             }
             cursor = span.end;
+            self.statement = span;
+            self.origin = span;
             let post = std::mem::take(&mut self.post_lines);
-            self.flush_lines(post, span);
+            self.flush_lines(post);
             match item {
                 Some(Item::Define(decl)) => self.define_stmt(decl, span),
                 Some(Item::Claim(decl)) => self.claim_stmt(decl, span),
@@ -448,10 +509,10 @@ impl Expander {
         }
         let rest = self.source[cursor as usize..].to_string();
         if !rest.is_empty() {
-            self.push_copied(&rest, cursor);
+            self.out.push_str(&rest);
         }
         let post = std::mem::take(&mut self.post_lines);
-        self.flush_lines(post, whole);
+        self.flush_lines(post);
 
         // The excitation map the constructions carry in their types.
         if !self.has_topo_given && !self.gauge_fields.is_empty() {
@@ -465,22 +526,56 @@ impl Expander {
                     AbelianDouble::layer_label(label, *index)
                 };
                 match by_anyon.iter_mut().find(|(a, _)| a == &anyon) {
-                    Some((_, fams)) => fams.push(format!("{family} = −1")),
-                    None => by_anyon.push((anyon, vec![format!("{family} = −1")])),
+                    Some((_, fams)) => fams.push(family.clone()),
+                    None => by_anyon.push((anyon, vec![family.clone()])),
                 }
             }
             let map: Vec<String> = by_anyon
                 .iter()
-                .map(|(a, fams)| format!("{a} ↔ {}", fams.join(" or ")))
+                .map(|(a, fams)| {
+                    format!(
+                        "{a} ↔ {}",
+                        fams.iter()
+                            .map(|f| format!("{f} = −1"))
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    )
+                })
                 .collect();
             let name = self.fresh_name("𝒞");
-            self.flush_lines(
-                vec![format!(
-                    "given  {name} : topological order {theory} with {}",
-                    map.join(", ")
-                )],
-                whole,
+            let excitations = by_anyon
+                .into_iter()
+                .map(|(a, families)| crate::hir::Excitation {
+                    anyon: SmolStr::new(a),
+                    detectors: families
+                        .into_iter()
+                        .map(|f| crate::hir::Detector {
+                            family: SmolStr::new(f),
+                            value: Some("-1".into()),
+                        })
+                        .collect(),
+                })
+                .collect();
+            let origin = self
+                .constructs
+                .iter()
+                .find(|c| c.kind == "gauge")
+                .map_or(self.statement, |c| c.span);
+            self.after(
+                origin,
+                Step::Given(Box::new(crate::hir::GivenDecl {
+                    kind: weyl_types::Kind::Topo,
+                    names: vec![SmolStr::new(&name)],
+                    identity: GivenIdentity::TopoOrder {
+                        group: vec!["ℤ₂".into(); count],
+                        excitations,
+                    },
+                })),
             );
+            self.flush_lines(vec![format!(
+                "given  {name} : topological order {theory} with {}",
+                map.join(", ")
+            )]);
         }
 
         Expansion {
@@ -489,7 +584,8 @@ impl Expander {
             topo_defs: self.topo_defs,
             modular_orders: self.modular_orders,
             diagnostics: self.diagnostics,
-            chunks: self.chunks,
+            plan: self.plan,
+            macro_root: None,
             macro_chunks: Vec::new(),
             models: self.model_order,
             ops: self.op_order,

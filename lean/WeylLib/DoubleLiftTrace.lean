@@ -1,90 +1,20 @@
-import WeylLib.DoubleLiftDihedral
+import WeylLib.DoubleLiftPartialTable
 import WeylLib.DoubleLiftRelabel
 import WeylLib.DoubleTraceCertificate
 
 /-!
 # Simple labels under partial Fourier exchange
 
-Transport the braided functor through a finite group presentation. Compute
-the character on the underlying vector space and use orthogonality to
-identify the image on the labels of a certified trace table.
+Compute the character on the underlying vector space and use orthogonality
+to identify the image on the labels of a certified trace table.
 -/
 
 namespace WeylLib.Topo.DoubleRep
 open WeylLib.Ribbon.Loop
 noncomputable section
-variable {G H : Type} [Group G] [Fintype G] [DecidableEq G]
-  [Group H] [Fintype H] [DecidableEq H]
-
-omit [Fintype G] [Fintype H] [DecidableEq G] [DecidableEq H] in
-private lemma source_map (e : G ≃* H) (a t : G) : e (source a t) = source (e a) (e t) := by
-  simp [source]
-
-omit [DecidableEq G] [DecidableEq H] in
-private lemma sum_iso (e : G ≃* H) (f : H → ℂ) : (∑ a, f (e a)) = ∑ a, f a :=
-  e.toEquiv.sum_comp f
-
-/-- Change the presentation of the group by an explicit multiplication table isomorphism. -/
-def FourierLift.pull (L : FourierLift H) (e : G ≃* H) : FourierLift G where
-  key a := e.symm (L.key (e a))
-  proj := e.symm.toMonoidHom.comp (L.proj.comp e.toMonoidHom)
-  phase a t := L.phase (e a) (e t)
-  P a b u := L.P (e a) (e b) (e u)
-  split := by intro a; apply e.injective; simp [L.split]
-  stable := by intros; simp [source_map,L.stable]
-  idem := by intros; simp [L.idem]
-  unitKey := by simp [L.unitKey]
-  unitPhase := by simp [L.unitPhase]
-  neutral := by simp [L.neutral]
-  sector := by
-    intro a b u h
-    obtain ⟨hu,hb⟩ := L.sector _ _ _ h
-    simp [hu,hb]
-  constant := by
-    intro a c h b u
-    apply L.constant
-    simpa using congrArg e h
-  total := by
-    intro a u
-    rw [sum_iso e (fun b => L.P (e a) b (e u)),L.total]
-    simp
-  orthogonal := by
-    intro a b c u
-    simp only [source_map,map_mul,map_inv]
-    rw [sum_iso e (fun t => L.P (e a) (e b) t * L.P (source (e a) t) (e c) (t⁻¹ * e u)),L.orthogonal]
-    simp
-  product := by intros; simp [source_map,L.product]
-  covariance := by intros; simp [source_map,L.covariance]
-  vacuum := by
-    intro b
-    rw [sum_iso e (L.P (e 1) (e b)),map_one,L.vacuum]
-    simp
-  twiceGrade := by
-    intro a b
-    rw [sum_iso e (fun u => L.P (e a) (e b) u * L.phase (e a) u),L.twiceGrade]
-    simp only [← e.injective.eq_iff]
-    simp [source_map]
-  twiceAct := by
-    intro a t u
-    rw [sum_iso e (fun c => L.P (e a) c (e u) * L.phase c (e t)),L.twiceAct]
-    simp only [← e.injective.eq_iff]
-    simp
-  pentagon := by intros; simp [source_map,L.pentagon]
-  tensorAct := by intros; simp [source_map,L.tensorAct]
-  keyAct := by intros; apply e.injective; simp [source_map,L.keyAct]
-  tensorGrade := by
-    intro a b h u v
-    simp only [map_mul,map_inv]
-    rw [sum_iso e (fun c => L.P (e a) c (e u) * L.P (e b) (c⁻¹*e h) (e v)),L.tensorGrade]
-    simp only [← e.injective.eq_iff]
-    simp [source_map]
-  crossing := by
-    intro a b u
-    rw [sum_iso e (fun c => L.P (e b) c (e u) * L.phase (e a) c),L.crossing]
-    simp [MulEquiv.eq_symm_apply]
+variable {G : Type} [Group G] [Fintype G] [DecidableEq G]
 
 open CategoryTheory MonoidalCategory ModularCategory DoubleModule
-
 
 theorem FourierLift.character_transform (L : FourierLift G) (X : DoubleRep G) (b t : G) :
     character (L.functor.obj X) b t =
@@ -145,61 +75,60 @@ theorem Realization.relabel_image (R : D.Realization) (e : G ≃* G) (i j : I)
 
 end TraceTable
 
-namespace Dihedral
-open RibbonCheck
-variable {q m r : ℕ} [NeZero q] (e : G ≃* DihedralGroup q)
+namespace PairingTable
+open RibbonCheck BoundaryData
+variable {m r : ℕ} (T : PairingTable G)
 
-/-- Coefficients of the character transform, written in powers of the
-input generator z, where z^step is the standard q-th root. -/
-def weight (step : ℕ) (a b u t : DihedralGroup q) : Value :=
-  if proj a = proj b ∧ proj u = 1 then
-    let s := -left b * index u + index (source a u) * left t
-    List.replicate (step * s.val) 0 ++ [1 / (q : ℚ)]
+/-- Coefficients of the character transform, as monomials in the generator. -/
+def weight (a b u t : G) : Value :=
+  if T.proj a = T.proj b ∧ T.proj u = 1 then
+    monomial T.n (T.e (T.left b) u⁻¹ + T.e (T.key (source a u)) (T.left t)) (1 / (T.size : ℚ))
   else []
 
-theorem weight_eval {z : ℂ} {step : ℕ}
-    (root : z ^ step = Complex.exp (2 * Real.pi * Complex.I / q))
-    (a b u t : DihedralGroup q) :
-    Scalar.eval z (weight step a b u t) = P a b u * phase (source a u) t := by
-  unfold weight P phase
+/-- The transform of a character table row, on every pair. -/
+def exchange (v : TraceInput G r) (l : Fin m ≃ G) (phi : Value) (i : Fin r) (b t : G) : Value :=
+  let f := TraceInput.pairIndex l
+  Scalar.dot phi (fun k => T.weight (f k).1 b (f k).2 t)
+    (fun k => v.χ i (f k).1 ((f k).2 * T.proj t))
+
+variable {T}
+
+theorem Valid.weight_eval (h : T.Valid) (a b u t : G) :
+    Scalar.eval (root T.n : ℂ) (T.weight a b u t) =
+      h.pairing.P a b u * h.pairing.phase (source a u) t := by
+  unfold weight Pairing.P Pairing.phase
+  change _ = (if T.proj a = T.proj b ∧ T.proj u = 1 then _ else 0) * _
   split
-  · rw [div_mul_eq_mul_div, ← AddChar.map_add_eq_mul, ZMod.stdAddChar_apply, ZMod.toCircle_apply]
-    simp only [Scalar.append,Scalar.zero,List.length_replicate,Scalar.eval,pow_mul,root,
-      Rat.cast_div,Rat.cast_one,Rat.cast_natCast,mul_zero,add_zero,zero_add]
-    rw [← Complex.exp_nat_mul, ← mul_div_assoc, mul_one]
-    congr 2
+  · rw [monomial_eval h.pos,h.size_eq,pow_add]
+    push_cast
+    change _ = ((root T.n ^ T.e (T.left b) u⁻¹ : ℂˣ) : ℂ) / T.size *
+      ((root T.n ^ T.e (T.key (source a u)) (T.left t) : ℂˣ) : ℂ)
+    push_cast
     ring
   · simp [Scalar.eval]
 
-def exchange (v : TraceInput G r) (l : Fin m ≃ G) (phi : Value)
-    (step : ℕ) (i : Fin r) (b t : G) : Value :=
-  let f := TraceInput.pairIndex l
-  Scalar.dot phi
-    (fun k => weight step (e (f k).1) (e b) (e (f k).2) (e t))
-    (fun k => v.χ i (f k).1 ((f k).2 * e.symm (proj (e t))))
-
-theorem action_on_simples {v : TraceInput G r} {l : Fin m ≃ G} {phi : Value}
-    {z : ℂ} {step : ℕ} (root : Scalar.eval z phi + z ^ phi.length = 0) (pos : 0 < phi.length)
-    (h : v.Valid l phi) (hz : z ^ step = Complex.exp (2 * Real.pi * Complex.I / q))
-    (π : Fin r → Fin r) (ok : ∀ i b t, exchange e v l phi step i b t = v.χ (π i) b t)
-    (R : (v.table z).Realization) (i : Fin r) :
-    Nonempty (((fourier q).pull e).functor.obj (TraceTable.simpleObject (R.labels i)) ≅
+/-- The finite character transform identifies the image of every simple object. -/
+theorem Valid.action_on_simples (h : T.Valid) {v : TraceInput G r} {l : Fin m ≃ G} {phi : Value}
+    (rel : Scalar.eval (root T.n : ℂ) phi + (root T.n : ℂ) ^ phi.length = 0)
+    (pos : 0 < phi.length) (valid : v.Valid l phi)
+    (π : Fin r → Fin r) (ok : ∀ i b t, T.exchange v l phi i b t = v.χ (π i) b t)
+    (R : (v.table (root T.n : ℂ)).Realization) (i : Fin r) :
+    Nonempty (h.pairing.lift.functor.obj (TraceTable.simpleObject (R.labels i)) ≅
       TraceTable.simpleObject (R.labels (π i))) := by
   apply R.fourier_image
   intro b t
-  change _ = Scalar.eval z (v.χ (π i) b t)
+  change _ = Scalar.eval (root T.n : ℂ) (v.χ (π i) b t)
   rw [← ok]
   unfold exchange
   dsimp only
-  rw [(Scalar.dot_eval z root pos _ _ (fun k => (h.trace_eval root pos _ _ _).1)).2]
-  simp only [weight_eval hz]
+  rw [(Scalar.dot_eval _ rel pos _ _ (fun k => (valid.trace_eval rel pos _ _ _).1)).2]
+  simp only [h.weight_eval]
   rw [← Fintype.sum_prod_type']
   apply Fintype.sum_equiv (TraceInput.pairIndex l).symm
   intro k
   simp only [Equiv.apply_symm_apply]
-  simp only [FourierLift.pull,source_map,fourier,TraceInput.table,MonoidHom.comp_apply,
-    MulEquiv.coe_toMonoidHom]
+  rfl
 
-end Dihedral
+end PairingTable
 end
 end WeylLib.Topo.DoubleRep

@@ -183,50 +183,6 @@ pub fn apply_energy_scale(coeff: &Rational, energy_quantum: u32, order: u32) -> 
 // =============================================================================
 
 #[inline]
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let shift = (a | b).trailing_zeros();
-    a >>= a.trailing_zeros();
-    loop {
-        b >>= b.trailing_zeros();
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
-        b -= a;
-        if b == 0 {
-            return a << shift;
-        }
-    }
-}
-
-#[inline]
-fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
-    if a == 0 {
-        return b;
-    }
-    if b == 0 {
-        return a;
-    }
-    let shift = (a | b).trailing_zeros();
-    a >>= a.trailing_zeros();
-    loop {
-        b >>= b.trailing_zeros();
-        if a > b {
-            std::mem::swap(&mut a, &mut b);
-        }
-        b -= a;
-        if b == 0 {
-            return a << shift;
-        }
-    }
-}
-
-#[inline]
 fn u64_to_rational(d: u64) -> Rational {
     if d <= i64::MAX as u64 {
         Rational::from_i64(d as i64)
@@ -287,10 +243,10 @@ impl FastRat {
         let (rn_mag, rd) = if num_mag <= u64::MAX as u128 && den <= u64::MAX as u128 {
             let n64 = num_mag as u64;
             let d64 = den as u64;
-            let g = gcd_u64(n64, d64);
+            let g = num_integer::gcd(n64, d64);
             ((n64 / g) as u128, (d64 / g) as u128)
         } else {
-            let g = gcd_u128(num_mag, den);
+            let g = num_integer::gcd(num_mag, den);
             (num_mag / g, den / g)
         };
         if rd > u64::MAX as u128 {
@@ -326,7 +282,7 @@ impl FastRat {
                     if sum == 0 {
                         return Self::zero();
                     }
-                    let g = gcd_u64(sum.unsigned_abs(), *d1);
+                    let g = num_integer::gcd(sum.unsigned_abs(), *d1);
                     let q_mag = sum.unsigned_abs() / g;
                     let q = if sum < 0 {
                         if q_mag == (i64::MAX as u64) + 1 {
@@ -339,7 +295,7 @@ impl FastRat {
                     };
                     return Self::Small(q, *d1 / g);
                 }
-                let g = gcd_u64(*d1, *d2);
+                let g = num_integer::gcd(*d1, *d2);
                 let d1_g = (*d1 / g) as i128;
                 let d2_g = (*d2 / g) as i128;
                 if let (Some(t1), Some(t2), Some(den)) = (
@@ -406,8 +362,8 @@ impl FastRat {
         match (self, rhs) {
             (Self::Small(0, _), _) | (_, Self::Small(0, _)) => Self::zero(),
             (Self::Small(n1, d1), Self::Small(n2, d2)) => {
-                let g1 = gcd_u64(n1.unsigned_abs(), *d2);
-                let g2 = gcd_u64(n2.unsigned_abs(), *d1);
+                let g1 = num_integer::gcd(n1.unsigned_abs(), *d2);
+                let g2 = num_integer::gcd(n2.unsigned_abs(), *d1);
                 let rn1 = (*n1 as i128) / (g1 as i128);
                 let rn2 = (*n2 as i128) / (g2 as i128);
                 let rd1 = (*d1 / g2) as u128;
@@ -446,7 +402,7 @@ impl FastRat {
         match self {
             Self::Small(0, _) => Self::zero(),
             Self::Small(n, d) => {
-                let g = gcd_u64(k.unsigned_abs(), *d);
+                let g = num_integer::gcd(k.unsigned_abs(), *d);
                 let rk = (k as i128) / (g as i128);
                 let rd = *d / g;
                 if let Some(num) = (*n as i128).checked_mul(rk)
@@ -474,7 +430,7 @@ impl FastRat {
             Self::Small(0, _) => Self::zero(),
             Self::Small(n, d) => {
                 let k_abs = k.unsigned_abs();
-                let g = gcd_u64(n.unsigned_abs(), k_abs);
+                let g = num_integer::gcd(n.unsigned_abs(), k_abs);
                 let mut rn = (*n as i128) / (g as i128);
                 if k < 0 {
                     rn = -rn;
@@ -861,6 +817,34 @@ fn accumulate_splits_rhs(
     coalesce_rhs_in_place(rhs_raw);
 }
 
+/// `flow::back_substitute` over [`FastRat`].
+#[inline]
+fn back_substitute_fast(
+    group: &[FastTerm],
+    alpha: i64,
+    mut each: impl FnMut(u32, &FastRat),
+) -> FastRat {
+    let mut idx = group.len();
+    let mut c = FastRat::zero();
+    for r in (0..=group[idx - 1].p).rev() {
+        let mut b = FastRat::zero();
+        if idx > 0 && group[idx - 1].p == r {
+            idx -= 1;
+            b = group[idx].coeff.clone();
+        }
+        let numer = if c.is_zero() {
+            b
+        } else {
+            b.add(&c.mul_i64((r + 1) as i64))
+        };
+        c = numer.div_i64(alpha);
+        if !c.is_zero() {
+            each(r, &c);
+        }
+    }
+    c
+}
+
 fn integrate_fast_flow(mu: u32, rhs: &[FastTerm], out_raw: &mut Vec<FastTerm>) -> FastFlow {
     if rhs.is_empty() {
         return FastFlow::zero();
@@ -893,30 +877,14 @@ fn integrate_fast_flow(mu: u32, rhs: &[FastTerm], out_raw: &mut Vec<FastTerm>) -
             }
         } else {
             let alpha = (q as i64) - (mu as i64);
-            let mut idx = group.len();
-            let p_max = group[idx - 1].p;
-            let mut c = FastRat::zero();
             let group_out_start = out_raw.len();
-            for r in (0..=p_max).rev() {
-                let mut b = FastRat::zero();
-                if idx > 0 && group[idx - 1].p == r {
-                    idx -= 1;
-                    b = group[idx].coeff.clone();
-                }
-                let numer = if c.is_zero() {
-                    b
-                } else {
-                    b.add(&c.mul_i64((r + 1) as i64))
-                };
-                c = numer.div_i64(alpha);
-                if !c.is_zero() {
-                    out_raw.push(FastTerm {
-                        p: r,
-                        q,
-                        coeff: c.neg(),
-                    });
-                }
-            }
+            let c = back_substitute_fast(group, alpha, |r, c| {
+                out_raw.push(FastTerm {
+                    p: r,
+                    q,
+                    coeff: c.neg(),
+                });
+            });
             out_raw[group_out_start..].reverse();
             if !c.is_zero() {
                 mu_const = mu_const.add(&c);
@@ -962,24 +930,7 @@ fn integrate_zero_mode_fast(rhs: &[FastTerm]) -> Option<FastRat> {
             }
             continue;
         }
-        let q_i64 = q as i64;
-        let mut idx = group.len();
-        let p_max = group[idx - 1].p;
-        let mut c = FastRat::zero();
-        for r in (0..=p_max).rev() {
-            let mut b = FastRat::zero();
-            if idx > 0 && group[idx - 1].p == r {
-                idx -= 1;
-                b = group[idx].coeff.clone();
-            }
-            let numer = if c.is_zero() {
-                b
-            } else {
-                b.add(&c.mul_i64((r + 1) as i64))
-            };
-            c = numer.div_i64(q_i64);
-        }
-        total = total.add(&c);
+        total = total.add(&back_substitute_fast(group, q as i64, |_, _| {}));
     }
     if total.is_zero() { None } else { Some(total) }
 }
@@ -1191,24 +1142,16 @@ fn dfs_top_layer(
 mod mod_pcut {
     use std::cmp::Ordering;
 
-    use weyl_num::{PRIMES_63, Rational, mod_inv_u64};
+    use weyl_num::{PRIMES_63, Rational, mod_inv_u64, reduce_pseudo_mersenne};
 
-    use super::{CoeffTable, FxBuildHasher, FxHashMap, gcd_u64, sgn_i64};
+    use super::{CoeffTable, FxBuildHasher, FxHashMap, sgn_i64};
 
     const P0: u64 = PRIMES_63[0]; // 2^63 - 25
     const C0: u64 = 25;
     const P1: u64 = PRIMES_63[1]; // 2^63 - 165
     const C1: u64 = 165;
-    const MASK63: u128 = (1u128 << 63) - 1;
     // floor(sqrt((P0 - 1) / 2)) = 2_147_483_647
     const WANG_BOUND: u64 = 2_147_483_647;
-
-    #[inline(always)]
-    fn reduce_pm(x: u128, p: u64, c: u64) -> u64 {
-        let y = (x >> 63) * (c as u128) + (x & MASK63);
-        let z = ((y >> 63) as u64) * c + ((y & MASK63) as u64);
-        if z >= p { z - p } else { z }
-    }
 
     #[inline(always)]
     fn add_m(a: u64, b: u64, p: u64) -> u64 {
@@ -1229,7 +1172,20 @@ mod mod_pcut {
         fn add(self, rhs: Self) -> Self;
         fn mul(self, rhs: Self) -> Self;
         fn mul_u64(self, k: u64) -> Self;
-        fn mul_scaled(self, rhs: Self, scale: i64) -> Self;
+        #[inline(always)]
+        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
+            let prod = self.mul(rhs);
+            match scale {
+                1 => prod,
+                -1 => prod.neg(),
+                2 => prod.add(prod),
+                -2 => prod.add(prod).neg(),
+                _ => {
+                    let m = prod.mul_u64(scale.unsigned_abs());
+                    if scale < 0 { m.neg() } else { m }
+                }
+            }
+        }
         fn div_small(self, inv: &InvLut, d: i64) -> Self;
         fn to_verified_rational(self) -> Option<Rational>;
     }
@@ -1272,32 +1228,21 @@ mod mod_pcut {
 
         #[inline(always)]
         fn mul(self, rhs: Self) -> Self {
-            Self(reduce_pm(self.0 as u128 * rhs.0 as u128, P0, C0))
+            Self(reduce_pseudo_mersenne(
+                self.0 as u128 * rhs.0 as u128,
+                P0,
+                C0,
+            ))
         }
 
         #[inline(always)]
         fn mul_u64(self, k: u64) -> Self {
-            Self(reduce_pm(self.0 as u128 * k as u128, P0, C0))
-        }
-
-        #[inline(always)]
-        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
-            let prod = self.mul(rhs);
-            match scale {
-                1 => prod,
-                -1 => prod.neg(),
-                2 => prod.add(prod),
-                -2 => prod.add(prod).neg(),
-                _ => {
-                    let m = prod.mul_u64(scale.unsigned_abs());
-                    if scale < 0 { m.neg() } else { m }
-                }
-            }
+            Self(reduce_pseudo_mersenne(self.0 as u128 * k as u128, P0, C0))
         }
 
         #[inline(always)]
         fn div_small(self, inv: &InvLut, d: i64) -> Self {
-            let m = Self(reduce_pm(
+            let m = Self(reduce_pseudo_mersenne(
                 self.0 as u128 * inv.inv[d.unsigned_abs() as usize].a as u128,
                 P0,
                 C0,
@@ -1351,31 +1296,16 @@ mod mod_pcut {
         #[inline(always)]
         fn mul(self, rhs: Self) -> Self {
             Self {
-                a: reduce_pm(self.a as u128 * rhs.a as u128, P0, C0),
-                b: reduce_pm(self.b as u128 * rhs.b as u128, P1, C1),
+                a: reduce_pseudo_mersenne(self.a as u128 * rhs.a as u128, P0, C0),
+                b: reduce_pseudo_mersenne(self.b as u128 * rhs.b as u128, P1, C1),
             }
         }
 
         #[inline(always)]
         fn mul_u64(self, k: u64) -> Self {
             Self {
-                a: reduce_pm(self.a as u128 * k as u128, P0, C0),
-                b: reduce_pm(self.b as u128 * k as u128, P1, C1),
-            }
-        }
-
-        #[inline(always)]
-        fn mul_scaled(self, rhs: Self, scale: i64) -> Self {
-            let prod = self.mul(rhs);
-            match scale {
-                1 => prod,
-                -1 => prod.neg(),
-                2 => prod.add(prod),
-                -2 => prod.add(prod).neg(),
-                _ => {
-                    let m = prod.mul_u64(scale.unsigned_abs());
-                    if scale < 0 { m.neg() } else { m }
-                }
+                a: reduce_pseudo_mersenne(self.a as u128 * k as u128, P0, C0),
+                b: reduce_pseudo_mersenne(self.b as u128 * k as u128, P1, C1),
             }
         }
 
@@ -1398,7 +1328,7 @@ mod mod_pcut {
             } else {
                 P1 - n.unsigned_abs()
             };
-            let rhs = reduce_pm(self.b as u128 * d as u128, P1, C1);
+            let rhs = reduce_pseudo_mersenne(self.b as u128 * d as u128, P1, C1);
             if lhs != rhs {
                 return None;
             }
@@ -1423,7 +1353,7 @@ mod mod_pcut {
             t1 = t2;
             r1_neg = !r1_neg;
         }
-        if t1 == 0 || t1 > WANG_BOUND || gcd_u64(r1, t1) != 1 {
+        if t1 == 0 || t1 > WANG_BOUND || num_integer::gcd(r1, t1) != 1 {
             return None;
         }
         let n = if r1_neg { -(r1 as i64) } else { r1 as i64 };

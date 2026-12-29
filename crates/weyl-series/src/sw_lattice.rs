@@ -8,7 +8,7 @@
 //! `W(C) = P(C) − Σ_{C' ⊊ C} W(C')` over the connected proper subclusters, and
 //! `H_eff = H₀ + Σ_R T_R Σ_C W(C)` over one cluster `C` per translation class. The
 //! canonical expansion is additive over disconnected parts, so `W(C)` starts at the
-//! order of the fewest perturbation terms that connect `C`; the driver checks this for
+//! minimum total degree of perturbation terms that connect `C`; the driver checks this for
 //! every cluster it reaches.
 //!
 //! The integer maps of the cell coordinates that leave `H₀` and every perturbation
@@ -25,17 +25,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::sw::{
-    SwError, SwOptions, SwProblem, schrieffer_wolff_fermi, schrieffer_wolff_mixed,
-    transformed_fermi, transformed_mixed,
-};
+use crate::sw::{Expand, SwError, SwOptions, SwProblem};
+use crate::sw_model::{self, ClusterWord, is_fermionic};
 use smol_str::SmolStr;
-use weyl_canonical::CRational;
+use weyl_canonical::{CRational, FermiWord};
 use weyl_num::Rational;
 use weyl_sir::{
     BosePower, CellModes, ClusterGeometry, EffectiveHamiltonian, FermiSwModel, FermiTerm,
-    SpinPower, SpinRotations, SpinSite, SwLattice, fermi_poly, fermi_terms,
-    mixed_poly_with_bose_caps,
+    MixedWord, SpinPower, SpinRotations, SpinSite, SwLattice, SwTermSeries, fermi_poly,
+    fermi_terms, mixed_poly_with_bose_caps,
 };
 
 /// A site of the infinite lattice: row, column and sublattice, in the order of the
@@ -90,6 +88,26 @@ impl Word {
             .collect()
     }
 
+    /// The word with every mode sent through `at`, in normal order, and whether reordering
+    /// its fermion operators flips the sign.
+    fn relabelled(&self, at: impl Fn(Mode) -> Mode) -> (Self, bool) {
+        let (create, a) = sorted(self.create.iter().map(|&m| at(m)).collect());
+        let (annihilate, b) = sorted(self.annihilate.iter().map(|&m| at(m)).collect());
+        let mut bose: Vec<_> = self.bose.iter().map(|&(m, c, a)| (at(m), c, a)).collect();
+        let mut spin: Vec<_> = self.spin.iter().map(|&(m, s, w)| (at(m), s, w)).collect();
+        bose.sort();
+        spin.sort();
+        (
+            Self {
+                create,
+                annihilate,
+                bose,
+                spin,
+            },
+            a != b,
+        )
+    }
+
     fn shifted(&self, (dy, dx): Shift) -> Self {
         let at = |((y, x, s), k): Mode| ((y + dy, x + dx, s), k);
         Self {
@@ -104,42 +122,14 @@ impl Word {
     /// normal order, and whether reordering its fermion operators flips the sign.
     fn shifted_wrapped(&self, (dy, dx): Shift, (ly, lx): (i32, i32)) -> (Self, bool) {
         let at = |((y, x, s), k): Mode| (((y + dy).rem_euclid(ly), (x + dx).rem_euclid(lx), s), k);
-        let (create, a) = sorted(self.create.iter().map(|&m| at(m)).collect());
-        let (annihilate, b) = sorted(self.annihilate.iter().map(|&m| at(m)).collect());
-        let mut bose: Vec<_> = self.bose.iter().map(|&(m, c, a)| (at(m), c, a)).collect();
-        let mut spin: Vec<_> = self.spin.iter().map(|&(m, s, w)| (at(m), s, w)).collect();
-        bose.sort();
-        spin.sort();
-        (
-            Self {
-                create,
-                annihilate,
-                bose,
-                spin,
-            },
-            a != b,
-        )
+        self.relabelled(at)
     }
 
     /// The word with every site moved by `g`, in normal order, and whether reordering
     /// its fermion operators changes the sign.
     fn transformed(&self, g: &Map) -> (Self, bool) {
         let at = |(p, k): Mode| (mapped(g, p), k);
-        let (create, a) = sorted(self.create.iter().map(|&m| at(m)).collect());
-        let (annihilate, b) = sorted(self.annihilate.iter().map(|&m| at(m)).collect());
-        let mut bose: Vec<_> = self.bose.iter().map(|&(m, c, a)| (at(m), c, a)).collect();
-        let mut spin: Vec<_> = self.spin.iter().map(|&(m, s, w)| (at(m), s, w)).collect();
-        bose.sort();
-        spin.sort();
-        (
-            Self {
-                create,
-                annihilate,
-                bose,
-                spin,
-            },
-            a != b,
-        )
+        self.relabelled(at)
     }
 }
 
@@ -200,11 +190,27 @@ fn degree(e: &[u8]) -> u32 {
 }
 
 /// Why a lattice expansion did not run.
+#[derive(Debug)]
 pub enum LatticeError {
     Sw(SwError),
     Model(String),
     Disagreement(Exponent),
     MissingSupport(u32, Vec<Pos>),
+}
+
+impl From<String> for LatticeError {
+    fn from(reason: String) -> Self {
+        Self::Model(reason)
+    }
+}
+
+/// A finite cluster may have completed some orders, but there is no usable
+/// lattice order until subtraction and the independent embedding check finish.
+fn check_budget(opts: &SwOptions) -> Result<(), LatticeError> {
+    match crate::sw::limit_reached(opts) {
+        Some(limit) => Err(LatticeError::Sw(limit)),
+        None => Ok(()),
+    }
 }
 
 /// The per-cell effective Hamiltonian and the cluster expansions it was assembled from.
@@ -225,6 +231,7 @@ pub struct LatticeExpansion {
 }
 
 struct Host<'a> {
+    opts: &'a SwOptions,
     model: &'a FermiSwModel,
     lattice: SwLattice,
     nf: u32,
@@ -232,11 +239,12 @@ struct Host<'a> {
     ns: u32,
     h0: Op,
     perturbations: Vec<Op>,
+    higher: Vec<(Exponent, Op)>,
     bonds: BTreeSet<(Pos, Pos)>,
     /// The site sets of the terms of `H₀` over several sites.
     ties: Vec<Vec<Pos>>,
-    /// The site sets of the perturbation terms.
-    links: Vec<Vec<Pos>>,
+    /// Least total degree with which each perturbation support occurs.
+    links: BTreeMap<Vec<Pos>, u32>,
     /// The local part of each observable, as templates without their constants.
     probes: Vec<(SmolStr, Op)>,
     /// The words of the single-unit observables' templates.
@@ -248,7 +256,7 @@ struct Host<'a> {
 /// One cluster: its sites in canonical position and what its weight subtracts.
 struct Cluster {
     sites: Vec<Pos>,
-    /// The fewest perturbation terms that connect it, when the growth reached it.
+    /// Minimum total degree connecting this cluster, when growth reached it.
     steps: Option<u32>,
     subclusters: Vec<(Vec<Pos>, Shift)>,
     /// For a cluster that is not the representative of its orbit under the point group:
@@ -257,14 +265,31 @@ struct Cluster {
 }
 
 impl<'a> Host<'a> {
-    fn new(model: &'a FermiSwModel, lattice: SwLattice) -> Result<Self, String> {
+    fn new(
+        model: &'a FermiSwModel,
+        lattice: SwLattice,
+        opts: &'a SwOptions,
+    ) -> Result<Self, LatticeError> {
+        check_budget(opts)?;
+        if model
+            .higher
+            .iter()
+            .any(|(e, _)| e.len() != model.perturbations.len() || degree(e) < 2)
+        {
+            return Err(LatticeError::Model(
+                "a higher-order perturbation must have one exponent per parameter and total degree at least two".into(),
+            ));
+        }
         let sites = model.geometry.sites.max(1);
         let counts = [model.modes.len(), model.bose_modes.len(), model.spins.len()];
         if lattice.per_cell == 0 || counts.iter().any(|&n| !(n as u32).is_multiple_of(sites)) {
-            return Err("internal: the modes do not fill the sites of the host box evenly".into());
+            return Err(LatticeError::Model(
+                "internal: the modes do not fill the sites of the host box evenly".into(),
+            ));
         }
         let per_site = |n: usize| (n as u32) / sites;
         let mut host = Self {
+            opts,
             model,
             lattice,
             nf: per_site(model.modes.len()),
@@ -272,9 +297,10 @@ impl<'a> Host<'a> {
             ns: per_site(model.spins.len()),
             h0: Op::new(),
             perturbations: Vec::new(),
+            higher: Vec::new(),
             bonds: BTreeSet::new(),
             ties: Vec::new(),
-            links: Vec::new(),
+            links: BTreeMap::new(),
             probes: Vec::new(),
             probe_words: Vec::new(),
             multi_unit_probe_words: Vec::new(),
@@ -285,17 +311,33 @@ impl<'a> Host<'a> {
             .iter()
             .map(|(_, terms)| host.templates(terms, "the Hamiltonian"))
             .collect::<Result<_, _>>()?;
-        let supports = |ops: &[&Op], least: usize| -> Vec<Vec<Pos>> {
-            ops.iter()
-                .flat_map(|op| op.keys())
-                .map(|w| w.sites().into_iter().collect::<Vec<_>>())
-                .filter(|s| s.len() >= least)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        };
-        host.ties = supports(&[&host.h0], 2);
-        host.links = supports(&host.perturbations.iter().collect::<Vec<_>>(), 1);
+        host.higher = model
+            .higher
+            .iter()
+            .map(|(e, terms)| Ok((e.clone(), host.templates(terms, "the Hamiltonian")?)))
+            .collect::<Result<_, LatticeError>>()?;
+        host.ties = host
+            .h0
+            .keys()
+            .map(|w| w.sites().into_iter().collect::<Vec<_>>())
+            .filter(|s| s.len() >= 2)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (cost, op) in host
+            .perturbations
+            .iter()
+            .map(|op| (1, op))
+            .chain(host.higher.iter().map(|(e, op)| (degree(e), op)))
+        {
+            for word in op.keys() {
+                let support: Vec<_> = word.sites().into_iter().collect();
+                if !support.is_empty() {
+                    let best = host.links.entry(support).or_insert(cost);
+                    *best = (*best).min(cost);
+                }
+            }
+        }
         let mut single_unit_words = BTreeSet::new();
         let mut multi_unit_words = BTreeSet::new();
         for (name, terms) in &model.probes {
@@ -313,9 +355,9 @@ impl<'a> Host<'a> {
                     let closed = host.closed(sites)?;
                     let units = host.unit_count(&closed)?;
                     if units > MAX_UNITS {
-                        return Err(format!(
+                        return Err(LatticeError::Model(format!(
                             "the observable `{name}` spans {units} H₀ units (at most {MAX_UNITS})"
-                        ));
+                        )));
                     }
                     multi_unit_words.insert(word.clone());
                 }
@@ -373,15 +415,18 @@ impl<'a> Host<'a> {
     /// The terms of the box as templates on the infinite lattice, each with the corner
     /// of its bounding box at the origin. A translation-invariant operator has every
     /// template once per cell with one coefficient.
-    fn templates(&self, terms: &[FermiTerm], what: &str) -> Result<Op, String> {
+    fn templates(&self, terms: &[FermiTerm], what: &str) -> Result<Op, LatticeError> {
         let (lx, ly) = (self.lattice.dims.0 as i32, self.lattice.dims.1 as i32);
         let mut box_op = Op::new();
         let mut out = Op::new();
         let mut seen: BTreeMap<Word, usize> = BTreeMap::new();
-        for term in terms {
+        for (i, term) in terms.iter().enumerate() {
+            if i % 256 == 0 {
+                check_budget(self.opts)?;
+            }
             let word = self.word(term);
             let sites = word.sites();
-            let c = CRational::new(term.re.clone(), term.im.clone());
+            let c = term.coeff.clone();
             add_to(&mut box_op, word.clone(), &c);
             if sites.is_empty() {
                 let cells = Rational::from_i64(i64::from(lx) * i64::from(ly));
@@ -396,9 +441,9 @@ impl<'a> Host<'a> {
             let template = word.shifted((-y, -x));
             match out.get(&template) {
                 Some(known) if *known != c => {
-                    return Err(format!(
+                    return Err(LatticeError::Model(format!(
                         "{what} is not invariant under the translations of the lattice"
-                    ));
+                    )));
                 }
                 Some(_) => {}
                 None => {
@@ -412,15 +457,18 @@ impl<'a> Host<'a> {
             let wide = sites.iter().map(|p| p.1).max().unwrap_or(0);
             let tall = sites.iter().map(|p| p.0).max().unwrap_or(0);
             if count != ((lx - wide) * (ly - tall)) as usize {
-                return Err(format!(
+                return Err(LatticeError::Model(format!(
                     "{what} is not invariant under the translations of the lattice"
-                ));
+                )));
             }
         }
         let mut rebuilt = Op::new();
         for (template, c) in &out {
             for dy in 0..ly {
                 for dx in 0..lx {
+                    if (i64::from(dy) * i64::from(lx) + i64::from(dx)) % 256 == 0 {
+                        check_budget(self.opts)?;
+                    }
                     let (wrapped, negative) = template.shifted_wrapped((dy, dx), (ly, lx));
                     let coeff = if negative {
                         c.scale(&Rational::from_i64(-1))
@@ -434,9 +482,9 @@ impl<'a> Host<'a> {
         box_op.retain(|_, c| !c.is_zero());
         rebuilt.retain(|_, c| !c.is_zero());
         if rebuilt != box_op {
-            return Err(format!(
+            return Err(LatticeError::Model(format!(
                 "{what} contains terms that cannot be reconstructed from the {lx}×{ly} periodic box (not translation-invariant or spanning at least half the box)"
-            ));
+            )));
         }
         Ok(out)
     }
@@ -479,6 +527,7 @@ impl<'a> Host<'a> {
             let fixed = |op: &Op| anchored(&transformed(op, g, (0, 0))) == *op;
             fixed(&self.h0)
                 && self.perturbations.iter().all(fixed)
+                && self.higher.iter().all(|(_, op)| fixed(op))
                 && self.probe_words.iter().all(|word| {
                     let (image, _) = word.transformed(g);
                     let (y, x) = corner(&image.sites());
@@ -561,44 +610,65 @@ impl<'a> Host<'a> {
         out
     }
 
-    /// The translation classes of the clusters that at most `order` perturbation terms
-    /// connect, each with the fewest terms that do.
-    fn grow(&self, order: u32) -> Result<BTreeMap<Vec<Pos>, u32>, String> {
-        let mut steps: BTreeMap<Vec<Pos>, u32> = BTreeMap::new();
-        let mut frontier = Vec::new();
-        for s in 0..self.lattice.per_cell {
-            let (seed, _) = canonical(&self.unit((0, 0, s))?);
-            if steps.insert(seed.clone(), 0).is_none() {
-                frontier.push(seed);
+    /// Use the perturbative degree of each link as its cost. In a nested
+    /// expansion the same support can be reached via several different orders.
+    /// A probe fixes the origin, so only unanchored clusters are translated.
+    fn grow_from(
+        &self,
+        seeds: Vec<Vec<Pos>>,
+        order: u32,
+        anchored: bool,
+    ) -> Result<BTreeMap<Vec<Pos>, u32>, LatticeError> {
+        let mut steps = BTreeMap::new();
+        let mut frontier: BTreeSet<_> = seeds.into_iter().map(|seed| (0, seed)).collect();
+        while let Some((step, cluster)) = frontier.pop_first() {
+            check_budget(self.opts)?;
+            if steps.contains_key(&cluster) {
+                continue;
             }
-        }
-        for step in 1..=order {
-            let mut next = Vec::new();
-            for cluster in &frontier {
-                let sites: BTreeSet<Pos> = cluster.iter().copied().collect();
-                for link in &self.links {
-                    for a in link {
-                        for p in cluster.iter().filter(|p| p.2 == a.2) {
-                            let (dy, dx) = (p.0 - a.0, p.1 - a.1);
-                            let placed: Vec<Pos> =
-                                link.iter().map(|&(y, x, s)| (y + dy, x + dx, s)).collect();
-                            if placed.iter().all(|q| sites.contains(q)) {
-                                continue;
-                            }
-                            let mut grown = sites.clone();
-                            grown.extend(self.closed(placed)?);
-                            let (key, _) = canonical(&grown);
-                            if !steps.contains_key(&key) {
-                                steps.insert(key.clone(), step);
-                                next.push(key);
-                            }
+            steps.insert(cluster.clone(), step);
+            if step == order {
+                continue;
+            }
+            let sites: BTreeSet<Pos> = cluster.iter().copied().collect();
+            for (link, &cost) in &self.links {
+                if cost > order - step {
+                    continue;
+                }
+                for a in link {
+                    for p in cluster.iter().filter(|p| p.2 == a.2) {
+                        let (dy, dx) = (p.0 - a.0, p.1 - a.1);
+                        let placed: Vec<Pos> =
+                            link.iter().map(|&(y, x, s)| (y + dy, x + dx, s)).collect();
+                        if placed.iter().all(|q| sites.contains(q)) {
+                            continue;
+                        }
+                        let mut grown = sites.clone();
+                        grown.extend(self.closed(placed)?);
+                        if grown.len() > MAX_UNITS {
+                            check_unit_count(self.unit_count(&grown)?)?;
+                        }
+                        let key = if anchored {
+                            grown.into_iter().collect()
+                        } else {
+                            canonical(&grown).0
+                        };
+                        if !steps.contains_key(&key) {
+                            frontier.insert((step + cost, key));
                         }
                     }
                 }
             }
-            frontier = next;
         }
         Ok(steps)
+    }
+
+    fn grow(&self, order: u32) -> Result<BTreeMap<Vec<Pos>, u32>, LatticeError> {
+        let mut seeds = Vec::new();
+        for s in 0..self.lattice.per_cell {
+            seeds.push(canonical(&self.unit((0, 0, s))?).0);
+        }
+        self.grow_from(seeds, order, false)
     }
 
     /// Partition `sites` into connected components under `H₀` ties and perturbation links
@@ -614,7 +684,7 @@ impl<'a> Host<'a> {
             }
             i
         }
-        for group in self.ties.iter().chain(&self.links) {
+        for group in self.ties.iter().chain(self.links.keys()) {
             for shift in Self::placements(group, sites) {
                 let mut first = None;
                 for &(y, x, s) in group {
@@ -674,7 +744,7 @@ impl<'a> Host<'a> {
                     )
                 })
                 .collect();
-            let t = transformed_fermi(&gen_poly, &fermi_poly(&probe_terms), n_vars, order, opts);
+            let t = CRational::dress(&gen_poly, &fermi_poly(&probe_terms), n_vars, order, opts);
             if let Some(limit) = t.stopped {
                 return Err(LatticeError::Sw(limit));
             }
@@ -701,7 +771,7 @@ impl<'a> Host<'a> {
                     poly(&Self::terms_in(op, &fermion, &boson, &spin_at))?,
                 );
             }
-            let t = transformed_mixed(&gen_poly, &poly(&probe_terms)?, n_vars, order, opts);
+            let t = CRational::dress(&gen_poly, &poly(&probe_terms)?, n_vars, order, opts);
             if let Some(limit) = t.stopped {
                 return Err(LatticeError::Sw(limit));
             }
@@ -739,7 +809,7 @@ impl<'a> Host<'a> {
         for &p in sites {
             join(&mut self.unit(p)?.into_iter());
         }
-        for link in &self.links {
+        for link in self.links.keys() {
             for (dy, dx) in Self::placements(link, sites) {
                 join(&mut link.iter().map(|&(y, x, s)| (y + dy, x + dx, s)));
             }
@@ -749,21 +819,19 @@ impl<'a> Host<'a> {
     }
 
     /// The connected proper subclusters of `sites`, as translation class and position.
-    fn subclusters(&self, sites: &[Pos]) -> Result<Vec<(Vec<Pos>, Shift)>, String> {
+    fn subclusters(&self, sites: &[Pos]) -> Result<Vec<(Vec<Pos>, Shift)>, LatticeError> {
         let mut units: Vec<BTreeSet<Pos>> = Vec::new();
         for &p in sites {
             if !units.iter().any(|u| u.contains(&p)) {
                 units.push(self.unit(p)?);
             }
         }
-        if units.len() > MAX_UNITS {
-            return Err(format!(
-                "a cluster of {} units: the subclusters of more than {MAX_UNITS} are not enumerated",
-                units.len()
-            ));
-        }
+        check_unit_count(units.len())?;
         let mut out = Vec::new();
         for mask in 1..(1u32 << units.len()) - 1 {
+            if mask % 256 == 1 {
+                check_budget(self.opts)?;
+            }
             let part: BTreeSet<Pos> = units
                 .iter()
                 .enumerate()
@@ -806,8 +874,7 @@ impl<'a> Host<'a> {
         op.iter()
             .filter(|(_, c)| !c.is_zero())
             .map(|(w, c)| FermiTerm {
-                re: c.re.clone(),
-                im: c.im.clone(),
+                coeff: c.clone(),
                 create: w.create.iter().map(|&m| fermion(m)).collect(),
                 annihilate: w.annihilate.iter().map(|&m| fermion(m)).collect(),
                 bose: w
@@ -901,7 +968,15 @@ impl<'a> Host<'a> {
                         .map(move |(&k, &d)| (i * self.ns + k, d))
                 })
                 .collect(),
-            higher: Vec::new(),
+            kind: self.model.kind,
+            higher: self
+                .higher
+                .iter()
+                .filter_map(|(e, op)| {
+                    let terms = inside(op);
+                    (!terms.is_empty()).then(|| (e.clone(), terms))
+                })
+                .collect(),
             name: self.model.name.clone(),
             modes: names(&self.model.modes, self.nf),
             h0: inside(&self.h0),
@@ -1038,6 +1113,7 @@ impl<'a> Host<'a> {
                 spin_at: at(&spins),
                 planar: self.lattice.dims.1 > 1,
             }),
+            generator_poles: Vec::new(),
         }
     }
 
@@ -1060,7 +1136,7 @@ impl<'a> Host<'a> {
                     .map(|s| (at(s.spin, self.ns), s.shift, s.m2))
                     .collect(),
             };
-            add_to(&mut op, word, &CRational::new(t.re.clone(), t.im.clone()));
+            add_to(&mut op, word, &t.coeff.clone());
         }
         op
     }
@@ -1082,114 +1158,76 @@ struct Expanded {
 /// The expansion of a finite model in the parameters that have a term on it; the
 /// exponents are those of all the model's parameters.
 fn expand(model: &FermiSwModel, opts: &SwOptions) -> Result<Expanded, LatticeError> {
+    if is_fermionic(model) {
+        expand_in::<FermiWord>(model, opts)
+    } else {
+        expand_in::<MixedWord>(model, opts)
+    }
+}
+
+fn expand_in<W: ClusterWord>(
+    model: &FermiSwModel,
+    opts: &SwOptions,
+) -> Result<Expanded, LatticeError>
+where
+    CRational: Expand<W>,
+{
     let used: Vec<usize> = (0..model.perturbations.len())
-        .filter(|&j| !model.perturbations[j].1.is_empty())
+        .filter(|&j| {
+            !model.perturbations[j].1.is_empty()
+                || model.higher.iter().any(|(e, t)| !t.is_empty() && e[j] > 0)
+        })
         .collect();
     let n_vars = model.perturbations.len();
-    let widen = |e: &Exponent| {
-        let mut full = vec![0u8; n_vars];
-        for (&j, &k) in used.iter().zip(e) {
-            full[j] = k;
-        }
-        full
+    let widen = |series: SwTermSeries| -> SwTermSeries {
+        series
+            .into_iter()
+            .map(|(e, terms)| {
+                let mut full = vec![0u8; n_vars];
+                for (&j, k) in used.iter().zip(e) {
+                    full[j] = k;
+                }
+                (full, terms)
+            })
+            .collect()
     };
-    let spread = |transfers: Vec<Vec<Rational>>| {
-        let mut full = vec![Vec::new(); n_vars];
-        for (&j, t) in used.iter().zip(transfers) {
-            full[j] = t;
-        }
-        full
-    };
-    if model.bose_modes.is_empty() && model.spins.is_empty() {
-        let problem = SwProblem {
-            higher: Vec::new(),
-            h0: fermi_poly(&model.h0),
-            perturbations: used
-                .iter()
-                .map(|&j| {
-                    let (name, terms) = &model.perturbations[j];
-                    (name.clone(), fermi_poly(terms))
-                })
-                .collect(),
-        };
-        let r = schrieffer_wolff_fermi(&problem, opts).map_err(LatticeError::Sw)?;
-        let (mut order, mut stopped) = (r.order, r.stopped.clone());
-        let mut probes = Vec::new();
-        for (_, terms) in &model.probes {
-            let t = transformed_fermi(&r.generator, &fermi_poly(terms), used.len(), r.order, opts);
-            order = order.min(t.order);
-            stopped = stopped.or(t.stopped);
-            probes.push(
-                t.series
-                    .iter()
-                    .map(|(e, op)| (widen(e), fermi_terms(op)))
-                    .collect(),
-            );
-        }
-        return Ok(Expanded {
-            probes,
-            order,
-            terms: r
-                .h_eff
-                .iter()
-                .map(|(e, op)| (widen(e), fermi_terms(op)))
-                .collect(),
-            generator: r
-                .generator
-                .iter()
-                .map(|(e, op)| (widen(e), fermi_terms(op)))
-                .collect(),
-            transfers: spread(r.transfers),
-            peak_terms: r.peak_terms,
-            stopped,
-        });
-    }
-    let poly = |terms: &[FermiTerm]| {
-        mixed_poly_with_bose_caps(terms, &model.spins, &model.bose_max_occ).ok_or_else(|| {
-            LatticeError::Model(
-                "internal: a cluster model names a spin or a weight it does not declare".into(),
-            )
-        })
-    };
+    let whole: SwProblem<W> = sw_model::problem(model).map_err(LatticeError::Sw)?;
     let problem = SwProblem {
-        higher: Vec::new(),
-        h0: poly(&model.h0)?,
+        h0: whole.h0,
         perturbations: used
             .iter()
-            .map(|&j| {
-                let (name, terms) = &model.perturbations[j];
-                Ok((name.clone(), poly(terms)?))
-            })
-            .collect::<Result<_, LatticeError>>()?,
+            .map(|&j| whole.perturbations[j].clone())
+            .collect(),
+        higher: whole
+            .higher
+            .into_iter()
+            .map(|(e, op)| (used.iter().map(|&j| e[j]).collect(), op))
+            .collect(),
     };
-    let r = schrieffer_wolff_mixed(&problem, opts).map_err(LatticeError::Sw)?;
+    let r = CRational::expand(model.kind, &problem, opts).map_err(LatticeError::Sw)?;
     let (mut order, mut stopped) = (r.order, r.stopped.clone());
     let mut probes = Vec::new();
-    for (_, terms) in &model.probes {
-        let t = transformed_mixed(&r.generator, &poly(terms)?, used.len(), r.order, opts);
+    for (name, terms) in &model.probes {
+        let observable = W::read(model, terms).ok_or_else(|| {
+            LatticeError::Model(format!(
+                "`{name}` names a spin its cluster does not declare"
+            ))
+        })?;
+        let t = CRational::dress(&r.generator, &observable, used.len(), r.order, opts);
         order = order.min(t.order);
         stopped = stopped.or(t.stopped);
-        probes.push(
-            t.series
-                .iter()
-                .map(|(e, op)| (widen(e), model.physical_terms(op)))
-                .collect(),
-        );
+        probes.push(widen(sw_model::write_series(model, &t.series)));
+    }
+    let mut transfers = vec![Vec::new(); n_vars];
+    for (&j, own) in used.iter().zip(&r.transfers) {
+        transfers[j] = own.iter().map(|m| m.re.clone()).collect();
     }
     Ok(Expanded {
         probes,
         order,
-        terms: r
-            .h_eff
-            .iter()
-            .map(|(e, op)| (widen(e), model.physical_terms(op)))
-            .collect(),
-        generator: r
-            .generator
-            .iter()
-            .map(|(e, op)| (widen(e), model.physical_terms(op)))
-            .collect(),
-        transfers: spread(r.transfers),
+        terms: widen(sw_model::write_series(model, &r.h_eff)),
+        generator: widen(sw_model::write_series(model, &r.generator)),
+        transfers,
         peak_terms: r.peak_terms,
         stopped,
     })
@@ -1201,12 +1239,16 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], job: impl Fn(&T) -> R + Sync) -> V
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(items.len().max(1));
+    if workers == 1 {
+        return items.iter().map(job).collect();
+    }
     let next = AtomicUsize::new(0);
     let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
     let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
+                    let _worker = crate::sw::ClusterWorkerGuard::enter();
                     let mut done = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1238,14 +1280,23 @@ fn check_by_embeddings(
     reached: u32,
     per_cell: &Series,
 ) -> Result<(), LatticeError> {
-    let mut incident: BTreeMap<u32, BTreeSet<Vec<Pos>>> = BTreeMap::new();
-    for word in host.perturbations.iter().flat_map(|op| op.keys()) {
-        let support = host.closed(word.sites()).map_err(LatticeError::Model)?;
-        for &(y, x, s) in &support {
-            incident
-                .entry(s)
-                .or_default()
-                .insert(moved(&support, (-y, -x)).into_iter().collect());
+    // Independent enumeration: start from the original monomials, close
+    // each one over H₀ units and place it at every incident site.
+    let mut incident: BTreeMap<u32, BTreeSet<(u32, Vec<Pos>)>> = BTreeMap::new();
+    for (cost, op) in host
+        .perturbations
+        .iter()
+        .map(|op| (1, op))
+        .chain(host.higher.iter().map(|(e, op)| (degree(e), op)))
+    {
+        for word in op.keys() {
+            let support = host.closed(word.sites()).map_err(LatticeError::Model)?;
+            for &(y, x, s) in &support {
+                incident
+                    .entry(s)
+                    .or_default()
+                    .insert((cost, moved(&support, (-y, -x)).into_iter().collect()));
+            }
         }
     }
     let mut animals = BTreeMap::new();
@@ -1253,9 +1304,14 @@ fn check_by_embeddings(
     for s in 0..host.lattice.per_cell {
         queue.push_back((host.unit((0, 0, s)).map_err(LatticeError::Model)?, 0));
     }
+    let mut visited = 0usize;
     while let Some((sites, n)) = queue.pop_front() {
+        if visited.is_multiple_of(256) {
+            check_budget(host.opts)?;
+        }
+        visited += 1;
         let key = canonical(&sites).0;
-        if animals.contains_key(&key) {
+        if animals.get(&key).is_some_and(|&prior| prior <= n) {
             continue;
         }
         animals.insert(key, n);
@@ -1263,11 +1319,14 @@ fn check_by_embeddings(
             continue;
         }
         for &(y, x, s) in &sites {
-            for patch in incident.get(&s).into_iter().flatten() {
+            for (cost, patch) in incident.get(&s).into_iter().flatten() {
+                if *cost > reached - n {
+                    continue;
+                }
                 let mut union = sites.clone();
                 union.extend(patch.iter().map(|&(dy, dx, t)| (y + dy, x + dx, t)));
                 if union.len() > sites.len() {
-                    queue.push_back((union, n + 1));
+                    queue.push_back((union, n + cost));
                 }
             }
         }
@@ -1293,6 +1352,7 @@ fn check_by_embeddings(
         .map(|(i, c)| (&c.sites, i))
         .collect();
     for (i, cluster) in clusters.iter().enumerate().rev() {
+        check_budget(host.opts)?;
         let count = multiplicities[i];
         if count == 0 {
             continue;
@@ -1303,6 +1363,9 @@ fn check_by_embeddings(
             .enumerate()
             .take_while(|(_, s)| s.sites.len() < cluster.sites.len())
         {
+            if j % 256 == 0 {
+                check_budget(host.opts)?;
+            }
             let copies = Host::placements(&sub.sites, &sites).len() as i64;
             multiplicities[j] -= count * copies;
         }
@@ -1346,9 +1409,19 @@ fn check_by_embeddings(
     Ok(())
 }
 
-fn plan_clusters(host: &Host<'_>, order: u32) -> Result<Vec<Cluster>, String> {
+fn check_unit_count(count: usize) -> Result<(), LatticeError> {
+    if count > MAX_UNITS {
+        return Err(LatticeError::Model(format!(
+            "a cluster of {count} units: the subclusters of more than {MAX_UNITS} are not enumerated"
+        )));
+    }
+    Ok(())
+}
+
+fn plan_clusters(host: &Host<'_>, order: u32) -> Result<Vec<Cluster>, LatticeError> {
     let grown = host.grow(order)?;
 
+    check_budget(host.opts)?;
     let group = host.point_group();
 
     // Close the set under connected subclusters and orbit representatives. Smaller
@@ -1360,6 +1433,7 @@ fn plan_clusters(host: &Host<'_>, order: u32) -> Result<Vec<Cluster>, String> {
         if !known.insert(sites.clone()) {
             continue;
         }
+        check_budget(host.opts)?;
         let (least, g, shift) = host.representative(&sites, &group);
         let image_of = (least != sites).then_some((least, g, shift));
         let subclusters = match &image_of {
@@ -1383,22 +1457,56 @@ fn plan_clusters(host: &Host<'_>, order: u32) -> Result<Vec<Cluster>, String> {
     Ok(clusters.into_values().collect())
 }
 
+/// The zeroth-order term lives on the original host, whose mode indices do
+/// not generally coincide with those of the per-cell corrections.
+pub fn unperturbed_per_cell(
+    model: &FermiSwModel,
+    lattice: SwLattice,
+) -> Result<EffectiveHamiltonian, String> {
+    let opts = SwOptions::default();
+    let mut host = Host::new(model, lattice, &opts).map_err(|error| match error {
+        LatticeError::Model(reason) => reason,
+        LatticeError::Sw(limit) => limit.to_string(),
+        _ => unreachable!("embedding checks run only after planning"),
+    })?;
+    let series = Series::from([(
+        vec![0; model.perturbations.len()],
+        std::mem::take(&mut host.h0),
+    )]);
+    Ok(host.per_cell(model.name.clone(), &series, 0, &[]))
+}
+
 pub fn representative_model(
     model: &FermiSwModel,
     lattice: SwLattice,
     index: Option<usize>,
 ) -> Result<FermiSwModel, String> {
-    let host = Host::new(model, lattice)?;
-    let mut reps = plan_clusters(&host, model.order)?
+    let explain = |error| match error {
+        LatticeError::Model(reason) => reason,
+        LatticeError::Sw(limit) => limit.to_string(),
+        _ => unreachable!("embedding checks run only after planning"),
+    };
+    let opts = SwOptions::default();
+    let host = Host::new(model, lattice, &opts).map_err(explain)?;
+    let mut reps = plan_clusters(&host, model.order)
+        .map_err(explain)?
         .into_iter()
         .filter(|c| c.image_of.is_none())
         .map(|c| host.restricted(&c.sites))
-        .filter(|m| m.perturbations.iter().any(|(_, terms)| !terms.is_empty()));
+        .filter(has_perturbation);
     match index {
         Some(i) => reps.nth(i),
         None => reps.next_back(),
     }
     .ok_or_else(|| "no such finite SW cluster representative".into())
+}
+
+fn has_perturbation(model: &FermiSwModel) -> bool {
+    !model.higher.is_empty()
+        || model
+            .perturbations
+            .iter()
+            .any(|(_, terms)| !terms.is_empty())
 }
 
 /// Dress observable words whose support spans multiple `H₀` units (bond operators).
@@ -1420,6 +1528,7 @@ fn dress_multi_unit_words(
     }
     let mut gen_cache: BTreeMap<Vec<Pos>, Series> = BTreeMap::new();
     for (cluster, result) in clusters.iter().zip(results) {
+        check_budget(opts)?;
         let generator = if let Some((least, g, shift)) = &cluster.image_of {
             gen_cache
                 .get(least)
@@ -1441,56 +1550,11 @@ fn dress_multi_unit_words(
         gen_cache.insert(cluster.sites.clone(), generator);
     }
 
-    let check_deadline = || -> Result<(), LatticeError> {
-        if opts
-            .deadline
-            .is_some_and(|d| std::time::Instant::now() >= d)
-        {
-            return Err(LatticeError::Sw(SwError::Deadline));
-        }
-        Ok(())
-    };
-
     for word in &host.multi_unit_probe_words {
-        check_deadline()?;
+        check_budget(opts)?;
         let seed = host.closed(word.sites()).map_err(LatticeError::Model)?;
         let seed_vec: Vec<Pos> = seed.iter().copied().collect();
-        let mut steps_map: BTreeMap<Vec<Pos>, u32> = BTreeMap::from([(seed_vec.clone(), 0)]);
-        let mut frontier = vec![seed_vec];
-        for step in 1..=reached {
-            check_deadline()?;
-            let mut next = Vec::new();
-            for cluster_sites in &frontier {
-                check_deadline()?;
-                let set: BTreeSet<Pos> = cluster_sites.iter().copied().collect();
-                for link in &host.links {
-                    for a in link {
-                        for p in cluster_sites.iter().filter(|p| p.2 == a.2) {
-                            let (dy, dx) = (p.0 - a.0, p.1 - a.1);
-                            let placed: Vec<Pos> =
-                                link.iter().map(|&(y, x, s)| (y + dy, x + dx, s)).collect();
-                            if placed.iter().all(|q| set.contains(q)) {
-                                continue;
-                            }
-                            let mut grown = set.clone();
-                            grown.extend(host.closed(placed).map_err(LatticeError::Model)?);
-                            let units = host.unit_count(&grown).map_err(LatticeError::Model)?;
-                            if units > MAX_UNITS {
-                                return Err(LatticeError::Model(format!(
-                                    "a bond-observable cluster grew to {units} H₀ units (at most {MAX_UNITS})"
-                                )));
-                            }
-                            let key: Vec<Pos> = grown.into_iter().collect();
-                            if !steps_map.contains_key(&key) {
-                                steps_map.insert(key.clone(), step);
-                                next.push(key);
-                            }
-                        }
-                    }
-                }
-            }
-            frontier = next;
-        }
+        let steps_map = host.grow_from(vec![seed_vec], reached, true)?;
 
         // Close under all proper anchored subclusters containing `seed`.
         let is_anchored = |sites: &BTreeSet<Pos>| -> bool {
@@ -1501,7 +1565,7 @@ fn dress_multi_unit_words(
         let mut all_clusters: BTreeSet<Vec<Pos>> = steps_map.keys().cloned().collect();
         let mut queue: Vec<Vec<Pos>> = steps_map.keys().cloned().collect();
         while let Some(c_sites) = queue.pop() {
-            check_deadline()?;
+            check_budget(opts)?;
             let mut extra_units: Vec<BTreeSet<Pos>> = Vec::new();
             let mut covered = seed.clone();
             for &p in &c_sites {
@@ -1521,7 +1585,7 @@ fn dress_multi_unit_words(
             let total_masks = 1usize << extra_units.len();
             for mask in 0..(total_masks - 1) {
                 if mask % 256 == 0 {
-                    check_deadline()?;
+                    check_budget(opts)?;
                 }
                 let mut sub = seed.clone();
                 for (bit, unit) in extra_units.iter().enumerate() {
@@ -1543,7 +1607,7 @@ fn dress_multi_unit_words(
 
         let mut anchored_weights: BTreeMap<Vec<Pos>, Series> = BTreeMap::new();
         for c_sites in &ordered {
-            check_deadline()?;
+            check_budget(opts)?;
             let c_set: BTreeSet<Pos> = c_sites.iter().copied().collect();
             let mut gen_c = Series::new();
             for comp in host.components(&c_set) {
@@ -1552,7 +1616,7 @@ fn dress_multi_unit_words(
                 if !gen_cache.contains_key(&canon_comp) {
                     let mut m = host.restricted(&canon_comp);
                     m.probes.clear();
-                    let generator = if m.perturbations.iter().all(|(_, t)| t.is_empty()) {
+                    let generator = if !has_perturbation(&m) {
                         Series::new()
                     } else {
                         let comp_opts = SwOptions {
@@ -1586,7 +1650,10 @@ fn dress_multi_unit_words(
             gen_c.retain(|_, op| !op.is_empty());
 
             let mut weight = host.transform_word(c_sites, &gen_c, word, reached, opts)?;
-            for (sub, sub_weight) in &anchored_weights {
+            for (i, (sub, sub_weight)) in anchored_weights.iter().enumerate() {
+                if i % 256 == 0 {
+                    check_budget(opts)?;
+                }
                 if sub.len() < c_sites.len() && sub.iter().all(|p| c_set.contains(p)) {
                     for (e, op) in sub_weight {
                         let target = weight.entry(e.clone()).or_default();
@@ -1604,7 +1671,7 @@ fn dress_multi_unit_words(
                 && let Some(e) = weight.keys().find(|e| degree(e) < steps)
             {
                 return Err(LatticeError::Model(format!(
-                    "internal: a bond observable on a cluster that {steps} perturbation terms connect has a weight of order {}; the generator is not additive over disconnected clusters",
+                    "internal: a bond observable on a cluster first connected at degree {steps} has a weight of order {}; the generator is not additive over disconnected clusters",
                     degree(e)
                 )));
             }
@@ -1631,15 +1698,29 @@ pub fn expand_lattice(
     lattice: SwLattice,
     opts: &SwOptions,
 ) -> Result<LatticeExpansion, LatticeError> {
-    let host = Host::new(model, lattice).map_err(LatticeError::Model)?;
-    let clusters = plan_clusters(&host, opts.order).map_err(LatticeError::Model)?;
-    let models: Vec<Option<FermiSwModel>> = clusters
-        .iter()
-        .map(|c| c.image_of.is_none().then(|| host.restricted(&c.sites)))
-        .collect();
+    if model.kind == weyl_sir::SwExpansionKind::Pcut
+        && (!model.probes.is_empty() || !model.dressed_probes.is_empty())
+    {
+        return Err(LatticeError::Model(
+            "the pCUT operator expansion does not provide a generator to dress observables".into(),
+        ));
+    }
+    if !model.dressed_probes.is_empty() {
+        return Err(LatticeError::Model(
+            "explicit dressing of observable series is unsupported on a lattice".into(),
+        ));
+    }
+    let host = Host::new(model, lattice, opts)?;
+    let clusters = plan_clusters(&host, opts.order)?;
+    let mut models = Vec::with_capacity(clusters.len());
+    for c in &clusters {
+        check_budget(opts)?;
+        models.push(c.image_of.is_none().then(|| host.restricted(&c.sites)));
+    }
     let expanded = in_parallel(&models, |m| {
         let Some(m) = m else { return Ok(None) };
-        if m.perturbations.iter().all(|(_, terms)| terms.is_empty()) {
+        check_budget(opts)?;
+        if !has_perturbation(m) {
             return Ok(None);
         }
         expand(m, opts).map(Some)
@@ -1668,6 +1749,7 @@ pub fn expand_lattice(
     let mut probe_weights: BTreeMap<&[Pos], BTreeMap<Word, Series>> = BTreeMap::new();
     let mut dressed: Vec<Series> = vec![Series::new(); host.probes.len()];
     for (cluster, result) in clusters.iter().zip(&results) {
+        check_budget(opts)?;
         let mut carried: BTreeMap<Word, Series> = BTreeMap::new();
         if let Some((least, g, shift)) = &cluster.image_of {
             for (word, series) in &probe_weights[least.as_slice()] {
@@ -1721,7 +1803,7 @@ pub fn expand_lattice(
                     && let Some(e) = weight.keys().find(|e| degree(e) < steps)
                 {
                     return Err(LatticeError::Model(format!(
-                        "internal: an observable on a cluster that {steps} perturbation terms connect has a weight of order {}; the generator is not additive over disconnected clusters",
+                        "internal: an observable on a cluster first connected at degree {steps} has a weight of order {}; the generator is not additive over disconnected clusters",
                         degree(e)
                     )));
                 }
@@ -1775,7 +1857,7 @@ pub fn expand_lattice(
             && let Some(e) = weight.keys().find(|e| degree(e) < steps)
         {
             return Err(LatticeError::Model(format!(
-                "internal: the weight of a cluster that {steps} perturbation terms connect has a term of order {}; the expansion is not additive over disconnected clusters",
+                "internal: the weight of a cluster first connected at degree {steps} has a term of order {}; the expansion is not additive over disconnected clusters",
                 degree(e)
             )));
         }
@@ -1801,6 +1883,13 @@ pub fn expand_lattice(
             add_to(per_cell.entry(e).or_default(), Word::default(), c);
         }
     }
+    for (e, op) in &host.higher {
+        if let Some(c) = op.get(&Word::default())
+            && degree(e) <= reached
+        {
+            add_to(per_cell.entry(e.clone()).or_default(), Word::default(), c);
+        }
+    }
     for op in per_cell.values_mut() {
         op.retain(|_, c| !c.is_zero());
     }
@@ -1823,16 +1912,17 @@ pub fn expand_lattice(
         .iter()
         .zip(&mut dressed)
         .map(|((name, _), series)| {
+            check_budget(opts)?;
             for op in series.values_mut() {
                 op.retain(|_, c| !c.is_zero());
             }
             series.retain(|_, op| !op.is_empty());
-            (
+            Ok((
                 name.clone(),
                 host.per_cell(name.clone(), series, reached, &transfers),
-            )
+            ))
         })
-        .collect();
+        .collect::<Result<_, LatticeError>>()?;
 
     let position: BTreeMap<&[Pos], usize> = clusters
         .iter()
@@ -1843,17 +1933,18 @@ pub fn expand_lattice(
         clusters
             .iter()
             .map(|c| {
+                check_budget(opts)?;
                 if let Some((least, g, (dy, dx))) = &c.image_of {
-                    return serde_json::json!({
+                    return Ok(serde_json::json!({
                         "sites": c.sites.iter().map(|&(y, x, s)| (x, y, s)).collect::<Vec<_>>(),
                         "connecting_terms": c.steps,
                         "image_of": position[least.as_slice()],
                         "map": [g.linear[0][0],g.linear[0][1],g.linear[1][0],g.linear[1][1]],
                         "site_images": g.images.iter().map(|&([x,y,_],s)|(x,y,s)).collect::<Vec<_>>(),
                         "shift": (dx, dy),
-                    });
+                    }));
                 }
-                serde_json::json!({
+                Ok(serde_json::json!({
                     "sites": c.sites.iter().map(|&(y, x, s)| (x, y, s)).collect::<Vec<_>>(),
                     "connecting_terms": c.steps,
                     "subtract": c
@@ -1864,15 +1955,16 @@ pub fn expand_lattice(
                             "shift": (dx, dy),
                         }))
                         .collect::<Vec<_>>(),
-                })
+                }))
             })
-            .collect(),
+            .collect::<Result<_, LatticeError>>()?,
     );
     let finite = models
         .into_iter()
         .zip(results)
-        .filter_map(|(m, r)| {
-            let (m, r) = (m?, r?);
+        .filter_map(|(m, r)| m.zip(r))
+        .map(|(m, r)| {
+            check_budget(opts)?;
             let effective = EffectiveHamiltonian {
                 name: m.name.clone(),
                 vars: vars.clone(),
@@ -1892,11 +1984,12 @@ pub fn expand_lattice(
                     .collect(),
                 reduced: None,
                 dressed: BTreeMap::new(),
+                generator_poles: Vec::new(),
                 cell: None,
             };
-            Some((m, effective))
+            Ok((m, effective))
         })
-        .collect();
+        .collect::<Result<_, LatticeError>>()?;
     let h0_in_cell = host.h0.keys().all(|w| {
         let sites = w.sites();
         sites
@@ -1908,8 +2001,7 @@ pub fn expand_lattice(
         let mut cell = host.restricted(&sites);
         if let Some(c) = host.h0.get(&Word::default()) {
             cell.h0.push(FermiTerm {
-                re: c.re.clone(),
-                im: c.im.clone(),
+                coeff: c.clone(),
                 create: Vec::new(),
                 annihilate: Vec::new(),
                 bose: Vec::new(),
@@ -1918,6 +2010,7 @@ pub fn expand_lattice(
         }
         cell
     });
+    check_budget(opts)?;
     Ok(LatticeExpansion {
         effective,
         clusters: finite,
@@ -1933,15 +2026,13 @@ pub fn expand_lattice(
 mod tests {
     use super::*;
 
-    #[test]
-    fn half_box_spanning_interaction_is_rejected_not_dropped() {
+    fn chain(distance: u32) -> (FermiSwModel, SwLattice) {
         let lattice = SwLattice {
             dims: (4, 1),
             per_cell: 1,
         };
-        let nnn = |a: u32, b: u32| FermiTerm {
-            re: Rational::from_i64(1),
-            im: Rational::from_i64(0),
+        let hop = |a: u32, b: u32| FermiTerm {
+            coeff: weyl_canonical::CRational::new(Rational::from_i64(1), Rational::from_i64(0)),
             create: vec![a],
             annihilate: vec![b],
             bose: Vec::new(),
@@ -1949,12 +2040,13 @@ mod tests {
         };
         let model = FermiSwModel {
             physical: BTreeMap::new(),
+            kind: weyl_sir::SwExpansionKind::SchriefferWolff,
             name: SmolStr::new("nnn_chain"),
             modes: (0..4).map(|i| SmolStr::new(format!("c_{i}"))).collect(),
             h0: Vec::new(),
             perturbations: vec![(
                 SmolStr::new("t"),
-                vec![nnn(0, 2), nnn(1, 3), nnn(2, 0), nnn(3, 1)],
+                (0..4).map(|a| hop(a, (a + distance) % 4)).collect(),
             )],
             higher: Vec::new(),
             order: 2,
@@ -1975,7 +2067,211 @@ mod tests {
             probes: Vec::new(),
             dressed_probes: Vec::new(),
         };
-        let err = Host::new(&model, lattice).err().unwrap();
+        (model, lattice)
+    }
+
+    #[test]
+    fn growth_counts_the_total_degree_of_a_link_in_both_directions() {
+        let (mut model, lattice) = chain(1);
+        let hops = std::mem::take(&mut model.perturbations[0].1);
+        model.perturbations.push(("u".into(), Vec::new()));
+        // Keep the cheapest monomial on the same support regardless of input order.
+        model.higher = vec![(vec![1, 2], hops.clone()), (vec![1, 1], hops)];
+        let opts = SwOptions::default();
+        let host = Host::new(&model, lattice, &opts).unwrap();
+        let grown = host.grow(5).unwrap();
+        assert_eq!(grown.len(), 3);
+        for (sites, degree) in grown {
+            assert_eq!(degree as usize, 2 * (sites.len() - 1));
+        }
+        let probe = vec![(0, 0, 0), (0, 1, 0)];
+        let anchored = host.grow_from(vec![probe.clone()], 3, true).unwrap();
+        assert_eq!(anchored.len(), 3);
+        assert_eq!(anchored[&probe], 0);
+        assert_eq!(anchored[&vec![(0, -1, 0), (0, 0, 0), (0, 1, 0)]], 2);
+        assert_eq!(anchored[&vec![(0, 0, 0), (0, 1, 0), (0, 2, 0)]], 2);
+    }
+
+    #[test]
+    fn uncached_bond_dressing_uses_purely_quadratic_perturbations() {
+        // Two orbitals per site, split by one unit and mixed at order t².
+        // Dressing a hopping in the upper orbital mixes in the lower orbital
+        // at either end of the bond.
+        let (mut model, lattice) = chain(1);
+        model.modes = (0..8).map(|i| SmolStr::new(format!("c_{i}"))).collect();
+        model.geometry.fermion_site = (0..8).map(|i| i / 2).collect();
+        let template = model.perturbations[0].1[0].clone();
+        let hop = |a, b| FermiTerm {
+            create: vec![a],
+            annihilate: vec![b],
+            ..template.clone()
+        };
+        model.h0 = (0..4).map(|i| hop(2 * i, 2 * i)).collect();
+        model.perturbations[0].1.clear();
+        model.higher.push((
+            vec![2],
+            (0..4)
+                .flat_map(|i| [hop(2 * i, 2 * i + 1), hop(2 * i + 1, 2 * i)])
+                .collect(),
+        ));
+        model.probes.push((
+            "A".into(),
+            (0..4).map(|i| hop(2 * i, (2 * i + 2) % 8)).collect(),
+        ));
+        let opts = SwOptions::default();
+        let host = Host::new(&model, lattice, &opts).unwrap();
+        let mut dressed = [Series::new()];
+        dress_multi_unit_words(&host, &[], &[], 2, &opts, &mut dressed).unwrap();
+        let correction = &dressed[0][&vec![2]];
+        assert_eq!(correction.len(), 2);
+        assert!(correction.values().all(|c| *c == -CRational::one()));
+    }
+
+    #[test]
+    fn lattice_rejects_invalid_higher_exponents_and_explicit_dressing() {
+        let (mut model, lattice) = chain(1);
+        for e in [vec![], vec![0], vec![1], vec![1, 1]] {
+            model.higher = vec![(e, model.perturbations[0].1.clone())];
+            assert!(
+                matches!(expand_lattice(&model, lattice, &SwOptions::default()),
+                Err(LatticeError::Model(message)) if message.contains("higher-order"))
+            );
+        }
+        model.higher.clear();
+        model.dressed_probes.push((
+            "A".into(),
+            vec![(vec![0], model.perturbations[0].1.clone())],
+        ));
+        assert!(
+            matches!(expand_lattice(&model, lattice, &SwOptions::default()),
+            Err(LatticeError::Model(message)) if message.contains("dressing"))
+        );
+    }
+
+    #[test]
+    fn lattice_pcut_keeps_the_powers_of_a_higher_only_hopping() {
+        let (mut model, lattice) = chain(1);
+        model.kind = weyl_sir::SwExpansionKind::Pcut;
+        let mut hops = std::mem::take(&mut model.perturbations[0].1);
+        model.h0 = hops
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                t.annihilate = t.create.clone();
+                t
+            })
+            .collect();
+        let reverse: Vec<_> = hops
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                std::mem::swap(&mut t.create, &mut t.annihilate);
+                t
+            })
+            .collect();
+        hops.extend(reverse);
+        model.perturbations.push(("u".into(), Vec::new()));
+        model.higher.push((vec![0, 2], hops));
+        let out = expand_lattice(&model, lattice, &SwOptions::default()).unwrap();
+        assert_eq!(out.effective.terms.len(), 1);
+        assert_eq!(out.effective.terms[0].0, vec![0, 2]);
+        assert_eq!(out.effective.terms[0].1.len(), 2);
+    }
+
+    #[test]
+    fn lattice_pcut_does_not_return_a_bare_probe_as_dressed() {
+        let (mut model, lattice) = chain(1);
+        model.kind = weyl_sir::SwExpansionKind::Pcut;
+        model
+            .probes
+            .push(("A".into(), model.perturbations[0].1.clone()));
+        assert!(
+            matches!(expand_lattice(&model, lattice, &SwOptions::default()),
+            Err(LatticeError::Model(message)) if message.contains("generator"))
+        );
+    }
+
+    #[test]
+    fn expired_deadline_stops_before_host_reconstruction() {
+        let (model, lattice) = chain(2);
+        let opts = SwOptions {
+            deadline: Some(std::time::Instant::now()),
+            ..SwOptions::default()
+        };
+        assert!(matches!(
+            expand_lattice(&model, lattice, &opts),
+            Err(LatticeError::Sw(SwError::Deadline))
+        ));
+    }
+
+    #[test]
+    fn cluster_planning_and_verification_poll_the_gauge() {
+        let (model, lattice) = chain(1);
+        let remaining = std::sync::Arc::new(AtomicUsize::new(usize::MAX));
+        let gauge = remaining.clone();
+        let opts = SwOptions {
+            gauge: Some(crate::sw::Gauge(std::sync::Arc::new(move || {
+                (gauge.fetch_sub(1, Ordering::Relaxed) == 0).then_some("CPU")
+            }))),
+            ..SwOptions::default()
+        };
+        let host = Host::new(&model, lattice, &opts).unwrap();
+        remaining.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            host.grow(2),
+            Err(LatticeError::Sw(SwError::Exhausted("CPU")))
+        ));
+        let sites: Vec<_> = (0..10).map(|x| (0, x, 0)).collect();
+        remaining.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            host.subclusters(&sites),
+            Err(LatticeError::Sw(SwError::Exhausted("CPU")))
+        ));
+        remaining.store(0, Ordering::Relaxed);
+        assert!(matches!(
+            check_by_embeddings(&host, &[], &[], 0, &Series::new()),
+            Err(LatticeError::Sw(SwError::Exhausted("CPU")))
+        ));
+    }
+
+    #[test]
+    fn growth_rejects_oversized_clusters_before_subset_enumeration() {
+        let (model, lattice) = chain(1);
+        let opts = SwOptions::default();
+        let host = Host::new(&model, lattice, &opts).unwrap();
+        assert!(matches!(
+            host.grow(MAX_UNITS as u32),
+            Err(LatticeError::Model(message)) if message.contains("subclusters")
+        ));
+    }
+
+    #[test]
+    fn half_box_spanning_interaction_is_rejected_not_dropped() {
+        let (model, lattice) = chain(2);
+        let Err(LatticeError::Model(err)) = Host::new(&model, lattice, &SwOptions::default())
+        else {
+            panic!("expected a reconstruction error")
+        };
         assert!(err.contains("cannot be reconstructed"), "{err}");
+    }
+
+    #[test]
+    fn in_parallel_suppresses_nested_commutator_parallelism() {
+        assert!(!crate::sw::CLUSTER_WORKER.get());
+        let expected_worker_flag = std::thread::available_parallelism().map_or(1, |n| n.get()) > 1;
+        let results = in_parallel(&[1u32, 2, 3, 4], |_| {
+            (
+                crate::sw::CLUSTER_WORKER.get(),
+                crate::sw::commutator_workers(256, 256),
+            )
+        });
+        assert_eq!(results.len(), 4);
+        for (inside_worker, comm_workers) in results {
+            assert_eq!(inside_worker, expected_worker_flag);
+            if expected_worker_flag {
+                assert_eq!(comm_workers, 1);
+            }
+        }
+        assert!(!crate::sw::CLUSTER_WORKER.get());
     }
 }

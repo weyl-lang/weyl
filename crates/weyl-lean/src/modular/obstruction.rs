@@ -134,10 +134,13 @@ fn gram_defect(rows: &[super::ModularRow], v: &[u32]) -> Option<GramDefect> {
     negative_direction(v.len(), &residual).map(GramDefect::Direction)
 }
 
+/// Exclusions from the realized simple objects of a non-pointed twisted double,
+/// presented by monomial charges or (`matrices`) by matrices.
 pub(super) fn monomial(
     category: &ModularCategory,
     claims: &[&ModularClaim],
     rows: &[super::ModularRow],
+    matrices: bool,
     source: &mut String,
     names: &mut Vec<String>,
     facts: &mut Vec<(usize, Fact)>,
@@ -153,9 +156,18 @@ pub(super) fn monomial(
         let proof = if v.first() != Some(&1) {
             format!("realized.not_occurs_of_vacuum unitChannels candidate{i} (by decide +kernel)")
         } else if let Some(j) = category.nonboson(v) {
-            format!(
-                "realized.not_occurs_of_phase candidate{i} {j} (by decide +kernel) valid primitive relation pos (by decide +kernel)"
-            )
+            if matrices {
+                let k = (1..category.n)
+                    .find(|&k| weyl_num::Cyclotomic::root(category.n, k.into()) == category.t[j])
+                    .ok_or("spin is not a root of unity in the specified field")?;
+                format!(
+                    "realized.not_occurs_of_phase candidate{i} {j} (by decide +kernel) primitive relation pos {k} (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+                )
+            } else {
+                format!(
+                    "realized.not_occurs_of_phase candidate{i} {j} (by decide +kernel) valid primitive relation pos (by decide +kernel)"
+                )
+            }
         } else if d != category.total_dim {
             format!(
                 "realized.not_occurs_of_dimension unitChannels candidate{i} (by decide +kernel)"
@@ -167,7 +179,14 @@ pub(super) fn monomial(
             continue;
         };
         if first {
-            source.insert_str(0, "import WeylLib.TwistedMonomialObstruction\n");
+            source.insert_str(
+                0,
+                if matrices {
+                    "import WeylLib.TwistedMatrixObstruction\n"
+                } else {
+                    "import WeylLib.TwistedMonomialObstruction\n"
+                },
+            );
             source.push_str(
                 "theorem unitChannels : ∀ j : I, fusion 0 j j = 1 := by decide +kernel\n",
             );

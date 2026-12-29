@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 weyl-syntax = { path = "../weyl-syntax" }
-num-integer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 weyl-core = { path = "../weyl-core" }

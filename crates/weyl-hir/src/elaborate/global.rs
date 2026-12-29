@@ -22,8 +22,9 @@ use crate::hir::{
     CompIdx, CondensationPlace, ConservedSummary, DefineDecl, DomainExpr, Expr, ExprId,
     FamilyTemplates, GivenIdentity, Item, PointValue, ScalarExpr,
 };
-use crate::lattice::{BOTTOM, BULK, Lattice, TOP, extents};
+use crate::lattice::{BOTTOM, BULK, Lattice, TOP};
 use crate::query::{self, grade_elems};
+use weyl_types::bdy::extents;
 
 /// Per-region templates of an indexed operator family (`A_v`, `B_p`, `P_i`).
 pub(super) type FamilyDef = FamilyTemplates;
@@ -674,15 +675,16 @@ impl Elaborator {
             // different `Sᶻ`.
             if let Some(bands) = self.module.band_structures.get(&target) {
                 let mut broken = Vec::new();
-                declared.retain(|q| match q.as_str() {
-                    "N" => false,
-                    "Sᶻ" => {
+                use weyl_types::prelude::BandCharge;
+                declared.retain(|q| match self.module.symbols.band_charge(q) {
+                    Some(BandCharge::ParticleNumber) => false,
+                    Some(BandCharge::SpinZ) => {
                         if !bands.conserves_spin_z() {
                             broken.push(q.clone());
                         }
                         false
                     }
-                    _ => true,
+                    None => true,
                 });
                 for q in broken {
                     self.diagnostics.push(

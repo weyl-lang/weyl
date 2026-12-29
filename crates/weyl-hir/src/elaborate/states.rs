@@ -213,7 +213,7 @@ impl Elaborator {
         };
         for name in names {
             match self.response(&name, &spec) {
-                Ok(t) => self.module.types.set_item(id, name, t),
+                Ok(t) => self.record_type(id, name, t),
                 Err(msg) => self.construction_error(msg, span),
             }
         }

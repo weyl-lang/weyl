@@ -1,5 +1,6 @@
 import WeylLib.FusionBasis
 import WeylLib.RibbonCheck
+import Mathlib.Algebra.Group.MinimalAxioms
 import Mathlib.NumberTheory.Cyclotomic.PrimitiveRoots
 import Mathlib.RingTheory.RootsOfUnity.Complex
 import Mathlib.LinearAlgebra.TensorProduct.Matrix

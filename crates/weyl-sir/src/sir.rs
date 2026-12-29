@@ -7,13 +7,14 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 use weyl_canonical::{
-    BoseFactor, BoseWord, CRational, FermiPoly, FermiWord, OperatorAlgebra, PauliAxis, Poly,
-    SpinWord, Tensor,
+    BoseFactor, BoseWord, CRational, Coefficient, FermiPoly, FermiWord, OperatorAlgebra, PauliAxis,
+    Poly, SpinWord, Tensor,
 };
 use weyl_num::Rational;
 use weyl_types::{CellOffset, Err, Herm, OpTy, RegionClassId};
 
 use crate::arena::{Arena, Idx};
+pub use weyl_canonical::{LinearForm, MultiPoly, SymRatFunc};
 
 pub type NodeId = Idx<PassNode>;
 
@@ -149,9 +150,9 @@ pub struct TopoData {
 /// ascending, boson and spin factors by ascending mode) on the numbered fermion modes,
 /// boson modes and spins of a [`FermiSwModel`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FermiTerm {
-    pub re: Rational,
-    pub im: Rational,
+pub struct FermiTerm<C = CRational> {
+    #[serde(flatten)]
+    pub coeff: C,
     pub create: Vec<u32>,
     pub annihilate: Vec<u32>,
     /// Boson factors `a_mode†^create a_mode^annihilate`, one per mode, ascending.
@@ -194,28 +195,68 @@ pub struct SpinSite {
 /// cluster.
 pub type MixedWord = Tensor<FermiWord, Tensor<BoseWord, SpinWord>>;
 /// An operator on a mixed cluster.
-pub type MixedPoly = Poly<MixedWord>;
+pub type MixedPoly<C = CRational> = Poly<MixedWord, C>;
 
 /// Perturbative operator series indexed by small-parameter exponent vector.
-pub type SwTermSeries = Vec<(Vec<u8>, Vec<FermiTerm>)>;
+pub type SwTermSeries<C = CRational> = Vec<(Vec<u8>, Vec<FermiTerm<C>>)>;
 
-/// A fermion model on a finite cluster prepared for a Schrieffer–Wolff expansion:
-/// `H = H₀ + Σ_j x_j V_j + Σ_e x^e V_e` with numeric `H₀`.
+/// Whether an operator-level cluster expansion uses Schrieffer–Wolff or pCUT flow coefficients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwExpansionKind {
+    #[default]
+    SchriefferWolff,
+    Pcut,
+}
+
+impl SwExpansionKind {
+    pub fn method(self) -> &'static str {
+        match self {
+            Self::SchriefferWolff => "Schrieffer–Wolff",
+            Self::Pcut => "pCUT",
+        }
+    }
+    pub fn rule(self) -> &'static str {
+        match self {
+            Self::SchriefferWolff => "T-SW",
+            Self::Pcut => "T-Pcut",
+        }
+    }
+}
+
+/// A map with integer keys, read from their text: an untagged enum hands its variants the
+/// keys of a JSON object as strings.
+fn integer_keys<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<u32, usize>, D::Error> {
+    BTreeMap::<String, usize>::deserialize(d)?
+        .into_iter()
+        .map(|(key, value)| Ok((key.parse().map_err(serde::de::Error::custom)?, value)))
+        .collect()
+}
+
+/// A fermion model on a finite cluster prepared for a Schrieffer–Wolff or pCUT expansion:
+/// `H = H₀ + Σ_j x_j V_j + Σ_e x^e V_e` with coefficients in `C`: numbers, or rational
+/// functions of the energy scales `H₀` leaves symbolic (see [`SwModel`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FermiSwModel {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+pub struct FermiSwModel<C = CRational> {
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "integer_keys"
+    )]
     pub physical: BTreeMap<u32, usize>,
+    #[serde(default)]
+    pub kind: SwExpansionKind,
     /// The name the `expand` statement gives the effective Hamiltonian.
     pub name: SmolStr,
     /// Readable name of each mode (`c↑_1`), indexed by mode number.
     pub modes: Vec<SmolStr>,
-    pub h0: Vec<FermiTerm>,
+    pub h0: Vec<FermiTerm<C>>,
     /// The perturbation attached to each small parameter.
-    pub perturbations: Vec<(SmolStr, Vec<FermiTerm>)>,
+    pub perturbations: Vec<(SmolStr, Vec<FermiTerm<C>>)>,
     /// The terms of total degree two and more in the parameters, by exponent over
     /// `perturbations`; a parameter that occurs in these only has no terms there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub higher: Vec<(Vec<u8>, Vec<FermiTerm>)>,
+    pub higher: SwTermSeries<C>,
     /// Highest total degree in the small parameters that is kept.
     pub order: u32,
     /// A symmetry group of `H₀` and of every `V_j`, declared with explicit generator
@@ -264,8 +305,9 @@ pub struct SwLattice {
     pub per_cell: u32,
 }
 
-impl FermiSwModel {
-    pub fn physical_terms(&self, op: &MixedPoly) -> Vec<FermiTerm> {
+impl<C> FermiSwModel<C> {
+    /// The terms of `op` between states of the finite factors' physical dimensions.
+    pub fn physical_terms<D: Coefficient>(&self, op: &MixedPoly<D>) -> Vec<FermiTerm<D>> {
         let mut terms = mixed_terms(op);
         if !self.physical.is_empty() {
             terms.retain(|t| {
@@ -425,28 +467,29 @@ pub struct CovariantCouplings {
     pub orders: Vec<Vec<u8>>,
 }
 
-/// The operator a list of normal-ordered terms denotes.
-pub fn fermi_poly(terms: &[FermiTerm]) -> FermiPoly {
-    let mut out = FermiPoly::zero();
+/// The operator a list of normal-ordered fermion terms denotes.
+pub fn fermi_poly<C: Coefficient>(terms: &[FermiTerm<C>]) -> Poly<FermiWord, C> {
+    let mut out = Poly::zero();
     for term in terms {
-        let mut op = FermiPoly::scalar(CRational::new(term.re.clone(), term.im.clone()));
-        for &m in &term.create {
-            op = op.mul(&FermiPoly::create(m));
-        }
-        for &m in &term.annihilate {
-            op = op.mul(&FermiPoly::annihilate(m));
-        }
-        out = out.add(&op);
+        out += fermi_word(&term.create, &term.annihilate).times_coefficient(&term.coeff);
     }
     out
 }
 
+/// `c†_{create[0]} … c_{annihilate[0]} …`, in any order of the modes.
+fn fermi_word(create: &[u32], annihilate: &[u32]) -> FermiPoly {
+    create
+        .iter()
+        .map(|&m| FermiPoly::create(m))
+        .chain(annihilate.iter().map(|&m| FermiPoly::annihilate(m)))
+        .fold(FermiPoly::identity(), |op, factor| op.mul(&factor))
+}
+
 /// The normal-ordered terms of an operator.
-pub fn fermi_terms(poly: &FermiPoly) -> Vec<FermiTerm> {
+pub fn fermi_terms<C: Coefficient>(poly: &Poly<FermiWord, C>) -> Vec<FermiTerm<C>> {
     poly.terms()
-        .map(|(word, c): (&FermiWord, &CRational)| FermiTerm {
-            re: c.re.clone(),
-            im: c.im.clone(),
+        .map(|(word, c)| FermiTerm {
+            coeff: c.clone(),
             create: word.creators().to_vec(),
             annihilate: word.annihilators().to_vec(),
             bose: Vec::new(),
@@ -458,16 +501,19 @@ pub fn fermi_terms(poly: &FermiPoly) -> Vec<FermiTerm> {
 /// The operator a list of normal-ordered terms denotes on the cluster with `spins`;
 /// `None` when a term names a spin the cluster does not have or a weight outside its
 /// range.
-pub fn mixed_poly(terms: &[FermiTerm], spins: &[SpinSite]) -> Option<MixedPoly> {
+pub fn mixed_poly<C: Coefficient>(
+    terms: &[FermiTerm<C>],
+    spins: &[SpinSite],
+) -> Option<MixedPoly<C>> {
     mixed_poly_with_bose_caps(terms, spins, &[])
 }
 
-/// Convert SIR `FermiTerm`s into a `MixedPoly`, attaching per-mode boson occupation cutoffs.
-pub fn mixed_poly_with_bose_caps(
-    terms: &[FermiTerm],
+/// [`mixed_poly`] with an occupation cutoff per boson mode.
+pub fn mixed_poly_with_bose_caps<C: Coefficient>(
+    terms: &[FermiTerm<C>],
     spins: &[SpinSite],
     bose_max_occ: &[u16],
-) -> Option<MixedPoly> {
+) -> Option<MixedPoly<C>> {
     let mut out = MixedPoly::zero();
     for term in terms {
         if term.bose.iter().any(|b| {
@@ -476,11 +522,7 @@ pub fn mixed_poly_with_bose_caps(
         }) {
             continue;
         }
-        let fermi = fermi_poly(&[FermiTerm {
-            bose: Vec::new(),
-            spin: Vec::new(),
-            ..term.clone()
-        }]);
+        let fermi = fermi_word(&term.create, &term.annihilate);
         let mut spin = Poly::<SpinWord>::scalar(CRational::one());
         for f in &term.spin {
             let two_s = spins.get(f.spin as usize)?.two_s;
@@ -496,10 +538,10 @@ pub fn mixed_poly_with_bose_caps(
         .expect("boson factors of a term are on distinct modes");
         for (w, c) in fermi.terms() {
             for (s, k) in spin.terms() {
-                out = out.add(&MixedPoly::monomial(
+                out.add_term(
                     Tensor(w.clone(), Tensor(bose.clone(), s.clone())),
-                    c * k,
-                ));
+                    &term.coeff.times_scalar(&(c * k)),
+                );
             }
         }
     }
@@ -507,11 +549,10 @@ pub fn mixed_poly_with_bose_caps(
 }
 
 /// The normal-ordered terms of an operator on a mixed cluster.
-pub fn mixed_terms(poly: &MixedPoly) -> Vec<FermiTerm> {
+pub fn mixed_terms<C: Coefficient>(poly: &MixedPoly<C>) -> Vec<FermiTerm<C>> {
     poly.terms()
         .map(|(Tensor(fermi, Tensor(bose, spin)), c)| FermiTerm {
-            re: c.re.clone(),
-            im: c.im.clone(),
+            coeff: c.clone(),
             create: fermi.creators().to_vec(),
             annihilate: fermi.annihilators().to_vec(),
             bose: bose
@@ -566,7 +607,18 @@ pub fn format_fermi_terms(
     }
 }
 
-impl FermiTerm {
+impl<C> FermiTerm<C> {
+    /// The same operator with another coefficient.
+    pub fn with_coeff<D>(&self, coeff: D) -> FermiTerm<D> {
+        FermiTerm {
+            coeff,
+            create: self.create.clone(),
+            annihilate: self.annihilate.clone(),
+            bose: self.bose.clone(),
+            spin: self.spin.clone(),
+        }
+    }
+
     /// `c†_a c†_b c_c a†_b²` with the modes named, e.g. `c↑†_1 c↑_2 b†_1`. A spin factor
     /// `(S^±)^a Π_m` is written `S⁺²_1 Π(0)_1`, the projector left out where the ladder
     /// power admits one weight only; a qubit is written with `σ^± = (σˣ ± iσʸ)/2`.
@@ -643,12 +695,15 @@ impl FermiTerm {
             parts.join(" ")
         }
     }
+}
 
+impl FermiTerm {
     pub fn format_coeff(&self) -> String {
-        match (self.re.is_zero(), self.im.is_zero()) {
-            (_, true) => format!("{}", self.re),
-            (true, false) => format!("{}i", self.im),
-            (false, false) => format!("({} + {}i)", self.re, self.im),
+        let CRational { re, im } = &self.coeff;
+        match (re.is_zero(), im.is_zero()) {
+            (_, true) => format!("{re}"),
+            (true, false) => format!("{im}i"),
+            (false, false) => format!("({re} + {im}i)"),
         }
     }
 }
@@ -656,7 +711,7 @@ impl FermiTerm {
 /// The result of a Schrieffer–Wolff expansion as plain data: `H_eff = H₀ + Σ_e x^e ·
 /// terms[e]`, block diagonal with respect to `H₀`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EffectiveHamiltonian {
+pub struct EffectiveHamiltonian<C = CRational> {
     pub name: SmolStr,
     pub vars: Vec<SmolStr>,
     pub order: u32,
@@ -668,11 +723,15 @@ pub struct EffectiveHamiltonian {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spins: Vec<SpinSite>,
     /// `(exponent vector, operator)` for every monomial of total degree `1..=order`.
-    pub terms: Vec<(Vec<u8>, Vec<FermiTerm>)>,
+    pub terms: SwTermSeries<C>,
     /// Observables dressed into this expansion's frame using the exact same generator `S`:
     /// `observable_name ↦ [(exponent vector, e^S O e^{-S} component)]` for `0 ≤ |e| ≤ order`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub dressed: BTreeMap<SmolStr, SwTermSeries>,
+    pub dressed: BTreeMap<SmolStr, SwTermSeries<C>>,
+    /// Linear energy-scale denominators that appear in the SW transformation generator `S`
+    /// (including poles that cancel or do not yet appear in `terms` at the retained order).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generator_poles: Vec<weyl_canonical::LinearForm>,
     /// The energy transfers of each perturbation under `H₀`, as text.
     pub transfers: Vec<Vec<String>>,
     /// `terms` in a basis of operators invariant under the model's symmetry group.
@@ -685,7 +744,284 @@ pub struct EffectiveHamiltonian {
     pub cell: Option<CellModes>,
 }
 
-impl EffectiveHamiltonian {
+/// Data over the rational functions of `h0_params`, the energy scales `H₀` leaves symbolic.
+/// Variable `a` of every coefficient is `h0_params[a]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Symbolic<T> {
+    pub h0_params: Vec<SmolStr>,
+    #[serde(flatten)]
+    pub data: T,
+}
+
+/// An operator model over the coefficient field its `H₀` needs. What reads numbers takes a
+/// [`FermiSwModel`] and so cannot be handed a symbolic one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
+pub enum SwModel {
+    Symbolic(Symbolic<FermiSwModel<SymRatFunc>>),
+    Numeric(FermiSwModel),
+}
+
+/// The effective Hamiltonian of a [`SwModel`], over the same field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
+pub enum SwEffective {
+    Symbolic(Symbolic<EffectiveHamiltonian<SymRatFunc>>),
+    Numeric(EffectiveHamiltonian),
+}
+
+/// The fields that do not depend on the coefficient field.
+macro_rules! common_fields {
+    ($($owner:ident { $($field:ident: $ty:ty),* $(,)? })*) => {$(
+        impl $owner {$(
+            pub fn $field(&self) -> &$ty {
+                match self {
+                    Self::Symbolic(s) => &s.data.$field,
+                    Self::Numeric(n) => &n.$field,
+                }
+            }
+        )*}
+    )*};
+}
+
+common_fields! {
+    SwModel {
+        name: SmolStr,
+        kind: SwExpansionKind,
+        order: u32,
+        modes: Vec<SmolStr>,
+        bose_modes: Vec<SmolStr>,
+        bose_max_occ: Vec<u16>,
+        spins: Vec<SpinSite>,
+        lattice: Option<SwLattice>,
+        probes: Vec<(SmolStr, Vec<FermiTerm>)>,
+        dressed_probes: Vec<(SmolStr, SwTermSeries)>,
+    }
+    SwEffective {
+        name: SmolStr,
+        vars: Vec<SmolStr>,
+        order: u32,
+        modes: Vec<SmolStr>,
+        bose_modes: Vec<SmolStr>,
+        spins: Vec<SpinSite>,
+        transfers: Vec<Vec<String>>,
+        reduced: Option<ReducedForm>,
+        cell: Option<CellModes>,
+    }
+}
+
+impl SwModel {
+    /// The small parameters.
+    pub fn vars(&self) -> Vec<SmolStr> {
+        match self {
+            Self::Symbolic(s) => s.data.vars(),
+            Self::Numeric(n) => n.vars(),
+        }
+    }
+
+    pub fn probes_mut(&mut self) -> &mut Vec<(SmolStr, Vec<FermiTerm>)> {
+        match self {
+            Self::Symbolic(s) => &mut s.data.probes,
+            Self::Numeric(n) => &mut n.probes,
+        }
+    }
+
+    pub fn dressed_probes_mut(&mut self) -> &mut Vec<(SmolStr, SwTermSeries)> {
+        match self {
+            Self::Symbolic(s) => &mut s.data.dressed_probes,
+            Self::Numeric(n) => &mut n.dressed_probes,
+        }
+    }
+
+    /// The model over numbers, or the names of its symbolic energy scales.
+    pub fn numeric(&self) -> Result<&FermiSwModel, &[SmolStr]> {
+        match self {
+            Self::Symbolic(s) => Err(&s.h0_params),
+            Self::Numeric(n) => Ok(n),
+        }
+    }
+
+    /// The model at values of its symbolic energy scales, one for each; `None` at a pole.
+    pub fn at(&self, values: &[Rational]) -> Option<FermiSwModel> {
+        match self {
+            Self::Symbolic(s) if s.h0_params.len() != values.len() => None,
+            Self::Symbolic(s) => s.data.try_map(&|c| c.eval(values)),
+            Self::Numeric(n) => Some(n.clone()),
+        }
+    }
+}
+
+impl SwEffective {
+    /// The effective Hamiltonian over numbers, or the names of its symbolic energy scales.
+    pub fn numeric(&self) -> Result<&EffectiveHamiltonian, &[SmolStr]> {
+        match self {
+            Self::Symbolic(s) => Err(&s.h0_params),
+            Self::Numeric(n) => Ok(n),
+        }
+    }
+
+    /// The effective Hamiltonian, dressed observables included, at values of its symbolic
+    /// energy scales, one for each; `None` at a pole.
+    pub fn at(&self, values: &[Rational]) -> Option<EffectiveHamiltonian> {
+        match self {
+            Self::Symbolic(s) if s.h0_params.len() != values.len() => None,
+            Self::Symbolic(s) => {
+                if s.data
+                    .generator_poles
+                    .iter()
+                    .any(|f| f.eval(values).is_zero())
+                {
+                    return None;
+                }
+                s.data.try_map(&|c| c.eval(values))
+            }
+            Self::Numeric(n) => Some(n.clone()),
+        }
+    }
+
+    /// Only the orders up to `order`, of the Hamiltonian and of every dressed observable.
+    #[must_use]
+    pub fn through_order(&self, order: u32) -> Self {
+        match self {
+            Self::Symbolic(s) => Self::Symbolic(Symbolic {
+                h0_params: s.h0_params.clone(),
+                data: s.data.through_order(order),
+            }),
+            Self::Numeric(n) => Self::Numeric(n.through_order(order)),
+        }
+    }
+
+    /// The number of terms of the largest order.
+    pub fn largest_order(&self) -> usize {
+        fn largest<C>(terms: &SwTermSeries<C>) -> usize {
+            terms.iter().map(|(_, t)| t.len()).max().unwrap_or(0)
+        }
+        match self {
+            Self::Symbolic(s) => largest(&s.data.terms),
+            Self::Numeric(n) => largest(&n.terms),
+        }
+    }
+
+    pub fn format_monomial(&self, exponent: &[u8]) -> String {
+        match self {
+            Self::Symbolic(s) => s.data.format_monomial(exponent),
+            Self::Numeric(n) => n.format_monomial(exponent),
+        }
+    }
+}
+
+fn map_terms<C, D: Coefficient>(
+    terms: &[FermiTerm<C>],
+    f: &impl Fn(&C) -> Option<D>,
+) -> Option<Vec<FermiTerm<D>>> {
+    let mut out = Vec::with_capacity(terms.len());
+    for term in terms {
+        let coeff = f(&term.coeff)?;
+        if !coeff.is_zero() {
+            out.push(term.with_coeff(coeff));
+        }
+    }
+    Some(out)
+}
+
+fn map_series<C, D: Coefficient>(
+    series: &SwTermSeries<C>,
+    f: &impl Fn(&C) -> Option<D>,
+) -> Option<SwTermSeries<D>> {
+    series
+        .iter()
+        .map(|(e, terms)| Some((e.clone(), map_terms(terms, f)?)))
+        .collect()
+}
+
+impl<C> FermiSwModel<C> {
+    /// The small parameters.
+    pub fn vars(&self) -> Vec<SmolStr> {
+        self.perturbations.iter().map(|(v, _)| v.clone()).collect()
+    }
+
+    /// The same model with `f` applied to every coefficient; `None` where `f` is undefined.
+    pub fn try_map<D: Coefficient>(&self, f: &impl Fn(&C) -> Option<D>) -> Option<FermiSwModel<D>> {
+        Some(FermiSwModel {
+            h0: map_terms(&self.h0, f)?,
+            perturbations: self
+                .perturbations
+                .iter()
+                .map(|(v, terms)| Some((v.clone(), map_terms(terms, f)?)))
+                .collect::<Option<_>>()?,
+            higher: map_series(&self.higher, f)?,
+            physical: self.physical.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+            modes: self.modes.clone(),
+            order: self.order,
+            symmetry: self.symmetry.clone(),
+            spin: self.spin.clone(),
+            bose_modes: self.bose_modes.clone(),
+            bose_max_occ: self.bose_max_occ.clone(),
+            host: self.host.clone(),
+            spins: self.spins.clone(),
+            geometry: self.geometry.clone(),
+            lattice: self.lattice,
+            probes: self.probes.clone(),
+            dressed_probes: self.dressed_probes.clone(),
+        })
+    }
+}
+
+impl<C: Clone> EffectiveHamiltonian<C> {
+    /// Only the orders up to `order`, of the Hamiltonian and of every dressed observable.
+    #[must_use]
+    pub fn through_order(&self, order: u32) -> Self {
+        let kept = |series: &SwTermSeries<C>| -> SwTermSeries<C> {
+            series
+                .iter()
+                .filter(|(e, _)| e.iter().map(|&k| u32::from(k)).sum::<u32>() <= order)
+                .cloned()
+                .collect()
+        };
+        Self {
+            order: self.order.min(order),
+            terms: kept(&self.terms),
+            dressed: self
+                .dressed
+                .iter()
+                .map(|(o, s)| (o.clone(), kept(s)))
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+impl<C> EffectiveHamiltonian<C> {
+    /// The same operators with `f` applied to every coefficient; `None` where `f` is
+    /// undefined.
+    pub fn try_map<D: Coefficient>(
+        &self,
+        f: &impl Fn(&C) -> Option<D>,
+    ) -> Option<EffectiveHamiltonian<D>> {
+        Some(EffectiveHamiltonian {
+            terms: map_series(&self.terms, f)?,
+            dressed: self
+                .dressed
+                .iter()
+                .map(|(o, series)| Some((o.clone(), map_series(series, f)?)))
+                .collect::<Option<_>>()?,
+            generator_poles: self.generator_poles.clone(),
+            name: self.name.clone(),
+            vars: self.vars.clone(),
+            order: self.order,
+            modes: self.modes.clone(),
+            bose_modes: self.bose_modes.clone(),
+            spins: self.spins.clone(),
+            transfers: self.transfers.clone(),
+            reduced: self.reduced.clone(),
+            cell: self.cell.clone(),
+        })
+    }
+
     /// The monomial `x^e` as written, e.g. `t²` or `t_a·t_b`.
     pub fn format_monomial(&self, exponent: &[u8]) -> String {
         const SUP: [char; 10] = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
@@ -730,7 +1066,7 @@ pub struct SirModel {
     pub topo: Option<TopoData>,
     /// Fermion cluster models of the program's `expand … ≔ SW of …` statements.
     #[serde(default)]
-    pub fermi: Vec<FermiSwModel>,
+    pub fermi: Vec<SwModel>,
 }
 
 /// Kind of value flowing along an edge in [`DeriveGraph`].
@@ -782,6 +1118,48 @@ impl DeriveGraph {
     }
 }
 
+fn dump_cluster<C>(out: &mut String, f: &FermiSwModel<C>, h0_params: &[SmolStr]) {
+    let scales = if h0_params.is_empty() {
+        String::new()
+    } else {
+        format!(", symbolic in {}", h0_params.join(", "))
+    };
+    let _ = writeln!(
+        out,
+        "  {} cluster for `{}`: {} fermion mode(s) [{}], {} boson mode(s), {} spin(s), H₀ {} term(s), order {}{scales}",
+        f.kind.method(),
+        f.name,
+        f.modes.len(),
+        f.modes
+            .iter()
+            .map(SmolStr::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
+        f.bose_modes.len(),
+        f.spins.len(),
+        f.h0.len(),
+        f.order
+    );
+    for (var, terms) in &f.perturbations {
+        let _ = writeln!(out, "    perturbation in {var}: {} term(s)", terms.len());
+    }
+    for (exponent, terms) in &f.higher {
+        let monomial: Vec<String> = f
+            .perturbations
+            .iter()
+            .zip(exponent)
+            .filter(|(_, k)| **k > 0)
+            .map(|((var, _), k)| format!("{var}^{k}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "    perturbation in {}: {} term(s)",
+            monomial.join("·"),
+            terms.len()
+        );
+    }
+}
+
 /// Format [`SirModel`] and [`DeriveGraph`] for `weylc dump-ir --emit sir`.
 pub fn dump_sir(model: &SirModel, graph: &DeriveGraph) -> String {
     let mut out = String::new();
@@ -813,36 +1191,9 @@ pub fn dump_sir(model: &SirModel, graph: &DeriveGraph) -> String {
         );
     }
     for f in &model.fermi {
-        let _ = writeln!(
-            out,
-            "  fermion cluster for `{}`: {} mode(s) [{}], H₀ {} term(s), order {}",
-            f.name,
-            f.modes.len(),
-            f.modes
-                .iter()
-                .map(SmolStr::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
-            f.h0.len(),
-            f.order
-        );
-        for (var, terms) in &f.perturbations {
-            let _ = writeln!(out, "    perturbation in {var}: {} term(s)", terms.len());
-        }
-        for (exponent, terms) in &f.higher {
-            let monomial: Vec<String> = f
-                .perturbations
-                .iter()
-                .zip(exponent)
-                .filter(|(_, k)| **k > 0)
-                .map(|((var, _), k)| format!("{var}^{k}"))
-                .collect();
-            let _ = writeln!(
-                out,
-                "    perturbation in {}: {} term(s)",
-                monomial.join("·"),
-                terms.len()
-            );
+        match f {
+            SwModel::Symbolic(s) => dump_cluster(&mut out, &s.data, &s.h0_params),
+            SwModel::Numeric(n) => dump_cluster(&mut out, n, &[]),
         }
     }
     let _ = writeln!(out, "  term_templates ({}):", model.terms.len());

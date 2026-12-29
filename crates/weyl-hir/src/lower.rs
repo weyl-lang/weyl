@@ -4,7 +4,10 @@
 //! and translates `expand`, `estimate`, and `compare` declarations into a topologically
 //! ordered [`DeriveGraph`].
 
-use std::collections::BTreeMap;
+mod tilted;
+pub(crate) use tilted::Tilt;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hash::FxHashMap;
 use serde_json::json;
@@ -130,8 +133,29 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
         }
     }
 
+    if let Some(Item::Expand(exp)) = hir
+        .items
+        .iter()
+        .map(|(_, i)| i)
+        .find(|i| matches!(i, Item::Expand(e) if expand_name.is_none_or(|n| n == e.name)))
+        && exp.method == crate::hir::ExpansionMethod::Pcut
+        && !hir.operator_pcuts.contains(&exp.name)
+        && let Some(tilt) = Tilt::detect(hir, &h0_terms)
+    {
+        terms = tilt.rotate(terms, hir.lattice.vertex_basis().map_or(1, |c| c.vertices));
+    }
+
+    // Cylinder projectors live on group edges. The graph carries the
+    // subgroup and gap, without an identity-only Pauli placeholder.
+    if let Some(spec) = &hir.double_boundary {
+        terms.clear();
+        lattice_desc = format!(
+            "D({}) cylinder, rough top, subgroup {:?}, J={}",
+            spec.group.name, spec.subgroup, spec.j
+        );
+    }
     // Fermion terms have no Pauli template; their model is `SirModel::fermi`.
-    if !hir.sw_models.is_empty() {
+    if hir.sw_models().next().is_some() {
         terms.retain(|t| !t.local.factors.is_empty());
     }
 
@@ -149,7 +173,7 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
         },
         terms,
         topo,
-        fermi: hir.sw_models.clone(),
+        fermi: hir.operator_pass_models().cloned().collect(),
     }
 }
 
@@ -159,7 +183,10 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
 
     // Build topologically ordered DeriveGraph from `expand`, `estimate`, `compare`
     let mut graph = DeriveGraph::default();
-    let mut produced_by: FxHashMap<SmolStr, NodeId> = FxHashMap::default();
+    // A definition may combine independent expansions. Keep their full, ordered
+    // frontier so selecting a downstream node also selects every prerequisite.
+    let series = query::series_plan(hir);
+    let mut produced_by: FxHashMap<SmolStr, BTreeSet<NodeId>> = FxHashMap::default();
 
     let model_node = graph.add_node(PassNode {
         pass: SmolStr::new("hir.lower_sir"),
@@ -168,37 +195,172 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         out_err: Err::exact(),
         state: NodeState::Done,
     });
-    if let Some(h) = query::model_hamiltonian(hir) {
-        produced_by.insert(h, model_node);
+    if let Some(spec) = &hir.double_boundary {
+        let colours = spec.group.order as usize / spec.subgroup.len();
+        let eval = graph.add_node(PassNode {
+            pass: "pcut.double".into(),
+            label: spec.effective.clone(),
+            params: json!({
+                "group": spec.group.name,
+                "subgroup": spec.subgroup,
+                "bulk_gap": spec.j,
+                "pure_order": spec.pure,
+                "total_order": spec.total,
+                "coset_dimension": colours,
+                "pinned_dimension": spec.group.order as usize-colours,
+                "rings": [[spec.pure+1,spec.pure+2],[spec.total+1,spec.total+2]],
+            }),
+            out_err: Err::perturbative(weyl_types::Trunc::total_trunc(
+                &[&spec.x, &spec.kappa],
+                spec.total + 1,
+            )),
+            state: NodeState::Pending,
+        });
+        graph.add_edge(model_node, eval, ValueKind::Model);
+        for (_, item) in hir.items.iter() {
+            if let Item::Estimate(est) = item {
+                let node = graph.add_node(PassNode {
+                    pass: "series.dlog_pade".into(),
+                    label: est.targets.join(",").into(),
+                    params: json!({
+                        "source": est.source, "method": est.method,
+                        "targets": est.targets, "var": est.var,
+                    }),
+                    out_err: Err::exact(),
+                    state: NodeState::Pending,
+                });
+                graph.add_edge(eval, node, ValueKind::Series);
+            }
+        }
+        if let Some(l) = spec.compare {
+            let node = graph.add_node(PassNode {
+                pass: "oracle.double".into(),
+                label: format!("ED({})", spec.effective).into(),
+                params: json!({
+                    "target":spec.effective, "order":spec.total, "circumference":l,
+                    "hilbert_dimension":spec.group.order.pow(2*l),
+                    "potts_length":spec.pure+1, "directions":spec.total+1,
+                    "precision":"double-double",
+                }),
+                out_err: Err::exact(),
+                state: NodeState::Pending,
+            });
+            graph.add_edge(eval, node, ValueKind::Series);
+        }
+        return (model, graph);
     }
+    let connect = |graph: &mut DeriveGraph, sources: Option<&BTreeSet<NodeId>>, to, kind| {
+        if let Some(sources) = sources {
+            for &source in sources {
+                graph.add_edge(source, to, kind);
+            }
+        } else {
+            graph.add_edge(model_node, to, kind);
+        }
+    };
 
-    for (item_id, item) in hir.items.iter() {
+    // Publish SW readouts before the data consumers of those definitions.
+    let mapped = hir.exprs.iter().any(
+        |(_, expr)| matches!(expr,Expr::Call{callee,..} if crate::hir::is_spin_coefficient(callee)),
+    );
+    let data = |item: &Item| {
+        mapped
+            && matches!(
+                item,
+                Item::Infer(_)
+                    | Item::Compare(crate::hir::CompareDecl {
+                        reference: crate::hir::Reference::Data { .. },
+                        ..
+                    })
+            )
+    };
+    for entry in hir
+        .items
+        .iter()
+        .filter(|(_, i)| !data(i))
+        .map(Some)
+        .chain([None])
+        .chain(hir.items.iter().filter(|(_, i)| data(i)).map(Some))
+    {
+        let Some((item_id, item)) = entry else {
+            // Only schedule the operators actually read by coefficient calls,
+            // including indirect references through a named spin manifold.
+            let mut reads = BTreeSet::new();
+            for (id, expr) in hir.exprs.iter() {
+                if matches!(expr, Expr::Call { callee, .. } if crate::hir::is_spin_coefficient(callee))
+                {
+                    query::collect_refs(hir, id, &mut reads);
+                }
+            }
+            if !reads.is_empty() {
+                let node = graph.add_node(PassNode {
+                    pass: "sw.observables".into(),
+                    label: "spin coupling coefficients".into(),
+                    params: json!({}),
+                    out_err: Err::exact(),
+                    state: NodeState::Pending,
+                });
+                let inputs: BTreeSet<_> = reads
+                    .iter()
+                    .filter_map(|name| produced_by.get(name))
+                    .flatten()
+                    .copied()
+                    .collect();
+                connect(&mut graph, Some(&inputs), node, ValueKind::EffectiveOp);
+                for (_, item) in hir.items.iter() {
+                    if let Item::Define(d) = item
+                        && hir.depends_on_spin_coefficient(d.body)
+                    {
+                        produced_by.insert(d.name.clone(), BTreeSet::from([node]));
+                    }
+                }
+            }
+            continue;
+        };
         match item {
             Item::Expand(exp) => {
+                let mut read = BTreeSet::new();
+                for root in [exp.target, exp.around] {
+                    query::collect_refs(hir, root, &mut read);
+                }
+                let inputs: BTreeSet<_> = read
+                    .iter()
+                    .filter_map(|name| produced_by.get(name))
+                    .flatten()
+                    .copied()
+                    .collect();
                 let out_err = hir
                     .types
                     .get_item(item_id)
                     .map(|t| t.err.clone())
                     .unwrap_or_else(|| Err::perturbative(exp.primary_trunc.clone()));
-                // A Schrieffer–Wolff expansion runs on the fermion cluster model the
-                // elaborator built; it has no pCUT coefficient table and no cluster sum.
-                if exp.method == crate::hir::ExpansionMethod::SchriefferWolff {
-                    let Some(model) = hir.sw_models.iter().find(|m| m.name == exp.name) else {
+                // A nested pCUT has no microscopic templates. It uses the same
+                // cluster representation as SW, with a distinct flow solver.
+                let operator_pcut = hir.operator_pcuts.contains(&exp.name);
+                if operator_pcut || exp.method == crate::hir::ExpansionMethod::SchriefferWolff {
+                    let Some(model) = hir.operator_model(&exp.name) else {
                         continue;
                     };
                     let sw_node = graph.add_node(PassNode {
-                        pass: SmolStr::new("sw.expand"),
+                        pass: SmolStr::new(if operator_pcut {
+                            "pcut.operator"
+                        } else {
+                            "sw.expand"
+                        }),
                         label: exp.name.clone(),
                         params: json!({
                             "method": exp.method,
-                            "order": model.order,
-                            "modes": model.modes.len(),
+                            "order": model.order(),
+                            "modes": model.modes().len(),
                         }),
                         out_err,
                         state: NodeState::Pending,
                     });
                     graph.add_edge(model_node, sw_node, ValueKind::Model);
-                    produced_by.insert(exp.name.clone(), sw_node);
+                    for input in inputs {
+                        graph.add_edge(input, sw_node, ValueKind::EffectiveOp);
+                    }
+                    produced_by.insert(exp.name.clone(), BTreeSet::from([sw_node]));
                     continue;
                 }
                 let coeffs_node = graph.add_node(PassNode {
@@ -229,18 +391,29 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 graph.add_edge(model_node, coeffs_node, ValueKind::Model);
                 graph.add_edge(model_node, eval_node, ValueKind::Model);
                 graph.add_edge(coeffs_node, eval_node, ValueKind::Series);
-                produced_by.insert(exp.name.clone(), eval_node);
+                for input in inputs {
+                    graph.add_edge(input, eval_node, ValueKind::EffectiveOp);
+                }
+                produced_by.insert(exp.name.clone(), BTreeSet::from([eval_node]));
             }
             Item::Define(d) => {
-                // A definition is produced by the latest derivation step among the names
-                // it reads: the expansion a dispersion is taken of, an estimate it uses.
-                let mut read = std::collections::BTreeSet::new();
+                let mut read = BTreeSet::new();
                 query::collect_refs(hir, d.body, &mut read);
                 match &d.form {
-                    DefinitionForm::Dispersion { of }
-                    | DefinitionForm::Weight { of, .. }
-                    | DefinitionForm::StructureFactor { of, .. } => {
+                    DefinitionForm::Dispersion { of } => {
                         read.insert(of.clone());
+                    }
+                    DefinitionForm::Weight {
+                        of,
+                        observable,
+                        partner,
+                    } => {
+                        read.extend([of.clone(), observable.clone()]);
+                        read.extend(partner.iter().cloned());
+                    }
+                    DefinitionForm::StructureFactor { of, observables } => {
+                        read.insert(of.clone());
+                        read.extend(observables.iter().cloned());
                     }
                     DefinitionForm::Project { operator, .. } => {
                         read.insert(operator.clone());
@@ -251,13 +424,30 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     }
                     _ => {}
                 }
-                let source = read
+                let sources: BTreeSet<_> = read
                     .iter()
-                    .filter_map(|name| produced_by.get(name).copied())
-                    .filter(|node| *node != model_node)
-                    .max();
-                if let Some(source) = source {
-                    produced_by.insert(d.name.clone(), source);
+                    .filter_map(|name| produced_by.get(name))
+                    .flatten()
+                    .copied()
+                    .collect();
+                if let Some(inputs) = series.combinations.get(&d.name)
+                    && !sources.is_empty()
+                {
+                    let node = graph.add_node(PassNode {
+                        pass: "series.combine".into(),
+                        label: d.name.clone(),
+                        params: json!({ "inputs": inputs }),
+                        out_err: hir
+                            .types
+                            .get_item(item_id)
+                            .map(|ty| ty.err.clone())
+                            .unwrap_or_else(Err::exact),
+                        state: NodeState::Pending,
+                    });
+                    connect(&mut graph, Some(&sources), node, ValueKind::Series);
+                    produced_by.insert(d.name.clone(), BTreeSet::from([node]));
+                } else if !sources.is_empty() {
+                    produced_by.insert(d.name.clone(), sources);
                 }
             }
             Item::Estimate(est) => {
@@ -292,16 +482,20 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     out_err,
                     state: NodeState::Pending,
                 });
-                let src_node = produced_by.get(&est.source).copied().unwrap_or(model_node);
-                graph.add_edge(src_node, est_node, ValueKind::Series);
+                connect(
+                    &mut graph,
+                    produced_by.get(&est.source),
+                    est_node,
+                    ValueKind::Series,
+                );
                 for t in names {
-                    produced_by.insert(t, est_node);
+                    produced_by.insert(t, BTreeSet::from([est_node]));
                 }
             }
             Item::Infer(infer) => {
                 let names = infer.qualified_targets();
                 let mut params = json!({
-                    "target": infer.source,
+                    "target": infer.source,"backend":infer.backend,"offset":infer.offset,
                     "targets": infer.targets,
                     "order": infer.order,
                     "column": infer.column,
@@ -335,18 +529,18 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         .unwrap_or_else(Err::exact),
                     state: NodeState::Pending,
                 });
-                let src_node = produced_by
+                let mut inputs = produced_by
                     .get(&infer.source)
-                    .copied()
-                    .unwrap_or(model_node);
-                graph.add_edge(src_node, node, ValueKind::Series);
+                    .cloned()
+                    .unwrap_or_else(|| BTreeSet::from([model_node]));
                 for e in &infer.estimated {
-                    if let Some(source) = produced_by.get(&e.estimate) {
-                        graph.add_edge(*source, node, ValueKind::Series);
+                    if let Some(sources) = produced_by.get(&e.estimate) {
+                        inputs.extend(sources);
                     }
                 }
+                connect(&mut graph, Some(&inputs), node, ValueKind::Series);
                 for t in names {
-                    produced_by.insert(t, node);
+                    produced_by.insert(t, BTreeSet::from([node]));
                 }
             }
             Item::Require(req) => match &req.kind {
@@ -361,8 +555,12 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         out_err: Err::exact(),
                         state: NodeState::Pending,
                     });
-                    let src = produced_by.get(target).copied().unwrap_or(model_node);
-                    graph.add_edge(src, gate, ValueKind::Verdict);
+                    connect(
+                        &mut graph,
+                        produced_by.get(target),
+                        gate,
+                        ValueKind::Verdict,
+                    );
                 }
                 crate::hir::RequireKind::Uncertainty {
                     target,
@@ -383,8 +581,12 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         out_err: Err::exact(),
                         state: NodeState::Pending,
                     });
-                    let src = produced_by.get(target).copied().unwrap_or(model_node);
-                    graph.add_edge(src, gate, ValueKind::Estimate);
+                    connect(
+                        &mut graph,
+                        produced_by.get(target),
+                        gate,
+                        ValueKind::Estimate,
+                    );
                     if let Some(action) = otherwise {
                         // The scheduler suspends the gated node and runs this instead.
                         let fallback = graph.add_node(PassNode {
@@ -400,7 +602,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
             },
             Item::Compare(cmp) => {
                 use crate::hir::Reference;
-                let sw = hir.sw_models.iter().any(|m| m.name == cmp.target);
+                let sw =
+                    hir.sw_model(&cmp.target).is_some() || hir.operator_pcuts.contains(&cmp.target);
                 let pass_name = match &cmp.reference {
                     Reference::FreeFermions { .. } => "oracle.free_fermion",
                     Reference::ExactSpectrum | Reference::ExactDiagonalization(_) if sw => {
@@ -457,6 +660,7 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         at,
                         sigmas,
                         rival,
+                        extra,
                         estimated,
                     } => {
                         params["estimated"] = json!(
@@ -466,6 +670,12 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                                 .collect::<Vec<_>>()
                         );
                         if let Some(rival) = rival {
+                            params["extra"] = json!(
+                                extra
+                                    .iter()
+                                    .map(|r| (&r.target, r.order))
+                                    .collect::<Vec<_>>()
+                            );
                             params["rival"] = json!(rival.target);
                             params["rival_order"] = json!(rival.order);
                         }
@@ -487,45 +697,44 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                     out_err: Err::exact(),
                     state: NodeState::Pending,
                 });
-                let src_node = produced_by.get(&cmp.target).copied().unwrap_or(model_node);
                 graph.add_edge(model_node, cmp_node, ValueKind::Model);
-                graph.add_edge(src_node, cmp_node, ValueKind::EffectiveOp);
+                let producers = |name: &SmolStr| {
+                    produced_by.get(name).or_else(|| {
+                        let (base, _) = query::band_selector(name)?;
+                        produced_by.get(base)
+                    })
+                };
+                let sources = producers(&cmp.target);
+                let kind = if series.combinations.contains_key(&cmp.target) {
+                    ValueKind::Series
+                } else {
+                    ValueKind::EffectiveOp
+                };
+                connect(&mut graph, sources, cmp_node, kind);
                 if let Reference::Data {
-                    rival: Some(rival), ..
+                    rival,
+                    extra,
+                    estimated,
+                    ..
                 } = &cmp.reference
-                    && let Some(rival_node) = produced_by.get(&rival.target)
-                    && *rival_node != src_node
                 {
-                    graph.add_edge(*rival_node, cmp_node, ValueKind::Series);
-                }
-                if let Reference::Data { estimated, .. } = &cmp.reference {
-                    for e in estimated {
-                        if let Some(source) = produced_by.get(&e.estimate) {
-                            graph.add_edge(*source, cmp_node, ValueKind::Series);
-                        }
-                    }
+                    let other: BTreeSet<_> = rival
+                        .iter()
+                        .chain(extra)
+                        .map(|r| &r.target)
+                        .chain(estimated.iter().map(|e| &e.estimate))
+                        .filter_map(producers)
+                        .flatten()
+                        .copied()
+                        .filter(|id| !sources.is_some_and(|set| set.contains(id)))
+                        .collect();
+                    connect(&mut graph, Some(&other), cmp_node, ValueKind::Series);
                 }
             }
             _ => {}
         }
     }
 
-    if hir.exprs.iter().any(
-        |(_, e)| matches!(e, Expr::Call { callee, .. } if crate::hir::is_spin_coefficient(callee)),
-    ) {
-        let node = graph.add_node(PassNode {
-            pass: "sw.observables".into(),
-            label: "spin coupling coefficients".into(),
-            params: json!({}),
-            out_err: Err::exact(),
-            state: NodeState::Pending,
-        });
-        for m in &hir.sw_models {
-            if let Some(source) = produced_by.get(&m.name) {
-                graph.add_edge(*source, node, ValueKind::EffectiveOp);
-            }
-        }
-    }
     (model, graph)
 }
 

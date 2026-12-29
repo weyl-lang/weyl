@@ -1,0 +1,16 @@
+model D(S₃) smooth boundary toward ℤ₃
+
+given x, κ : small parameter
+
+-- Fixed rough top. Projector normalization, bulk gap J = 2.
+define H₀ ≔ doubleCylinder(S₃, 2)
+-- Subtract x times the subgroup test and κ times the group average on each bottom edge.
+define H ≔ boundaryFields(H₀, ℤ₃, x, κ)
+expand H_eff ≔ pCUT of H around H₀
+       to O(x¹¹) at κ = 0, to total order 6 in (x, κ) otherwise
+
+define e₀ ≔ boundaryDensity(H_eff)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ ≔ ω(0)
+estimate (x_c, zν) from Δ by dlog-Padé in x
+compare H_eff through total order 6 with exact diagonalization on L = 3, W = 1
