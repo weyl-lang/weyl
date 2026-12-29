@@ -722,10 +722,147 @@ fn bench_gate(update: bool, reference: BenchReference) -> Result<()> {
     Ok(())
 }
 
+fn nightly_replay(weylc: &str, program: &str, log: &str) -> Result<()> {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let mut child = Command::new(weylc)
+        .args(["mcp", program, "--log", log])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn `{weylc} mcp {program} --log {log}`"))?;
+
+    let mut stdin = child.stdin.take().context("child stdin not piped")?;
+    let stdout = child.stdout.take().context("child stdout not piped")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| -> Result<()> {
+        serde_json::to_writer(&mut *stdin, msg)?;
+        stdin.write_all(b"\n")?;
+        stdin.flush()?;
+        Ok(())
+    };
+
+    let recv = |lines: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+                want_id: u64|
+     -> Result<Value> {
+        for line in lines.by_ref() {
+            let line = line?;
+            let reply: Value = serde_json::from_str(&line)?;
+            if reply.get("id").and_then(Value::as_u64) == Some(want_id) {
+                if let Some(error) = reply.get("error") {
+                    bail!("request {want_id} failed: {error}");
+                }
+                return reply
+                    .get("result")
+                    .cloned()
+                    .with_context(|| format!("request {want_id} missing result"));
+            }
+        }
+        bail!("server closed before answering request {want_id}");
+    };
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                lines: &mut std::io::Lines<BufReader<std::process::ChildStdout>>,
+                rid: u64,
+                name: &str,
+                arguments: Value|
+     -> Result<Value> {
+        send(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )?;
+        let result = recv(lines, rid)?;
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            bail!("{name} refused: {:?}", result.get("content"));
+        }
+        result
+            .get("structuredContent")
+            .cloned()
+            .with_context(|| format!("{name} missing structuredContent"))
+    };
+
+    let session = (|| -> Result<Value> {
+        send(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": { "name": "nightly-replay", "version": "0" }
+                }
+            }),
+        )?;
+        recv(&mut lines, 1)?;
+        send(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )?;
+
+        let graph = call(&mut stdin, &mut lines, 2, "weyl.graph.inspect", json!({}))?
+            .get("graph")
+            .cloned()
+            .context("weyl.graph.inspect missing graph")?;
+        let submitted = call(
+            &mut stdin,
+            &mut lines,
+            3,
+            "weyl.schedule.submit",
+            json!({
+                "schema": "weyl.action/v1",
+                "kind": "schedule.submit",
+                "graph": graph,
+                "plan": [
+                    { "node": "cluster.eval", "params": { "order": 4, "alt_order": 2 } },
+                    { "node": "oracle.ed", "params": { "size_l": 4, "order": 2 } }
+                ],
+                "rationale": "nightly replay",
+                "budget": { "wall_minutes": 5 }
+            }),
+        )?;
+        let result = submitted
+            .get("result")
+            .cloned()
+            .context("weyl.schedule.submit missing result")?;
+        let run_id = submitted
+            .get("run_id")
+            .cloned()
+            .context("weyl.schedule.submit missing run_id")?;
+        call(
+            &mut stdin,
+            &mut lines,
+            4,
+            "weyl.run.telemetry",
+            json!({ "run_id": run_id }),
+        )?;
+        Ok(result)
+    })();
+
+    drop(stdin);
+    let status = child.wait()?;
+    let result = session?;
+    if result.get("status").and_then(Value::as_str) != Some("completed") {
+        bail!("nightly schedule did not complete: {result}");
+    }
+    if !status.success() {
+        bail!("weylc mcp exited with status {status}");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    const USAGE: &str =
-        "check-layers | write-grammar | bench-gate [--update | --against <git-ref>]";
+    const USAGE: &str = "check-layers | write-grammar | bench-gate [--update | --against <git-ref>] | nightly-replay <weylc> <program> <log>";
     match args.next().as_deref() {
         Some("check-layers") => check_layers(),
         Some("write-grammar") => grammar_table(true),
@@ -740,6 +877,21 @@ fn main() -> Result<()> {
             }
             Some(other) => bail!("unknown bench-gate option `{other}`. Usage: {USAGE}"),
         },
+        Some("nightly-replay") => {
+            let weylc = args
+                .next()
+                .with_context(|| format!("nightly-replay needs <weylc>. Usage: {USAGE}"))?;
+            let program = args
+                .next()
+                .with_context(|| format!("nightly-replay needs <program>. Usage: {USAGE}"))?;
+            let log = args
+                .next()
+                .with_context(|| format!("nightly-replay needs <log>. Usage: {USAGE}"))?;
+            if let Some(extra) = args.next() {
+                bail!("unexpected nightly-replay argument `{extra}`. Usage: {USAGE}");
+            }
+            nightly_replay(&weylc, &program, &log)
+        }
         Some(other) => bail!("unknown xtask subcommand `{other}`. Available: {USAGE}"),
         None => bail!("missing xtask subcommand. Usage: cargo run -p xtask -- <{USAGE}>"),
     }

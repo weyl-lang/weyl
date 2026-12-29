@@ -1,7 +1,7 @@
 //! The Pauli and stabilizer algebra against Stim-generated reference data.
 //!
 //! `tests/data/stim_vectors.json` holds products of signed Pauli strings and stabilizer
-//! generating sets computed by Stim (`tools/gen_stim_vectors.py`). Every one of them must
+//! generating sets computed by Stim. Every one of them must
 //! come out the same here: the product's string and phase, commutation, the rank of a
 //! generating set, which generators are products of which, and with what sign.
 

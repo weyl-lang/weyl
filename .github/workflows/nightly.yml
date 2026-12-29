@@ -145,7 +145,7 @@ jobs:
         run: |
           cargo +stable build --locked -p weylc
           rm -f "$RUNNER_TEMP/nightly_replay.jsonl"
-          python3 scripts/nightly_replay.py ./target/debug/weylc examples/toric_boundary.weyl "$RUNNER_TEMP/nightly_replay.jsonl"
+          cargo +stable run --locked -p xtask -- nightly-replay ./target/debug/weylc examples/toric_boundary.weyl "$RUNNER_TEMP/nightly_replay.jsonl"
           ./target/debug/weylc replay "$RUNNER_TEMP/nightly_replay.jsonl" --evidence "$RUNNER_TEMP/nightly_evidence.json"
 
       - uses: actions/upload-artifact@v7
