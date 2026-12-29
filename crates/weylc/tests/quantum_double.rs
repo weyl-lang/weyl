@@ -225,3 +225,32 @@ fn nonnormal_raw_three_cell_control() {
     let result = cylinder.verify(3, 6, &prediction(b));
     assert!(result.is_pass(), "{result:?}");
 }
+
+#[test]
+fn cylinder_backend_limits_are_checked_before_execution() {
+    let src = include_str!("../../../examples/ds3_boundary_pcut.weyl");
+    for (from, to) in [
+        ("total order 6", "total order 7"),
+        ("L = 3", "L = 4"),
+        ("S₃, 2", "S₃, 9"),
+        ("x¹¹", "x¹²"),
+    ] {
+        let source = src.replace(from, to);
+        let file = weyl_syntax::FileId(0);
+        let parsed = weyl_syntax::parse(&source, file);
+        assert!(
+            weyl_hir::elaborate(&parsed.syntax(), file)
+                .diagnostics
+                .is_empty(),
+            "{to}"
+        );
+        let checked = weylc::CompileSession::from_source("limits.weyl", source).check();
+        assert!(
+            checked
+                .diagnostics
+                .iter()
+                .any(|d| d.is_error() && d.code == weyl_syntax::DiagCode::E0412),
+            "{to}"
+        );
+    }
+}

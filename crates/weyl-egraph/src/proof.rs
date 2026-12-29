@@ -680,6 +680,17 @@ fn verify_structure<'a>(
             },
         ));
     }
+    if before.cylinder != after.cylinder {
+        return Err(RewriteRejection::type_not_preserved(
+            TypeMismatchCounterexample {
+                template: None,
+                check: "cylinder".into(),
+                expected: format!("{:?}", before.cylinder),
+                got: format!("{:?}", after.cylinder),
+                detail: "cylinder projectors or couplings changed".into(),
+            },
+        ));
+    }
     for axis in before.conserved_axes.iter().chain(&after.conserved_axes) {
         let violation = after
             .terms

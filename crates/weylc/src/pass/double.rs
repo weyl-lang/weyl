@@ -1,21 +1,60 @@
 //! Exact cylinder series and the independent microscopic comparison.
 use super::*;
 use serde_json::json;
-use weyl_hir::elaborate::double::DoubleBoundary;
-use weyl_oracle::quantum_double::{Cylinder, Prediction, stage_a};
+use weyl_hir::CylinderModel;
+use weyl_oracle::quantum_double::{self, DoubleRequest, DoubleRingSubmission, Poly, Prediction};
 use weyl_series::quantum_double::{Boundary, BoundarySeries, Polynomial};
 
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DoubleExpandParams {
+    effective: String,
+    density: String,
+    dispersion: String,
+    gap: String,
+    pure_order: u32,
+    total_order: u32,
+    compare_through: Option<u32>,
+    group: String,
+    subgroup: Vec<u32>,
+    bulk_gap: u32,
+    coset_dimension: usize,
+    pinned_dimension: usize,
+    rings: [[u32; 2]; 2],
+}
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DoubleOracleParams {
+    target: String,
+    density: String,
+    dispersion: String,
+    gap: String,
+    pure_order: u32,
+    total_order: u32,
+    circumference: u32,
+    order: u32,
+    hilbert_dimension: u32,
+    potts_length: u32,
+    directions: u32,
+    precision: String,
+}
 #[derive(Default)]
 pub(super) struct Expand;
 #[derive(Default)]
 pub(super) struct Compare;
-fn publish(cx: &mut PassCx, m: &DoubleBoundary, data: &BoundarySeries, pure: bool) {
+fn publish(
+    artifacts: &mut Artifacts,
+    m: &CylinderModel,
+    p: &DoubleExpandParams,
+    data: &BoundarySeries,
+    pure: bool,
+) {
     let mut write = |name: String, kind, poly: &Polynomial| {
         let kernel = if pure {
             TirKernel::SeriesTable {
                 var: m.x.to_string(),
                 coeffs: poly.values().cloned().collect(),
-                err: Err::perturbative(Trunc::box_trunc(&[(&m.x, m.pure + 1)])),
+                err: Err::perturbative(Trunc::box_trunc(&[(&m.x, p.pure_order + 1)])),
             }
         } else {
             let mut terms: Vec<_> = poly
@@ -27,30 +66,30 @@ fn publish(cx: &mut PassCx, m: &DoubleBoundary, data: &BoundarySeries, pure: boo
             TirKernel::MultiSeriesTable {
                 vars: vec![m.x.to_string(), m.kappa.to_string()],
                 terms,
-                err: Err::perturbative(Trunc::total_trunc(&[&m.x, &m.kappa], m.total + 1)),
+                err: Err::perturbative(Trunc::total_trunc(&[&m.x, &m.kappa], p.total_order + 1)),
             }
         };
-        cx.artifacts.push_tir_kernel(kernel.clone());
-        cx.artifacts.push_series(NamedSeries {
+        artifacts.push_tir_kernel(kernel.clone());
+        artifacts.push_series(NamedSeries {
             name,
             kind,
             kernel,
-            source: m.effective.to_string(),
+            source: p.effective.to_string(),
             fixed: BTreeMap::new(),
             slice: None,
             coefficient_coverage: vec![],
         });
     };
     write(
-        m.density.to_string(),
+        p.density.to_string(),
         SeriesKind::VacuumDensity {
-            density: Some(m.density.to_string()),
+            density: Some(p.density.to_string()),
             reference_shift: Rational::zero(),
         },
         &data.density,
     );
     let mut band = |label: &str, energy: &str, hops: &[Polynomial], gap: &Polynomial| {
-        let dispersion = format!("{}{label}", m.dispersion);
+        let dispersion = format!("{}{label}", p.dispersion);
         for (i, poly) in hops.iter().enumerate() {
             write(
                 format!("{dispersion}.t[{i}]"),
@@ -64,7 +103,7 @@ fn publish(cx: &mut PassCx, m: &DoubleBoundary, data: &BoundarySeries, pure: boo
             );
         }
         write(
-            format!("{}{energy}", m.gap),
+            format!("{}{energy}", p.gap),
             SeriesKind::DispersionPoint {
                 dispersion,
                 momentum: "0".into(),
@@ -80,26 +119,55 @@ fn publish(cx: &mut PassCx, m: &DoubleBoundary, data: &BoundarySeries, pure: boo
         band(".sign", ".sign", &sign.hopping, &sign.gap);
     }
 }
+fn other(b: &BoundarySeries) -> Polynomial {
+    // L=2: cos π=-1 with one antipode. L=3: 2cos(2π/3)=-1.
+    b.hopping[0]
+        .iter()
+        .map(|(&key, v)| (key, v.clone() - b.hopping[1][&key].clone()))
+        .collect()
+}
 impl Pass for Expand {
     const NAME: &'static str = "pcut.double";
-    type Params = scheduler::DeclaredParams;
-    fn run(&self, node: &mut PassNode, cx: &mut PassCx, _: &Self::Params) -> PassOutcome {
+    type Params = DoubleExpandParams;
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t = Instant::now();
-        let Some(m) = cx.hir.double_boundary().cloned() else {
+        let Some(m) = cx.sir.cylinder.as_ref() else {
             return cluster::pcut_failure(node, DiagCode::E0412, "missing cylinder".into());
         };
         let compute = || -> Result<_, String> {
-            let model = Boundary::new(&m.group, &m.subgroup, m.j)?;
-            let a = model.stage_a(m.pure as usize)?;
-            let b = model.stage_b(m.total as usize, None)?;
-            Ok((a, b))
+            let model = Boundary::new(&m.group, &m.subgroup, m.bulk_gap)?;
+            let a = model.stage_a(p.pure_order as usize)?;
+            let b = model.stage_b(p.total_order as usize, None)?;
+            let mut rings = vec![];
+            for circumference in 2..=p.compare_through.unwrap_or_default() {
+                let f = model.stage_b(p.total_order as usize, Some(circumference as usize))?;
+                let prediction = Prediction {
+                    other: Some(other(&f)),
+                    density: f.density,
+                    gap: f.gap,
+                    pinned: f.pinned,
+                    sign: f.sign.map(|s| {
+                        let momentum = other(&s);
+                        (s.gap, momentum)
+                    }),
+                };
+                rings.push(DoubleRingSubmission {
+                    circumference,
+                    prediction,
+                });
+            }
+            Ok((a, b, rings))
         };
-        let (a, b) = match compute() {
+        let (a, b, rings) = match compute() {
             Ok(data) => data,
             Err(e) => return cluster::pcut_failure(node, DiagCode::E0412, e),
         };
-        publish(cx, &m, &a, true);
-        publish(cx, &m, &b, false);
+        publish(&mut cx.artifacts, m, p, &a, true);
+        publish(&mut cx.artifacts, m, p, &b, false);
+        if !rings.is_empty() {
+            cx.artifacts
+                .insert_double_rings(p.effective.as_str().into(), rings);
+        }
         let mut rec = TelemetryRecord::done(
             &cx.run_id,
             Self::NAME,
@@ -126,15 +194,9 @@ impl Pass for Expand {
         }
     }
 }
-fn other(b: &BoundarySeries) -> Polynomial {
-    // L=2: cos π=-1 with one antipode. L=3: 2cos(2π/3)=-1.
-    b.hopping[0]
-        .iter()
-        .map(|(&key, v)| (key, v.clone() - b.hopping[1][&key].clone()))
-        .collect()
-}
-fn poly(cx: &PassCx, name: &str, pure: bool) -> Result<Polynomial, String> {
-    cx.series
+fn poly(artifacts: &Artifacts, name: &str, pure: bool) -> Option<Poly> {
+    artifacts
+        .series
         .iter()
         .filter(|s| s.name == name)
         .find_map(|s| match &s.kernel {
@@ -153,157 +215,44 @@ fn poly(cx: &PassCx, name: &str, pure: bool) -> Result<Polynomial, String> {
             ),
             _ => None,
         })
-        .ok_or_else(|| format!("missing series {name}"))
-}
-fn coefficient(p: &Polynomial, key: (usize, usize)) -> Rational {
-    p.get(&key).cloned().unwrap_or_default()
-}
-fn controls(cx: &PassCx, m: &DoubleBoundary) -> Result<Vec<(String, Verdict)>, String> {
-    let group = &m.group;
-    let model = Boundary::new(group, &m.subgroup, m.j)?;
-    let q = group.order as usize / m.subgroup.len();
-    let prediction = |pure| -> Result<_, String> {
-        Ok(Prediction {
-            density: poly(cx, &m.density, pure)?,
-            gap: poly(cx, &m.gap, pure)?,
-            pinned: if m.subgroup.len() > 1 {
-                Some(poly(cx, &format!("{}.pinned", m.gap), pure)?)
-            } else {
-                None
-            },
-            other: None,
-            sign: None,
-        })
-    };
-    let a = prediction(true)?;
-    let mut results = vec![("Potts ED".into(), stage_a(q, m.pure as usize, &a))];
-    if q == 2 {
-        let half = Rational::new_i64(1, 2).unwrap();
-        for i in 0..=m.pure {
-            let key = (i as usize, 0);
-            let e = FreeFermionOracle::exact_e0_coeff(i) * half.clone()
-                - if i < 2 {
-                    half.clone()
-                } else {
-                    Rational::zero()
-                };
-            if a.density[&key] != e
-                || a.gap[&key] != FreeFermionOracle::exact_gap_coeff(i) * half.clone()
-            {
-                return Err(format!("free-fermion disagreement at order {i}"));
-            }
-            for d in 0..=m.pure {
-                if poly(cx, &format!("{}.t[{d}]", m.dispersion), true)?[&key]
-                    != FreeFermionOracle::exact_hopping_coeff(d as i32, i) * half.clone()
-                {
-                    return Err(format!(
-                        "free-fermion hopping discrepancy at {i}, distance {d}"
-                    ));
-                }
-            }
-        }
-        results.push(("free fermions".into(), Verdict::Pass));
-    }
-    let b = prediction(false)?;
-    let raw = Cylinder {
-        order: group.order as usize,
-        mul: &group.mul,
-        inverse: &group.inv,
-        subgroup: &m.subgroup,
-        j: m.j as usize,
-    };
-    for l in 2..=m.compare.unwrap_or_default() as usize {
-        let n = m.total as usize;
-        let f = model.stage_b(n, Some(l))?;
-        let p = Prediction {
-            other: Some(other(&f)),
-            density: f.density,
-            gap: f.gap,
-            pinned: f.pinned,
-            sign: f.sign.map(|s| (s.gap.clone(), other(&s))),
-        };
-        for (u, v) in [(&b.density, &p.density), (&b.gap, &p.gap)]
-            .into_iter()
-            .chain(b.pinned.iter().zip(&p.pinned))
-        {
-            for (&key, value) in v {
-                if key.0 + key.1 < l && coefficient(u, key) != *value {
-                    return Err(format!("pre-wrap mismatch on L={l} at {key:?}"));
-                }
-            }
-        }
-        // Test the other momentum too. Up to order L-1, fold the
-        // thermodynamic hoppings onto the periodic ring before comparing.
-        for (suffix, zero, other) in std::iter::once(("", &p.gap, p.other.as_ref().unwrap()))
-            .chain(p.sign.iter().map(|(z, h)| (".sign", z, h)))
-        {
-            let gap = poly(cx, &format!("{}{suffix}", m.gap), false)?;
-            let hops = (0..=n)
-                .map(|d| poly(cx, &format!("{}{suffix}.t[{d}]", m.dispersion), false))
-                .collect::<Result<Vec<_>, _>>()?;
-            for (&key, expected) in other {
-                if key.0 + key.1 >= l {
-                    continue;
-                }
-                let folded = hops
-                    .iter()
-                    .enumerate()
-                    .fold(Rational::zero(), |acc, (d, t)| {
-                        let factor = if d == 0 {
-                            1
-                        } else if d % l == 0 {
-                            2
-                        } else if l == 2 {
-                            -2
-                        } else {
-                            -1
-                        };
-                        acc + coefficient(t, key) * Rational::from_i64(factor)
-                    });
-                if coefficient(&gap, key) != zero[&key] || folded != *expected {
-                    return Err(format!("pre-wrap dispersion mismatch on L={l} at {key:?}"));
-                }
-            }
-        }
-        results.push((format!("raw edge ED L={l}"), raw.verify(l, n, &p)));
-    }
-    Ok(results)
 }
 impl Pass for Compare {
     const NAME: &'static str = "oracle.double";
-    type Params = scheduler::DeclaredParams;
-    fn run(&self, node: &mut PassNode, cx: &mut PassCx, _: &Self::Params) -> PassOutcome {
+    type Params = DoubleOracleParams;
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t = Instant::now();
-        let Some(m) = cx.hir.double_boundary().cloned() else {
-            return cluster::pcut_failure(node, DiagCode::E0330, "missing cylinder".into());
+        let request = DoubleRequest {
+            density: &p.density,
+            dispersion: &p.dispersion,
+            gap: &p.gap,
+            pure_order: p.pure_order,
+            total_order: p.total_order,
+            circumference: p.circumference,
         };
-        let results = match controls(cx, &m) {
-            Ok(v) => v,
-            Err(e) => return cluster::pcut_failure(node, DiagCode::E0330, e),
-        };
-        let verdict = results
-            .iter()
-            .find(|(_, v)| matches!(v, Verdict::Fail(_)))
-            .or_else(|| results.iter().find(|(_, v)| !v.is_pass()))
-            .map_or(Verdict::Pass, |(_, v)| v.clone());
+        let quantum_double::DoubleCheck {
+            verdict,
+            results,
+            coverage,
+        } = quantum_double::check(
+            cx.sir.cylinder.as_ref(),
+            request,
+            |name, pure| poly(&cx.artifacts, name, pure),
+            cx.artifacts
+                .double_rings
+                .get(p.target.as_str())
+                .map_or(&[], Vec::as_slice),
+        );
         cx.artifacts.extend_verdicts(results.clone());
-        let through = m.compare.unwrap_or(1) - 1;
-        let q = m.group.order as usize / m.subgroup.len();
+        let through = p.circumference - 1;
         let mut comparisons = vec![];
         for s in &mut cx.artifacts.series {
             let pure = matches!(s.kernel, TirKernel::SeriesTable { .. });
-            let verified = verdict.is_pass()
-                && (!matches!(s.kind, SeriesKind::Hopping { .. })
-                    || pure && q == 2
-                    || s.name.contains(".pinned"));
-            let reached = if pure { m.pure } else { through.min(m.total) };
-            // At order 2 the two momenta on L=3 alias t[1] and t[2].
-            let checked = if verified {
-                Some(reached)
-            } else if verdict.is_pass() && !pure {
-                Some(reached.min(1))
-            } else {
-                None
+            let mobile = matches!(&s.kind,SeriesKind::Hopping{dispersion,..} if !dispersion.ends_with(".pinned"));
+            let checked = match (pure, mobile) {
+                (true, true) => coverage.pure_hopping,
+                (true, false) => coverage.pure,
+                (false, true) => coverage.mixed_hopping,
+                (false, false) => coverage.mixed,
             };
             s.mark_coverage(checked);
             comparisons.push(json!({"observable":s.name,"stage":if pure{"A"}else{"B"},"coefficient_coverage":s.coefficient_coverage}));
@@ -324,27 +273,125 @@ impl Pass for Compare {
         rec.oracle = Some(OracleTelemetry {
             kind: "quantum double ED".into(),
             verdict: rec.status.clone(),
-            observable: m.effective.to_string(),
+            observable: p.target.clone(),
             residual_slope: None,
             expected_slope: None,
-            first_bad_order: None,
+            first_bad_order: match &verdict {
+                Verdict::Fail(d) => d.first_bad_order,
+                _ => None,
+            },
             sectors: Some(json!(results)),
-            precision: Some("double-double".into()),
-            size_l: m.compare,
+            precision: Some(p.precision.clone()),
+            size_l: Some(p.circumference),
             comparisons: Some(json!(comparisons)),
             unreduced_control: Some(
-                json!({"finite_order":m.total,"directions":m.total+1,"through_before_wrap":through}),
+                json!({"finite_order":p.total_order,"directions":p.directions,"through_before_wrap":through}),
             ),
             ed_work: None,
             counterexample: None,
         });
-        node.state = if verdict.is_pass() {
-            NodeState::Done
-        } else {
-            NodeState::Failed
-        };
+        node.state = NodeState::Done;
         PassOutcome::Done {
             telemetry: Box::new(rec),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CompileSession;
+    use weyl_oracle::InconclusiveCause;
+
+    #[test]
+    fn declared_parameters_are_not_tunable() {
+        let scheduler = HeuristicScheduler::new();
+        for pass in ["pcut.double", "oracle.double"] {
+            scheduler.validate_step(pass, &json!({})).unwrap();
+            assert!(
+                scheduler
+                    .validate_step(pass, &json!({"total_order":1}))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn replay_checks_submissions_without_recomputing_them() {
+        let source = include_str!("../../../../examples/ds3_z3_boundary_pcut.weyl")
+            .replace("x¹¹", "x³")
+            .replace("total order 6", "total order 2")
+            .replace("L = 3", "L = 2");
+        let session = CompileSession::from_source("submission.weyl", source);
+        let run = |previous: Option<&crate::PipelineReport>| {
+            session
+                .run_targets(
+                    "test",
+                    &Default::default(),
+                    Default::default(),
+                    None,
+                    &["oracle.double".into()],
+                    previous,
+                )
+                .unwrap()
+        };
+        let mut initial = run(None);
+        assert!(initial.sir.terms.is_empty());
+        assert_eq!(initial.sir.cylinder.as_ref().unwrap().bulk_gap, 2);
+        assert_eq!(initial.artifacts.double_rings["H_eff"].len(), 1);
+        assert!(
+            initial.verdicts.iter().all(|(_, v)| v.is_pass()),
+            "{:?}",
+            initial.verdicts
+        );
+        for (name, pure) in ["ω.t[1]", "Δ", "e₀"]
+            .into_iter()
+            .flat_map(|name| [(name, true), (name, false)])
+        {
+            let i = initial
+                .series
+                .iter()
+                .position(|s| {
+                    s.name == name && pure == matches!(s.kernel, TirKernel::SeriesTable { .. })
+                })
+                .unwrap();
+            let original = initial.series[i].kernel.clone();
+            let value = match &mut initial.artifacts.series[i].kernel {
+                TirKernel::SeriesTable { coeffs, .. } => &mut coeffs[1],
+                TirKernel::MultiSeriesTable { terms, .. } => {
+                    &mut terms.iter_mut().find(|(key, _)| key == &[1, 0]).unwrap().1
+                }
+                _ => unreachable!(),
+            };
+            *value = value.clone() + Rational::one();
+            let report = run(Some(&initial));
+            assert!(
+                report
+                    .graph
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.pass == "oracle.double" && node.state == NodeState::Done)
+            );
+            assert!(
+                report
+                    .verdicts
+                    .iter()
+                    .any(|(_, v)| matches!(v,Verdict::Fail(d) if d.first_bad_order==Some(1))),
+                "{name}"
+            );
+            let telemetry = report.telemetry.last().unwrap().oracle.as_ref().unwrap();
+            assert_eq!(telemetry.verdict, "fail");
+            assert_eq!(telemetry.first_bad_order, Some(1));
+            initial.artifacts.series[i].kernel = original;
+        }
+        initial.artifacts.double_rings.remove("H_eff");
+        let report = run(Some(&initial));
+        assert!(report.verdicts.iter().any(|(_, v)| matches!(
+            v,
+            Verdict::Inconclusive {
+                cause: InconclusiveCause::MissingInput,
+                ..
+            }
+        )));
     }
 }

@@ -356,16 +356,6 @@ pub enum ModelFamily {
 }
 
 impl HirModule {
-    pub fn double_boundary(&self) -> Option<&crate::elaborate::double::DoubleBoundary> {
-        match &self.family {
-            ModelFamily::DoubleCylinder(spec) => Some(spec),
-            ModelFamily::Hamiltonian
-            | ModelFamily::Gauge(_)
-            | ModelFamily::Tensor(_)
-            | ModelFamily::Cohomology(_)
-            | ModelFamily::StringNet(_) => None,
-        }
-    }
     pub fn gauge(&self) -> Option<&std::sync::Arc<weyl_models::gauge_model::GaugeProgram>> {
         if let ModelFamily::Gauge(gauge) = &self.family {
             Some(gauge)

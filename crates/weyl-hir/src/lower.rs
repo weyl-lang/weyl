@@ -105,6 +105,49 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
         }
     }
 
+    let (cylinder, mut terms) = if let crate::ModelFamily::DoubleCylinder(spec) = &hir.family {
+        lattice_desc = format!(
+            "D({}) cylinder, rough top, subgroup {:?}, J={}",
+            spec.group.name, spec.subgroup, spec.j
+        );
+        (
+            Some(crate::CylinderModel {
+                group: spec.group.clone(),
+                subgroup: spec.subgroup.clone(),
+                bulk_gap: spec.j,
+                x: spec.x.clone(),
+                kappa: spec.kappa.clone(),
+            }),
+            Vec::new(),
+        )
+    } else {
+        (None, lower_templates(hir, expand_name))
+    };
+    // Fermion terms have no Pauli template; their model is `SirModel::fermi`.
+    if hir.sw_models().next().is_some() {
+        terms.retain(|t| !t.local.factors.is_empty());
+    }
+
+    SirModel {
+        cylinder,
+        duality: None,
+        conserved_axes: vec![],
+        name: hir
+            .model_title
+            .clone()
+            .unwrap_or_else(|| "unnamed_model".to_string()),
+        geometry: Geometry {
+            lattice_name,
+            description: lattice_desc,
+            boundaries,
+        },
+        terms,
+        topo,
+        fermi: hir.operator_pass_models().cloned().collect(),
+    }
+}
+
+fn lower_templates(hir: &HirModule, expand_name: Option<&str>) -> Vec<TermTemplate> {
     // Translation-invariant templates. The split into H₀ and V follows the `expand … of H
     // around H₀` declaration; without one, the conventional names are used.
     let theory = query::theory_of(hir);
@@ -145,36 +188,7 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
         terms = tilt.rotate(terms, hir.lattice.vertex_basis().map_or(1, |c| c.vertices));
     }
 
-    // Cylinder projectors live on group edges. The graph carries the
-    // subgroup and gap, without an identity-only Pauli placeholder.
-    if let Some(spec) = hir.double_boundary() {
-        terms.clear();
-        lattice_desc = format!(
-            "D({}) cylinder, rough top, subgroup {:?}, J={}",
-            spec.group.name, spec.subgroup, spec.j
-        );
-    }
-    // Fermion terms have no Pauli template; their model is `SirModel::fermi`.
-    if hir.sw_models().next().is_some() {
-        terms.retain(|t| !t.local.factors.is_empty());
-    }
-
-    SirModel {
-        duality: None,
-        conserved_axes: vec![],
-        name: hir
-            .model_title
-            .clone()
-            .unwrap_or_else(|| "unnamed_model".to_string()),
-        geometry: Geometry {
-            lattice_name,
-            description: lattice_desc,
-            boundaries,
-        },
-        terms,
-        topo,
-        fermi: hir.operator_pass_models().cloned().collect(),
-    }
+    terms
 }
 
 /// Deterministically lower a typed [`HirModule`] to `(SirModel, DeriveGraph)`.
@@ -195,12 +209,14 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         out_err: Err::exact(),
         state: NodeState::Done,
     });
-    if let Some(spec) = hir.double_boundary() {
+    if let crate::ModelFamily::DoubleCylinder(spec) = &hir.family {
         let colours = spec.group.order as usize / spec.subgroup.len();
         let eval = graph.add_node(PassNode {
             pass: "pcut.double".into(),
             label: spec.effective.clone(),
             params: json!({
+                "effective": spec.effective, "compare_through": spec.compare,
+                "density": spec.density, "dispersion": spec.dispersion, "gap": spec.gap,
                 "group": spec.group.name,
                 "subgroup": spec.subgroup,
                 "bulk_gap": spec.j,
@@ -237,6 +253,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 pass: "oracle.double".into(),
                 label: format!("ED({})", spec.effective).into(),
                 params: json!({
+                    "density": spec.density, "dispersion": spec.dispersion, "gap": spec.gap,
+                    "pure_order":spec.pure, "total_order":spec.total,
                     "target":spec.effective, "order":spec.total, "circumference":l,
                     "hilbert_dimension":spec.group.order.pow(2*l),
                     "potts_length":spec.pure+1, "directions":spec.total+1,

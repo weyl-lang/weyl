@@ -713,6 +713,24 @@ impl CompileSession {
             .diagnostics
             .extend(exact.gauge.diagnostics.iter().cloned());
         diagnostics.extend(crate::sw_observables::check(&module));
+        if let weyl_hir::ModelFamily::DoubleCylinder(m) = &module.family {
+            let supported =
+                weyl_series::quantum_double::supports(&m.group, &m.subgroup, m.j, m.pure, m.total)
+                    .and_then(|()| match m.compare {
+                        Some(l) => weyl_oracle::quantum_double::supports(
+                            &m.group,
+                            &m.subgroup,
+                            m.j,
+                            m.pure,
+                            m.total,
+                            l,
+                        ),
+                        None => Ok(()),
+                    });
+            if let Err(reason) = supported {
+                diagnostics.push(Diagnostic::error(weyl_syntax::DiagCode::E0412, reason));
+            }
+        }
         let mut symtft = weyl_symtft::SymTftFindings::default();
         let mut routes = weyl_lean::derivation::Routes::default();
         if !diagnostics.iter().any(|d| d.is_error()) {
@@ -1041,10 +1059,14 @@ impl CompileSession {
             {
                 // Combinations are source expressions. A direct PlanOverrides caller
                 // has the same empty parameter space as a scheduled MCP action.
-                if node.pass == "series.combine" && !extra.is_empty() {
+                if matches!(
+                    node.pass.as_str(),
+                    "series.combine" | "pcut.double" | "oracle.double"
+                ) && !extra.is_empty()
+                {
                     return Err(vec![Diagnostic::error(
                         weyl_syntax::DiagCode::E0412,
-                        "the inputs of a series combination are fixed by its definition",
+                        format!("the inputs of {} are fixed by its definition", node.pass),
                     )]);
                 }
                 for (k, v) in extra {

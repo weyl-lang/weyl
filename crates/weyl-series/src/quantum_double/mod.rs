@@ -93,6 +93,19 @@ pub struct Boundary<'a> {
     j: i32,
     q: usize,
 }
+/// Check both expansion budgets without constructing any ring basis.
+pub fn supports(
+    group: &FinGroup,
+    subgroup: &[u32],
+    j: u32,
+    pure: u32,
+    total: u32,
+) -> Result<(), String> {
+    let model = Boundary::new(group, subgroup, j)?;
+    potts::supports(model.q, pure as usize)?;
+    flux::supports(&model, total as usize, (total as usize).saturating_add(1))
+}
+
 impl<'a> Boundary<'a> {
     pub fn new(group: &'a FinGroup, subgroup: &'a [u32], j: u32) -> Result<Self, String> {
         if j == 0

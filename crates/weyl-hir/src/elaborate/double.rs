@@ -129,9 +129,6 @@ fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
             "boundaryFields requires the cylinder and two declared small parameters".into(),
         );
     }
-    if group.order > 32 {
-        return Err("cylinder basis supports groups of order at most 32".into());
-    }
     let subgroup = if matches!(k,Term::Set(elements) if matches!(elements.as_slice(),[v] if v.integer()==Some(1)))
     {
         vec![0]
@@ -149,7 +146,6 @@ fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
         }
         selected
     };
-    let q = group.order as usize / subgroup.len();
     if j == 1 && !group.is_normal_subgroup(&subgroup) {
         return Err("a non-normal boundary at J=1 can mix resonant flux and colour excitations; increase J > 1 or restrict to a normal subgroup boundary".into());
     }
@@ -182,16 +178,14 @@ fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
     else {
         return Err("expected a remainder and a total order".into());
     };
-    if !matches!(q, 2..=6)
-        || j > i32::MAX as u32 / 16
-        || !(3..=if q > 3 { 9 } else { 11 }).contains(r)
-        || !(1..=6).contains(n)
+    if *r == 0
+        || *n == u32::MAX
         || variable != &x
         || variables != &[x.clone(), kappa.clone()]
         || !matches!(pure.point.as_deref(),Some([p]) if p.names==[kappa.clone()] && p.value.numerator=="0" && p.value.denominator.is_none())
         || total.point.is_some()
     {
-        return Err("expected a supported Potts order at zero bulk coupling and total order 1–6 in the declared coupling pair".into());
+        return Err("expected a pure order at zero bulk coupling and a total order in the declared coupling pair".into());
     }
     let effective = exp.name.clone();
     if of != &effective
@@ -242,14 +236,11 @@ fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
         let [(_, l), (_, 1)] = ed.sizes.as_slice() else {
             return Err("expected circumference and height 1".into());
         };
-        if !(2..=3).contains(l)
-            || !ed.at.is_empty()
+        if !ed.at.is_empty()
             || !ed.sectors.is_empty()
-            || group.order > 6
-            || j > 8
             || ed.precision == Some(ast_stmt::Arithmetic::F64)
         {
-            return Err("raw double-double ED supports L=2,3 and W=1, |G|≤6, J≤8".into());
+            return Err("expected double-double ED without fixed couplings or sectors".into());
         }
         compare = Some(*l);
         elab.module.items[idx] = Item::Compare(cmp);

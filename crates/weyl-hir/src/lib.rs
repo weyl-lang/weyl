@@ -33,12 +33,12 @@ pub use lower::{lower_sir_for_expand, lower_to_sir};
 pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeDb};
 pub use sir::{
     BosePower, BoundarySpec, CellModes, ClusterGeometry, ClusterSymmetry,
-    CompletedLatticeExpansion, CovariantCouplings, DeriveGraph, EffectiveHamiltonian, FermiSwModel,
-    FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor, LocalOp, MixedPoly, MixedWord, NodeId,
-    NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm, SirModel, SpinPower, SpinRotations,
-    SpinSite, SwLattice, SymmetryGenerator, TermTags, TermTemplate, TopoData, ValueKind, dump_sir,
-    fermi_poly, fermi_terms, format_fermi_terms, mixed_poly, mixed_poly_with_bose_caps,
-    mixed_terms,
+    CompletedLatticeExpansion, CovariantCouplings, CylinderModel, DeriveGraph,
+    EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor,
+    LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm,
+    SirModel, SpinPower, SpinRotations, SpinSite, SwLattice, SymmetryGenerator, TermTags,
+    TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly, fermi_terms, format_fermi_terms,
+    mixed_poly, mixed_poly_with_bose_caps, mixed_terms,
 };
 
 #[cfg(test)]

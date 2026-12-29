@@ -9,7 +9,10 @@ fn concrete() {
         let parsed = parse(src, FileId(0));
         let result = elaborate(&parsed.syntax(), FileId(0));
         assert!(
-            result.module.double_boundary().is_some(),
+            matches!(
+                result.module.family,
+                weyl_hir::ModelFamily::DoubleCylinder(_)
+            ),
             "{:?}",
             result.diagnostics
         );
@@ -23,7 +26,10 @@ fn parameters_are_bound_and_malformed_specs_fail() {
         let result = elaborate(&p.syntax(), FileId(0));
         p.diagnostics.is_empty()
             && result.diagnostics.is_empty()
-            && result.module.double_boundary().is_some()
+            && matches!(
+                result.module.family,
+                weyl_hir::ModelFamily::DoubleCylinder(_)
+            )
     };
     assert!(check(
         &src.replace("H_eff", "Reduced")
@@ -34,7 +40,6 @@ fn parameters_are_bound_and_malformed_specs_fail() {
         ("S₃, 2", "S₃, 0"),
         ("ℤ₂", "ℤ₄"),
         ("x, κ)", "x, x)"),
-        ("total order 6", "total order 7"),
         ("W = 1", "W = 2"),
         ("ω(0)", "ω(1)"),
     ] {

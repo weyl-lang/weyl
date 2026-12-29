@@ -254,15 +254,19 @@ fn bounds(model: &Boundary<'_>, n: usize, l: usize, pcut: &PcutExpansion) -> (Bi
     // norm may additionally cost a factor up to q².
     (den, height * BigUint::from(model.q * model.q))
 }
+pub(super) fn supports(model: &Boundary<'_>, n: usize, l: usize) -> Result<(), String> {
+    if !(1..=6).contains(&n) || !(2..=8).contains(&l) || model.q > 8 || model.group.order > 32 {
+        return Err("flux expansion exceeds the packed ring budget".into());
+    }
+    Ok(())
+}
 pub(super) fn series(
     model: &Boundary<'_>,
     n: usize,
     circumference: Option<usize>,
 ) -> Result<BoundarySeries, String> {
     let l = circumference.unwrap_or(n + 1);
-    if !(1..=6).contains(&n) || !(2..=8).contains(&l) || model.q > 8 || model.group.order > 32 {
-        return Err("flux expansion exceeds the packed ring budget".into());
-    }
+    supports(model, n, l)?;
     let j = model.j;
     let pcut = PcutExpansion::with_order(&[-j, -2, -1, 0, 1, 2, j], n as u32);
     let regular = model.q == 6 && model.group.order == 6 && !model.group.is_abelian();

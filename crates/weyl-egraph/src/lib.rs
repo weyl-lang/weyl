@@ -653,6 +653,7 @@ mod tests {
             },
             terms,
             topo: None,
+            cylinder: None,
             fermi: Vec::new(),
         }
     }

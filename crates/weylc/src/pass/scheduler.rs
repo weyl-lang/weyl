@@ -33,6 +33,7 @@ impl PassCx {
                 matches!(
                     node.pass.as_str(),
                     "pcut.coeffs"
+                        | "pcut.double"
                         | "cluster.eval"
                         | "sw.expand"
                         | "pcut.operator"
@@ -410,8 +411,8 @@ static PASSES: [RegisteredPass; 18] = [
     },
     RegisteredPass::gate::<DeclaredParams>(GATE_UNCERTAINTY),
     RegisteredPass::gate::<FallbackParams>(GATE_FALLBACK),
-    RegisteredPass::tunable::<double::Expand>(),
-    RegisteredPass::tunable::<double::Compare>(),
+    RegisteredPass::restricted::<double::Expand, DeclaredParams>(),
+    RegisteredPass::restricted::<double::Compare, DeclaredParams>(),
 ];
 
 fn registered(name: &str) -> Option<&'static RegisteredPass> {

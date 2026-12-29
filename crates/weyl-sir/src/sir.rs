@@ -1051,9 +1051,21 @@ pub enum Duality {
     Hadamard,
 }
 
+/// Projectors on group edges with a fixed rough top rim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CylinderModel {
+    pub group: weyl_group::FinGroup,
+    pub subgroup: Vec<u32>,
+    pub bulk_gap: u32,
+    pub x: SmolStr,
+    pub kappa: SmolStr,
+}
+
 /// Complete SIR symbolic model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SirModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cylinder: Option<CylinderModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duality: Option<Duality>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

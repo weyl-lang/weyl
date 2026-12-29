@@ -198,6 +198,8 @@ pub struct Artifacts {
     pub tir_kernels: Table<TirKernel>,
     /// Every computed series under the name the program gave it.
     pub series: Table<NamedSeries>,
+    #[serde(skip)]
+    pub double_rings: OwnedMap<SmolStr, Vec<weyl_oracle::quantum_double::DoubleRingSubmission>>,
     /// Extrapolated numbers with their measured spread.
     pub estimates: Table<Estimate>,
     /// Stage B critical analyses at fixed `J` and small parameters, failed ones included.
@@ -246,6 +248,7 @@ impl Artifacts {
         self.expansion_inputs.clear();
         self.tir_kernels.invalidate(stale);
         self.series.invalidate(stale);
+        self.double_rings.invalidate(stale);
         self.estimates.invalidate(stale);
         self.critical.invalidate(stale);
         self.verdicts.invalidate(stale);
@@ -270,6 +273,8 @@ impl Artifacts {
         self.tir_kernels
             .clone_owned_from(&previous.tir_kernels, expansion);
         self.series.clone_owned_from(&previous.series, expansion);
+        self.double_rings
+            .clone_owned_from(&previous.double_rings, expansion);
         self.estimates
             .clone_owned_from(&previous.estimates, expansion);
         self.critical
@@ -342,6 +347,14 @@ impl Artifacts {
         values: impl IntoIterator<Item = (String, Rational)>,
     ) {
         self.observables.extend_owned(self.active_owner, values);
+    }
+    pub(super) fn insert_double_rings(
+        &mut self,
+        key: SmolStr,
+        rings: Vec<weyl_oracle::quantum_double::DoubleRingSubmission>,
+    ) {
+        self.double_rings
+            .insert_owned(self.active_owner, key, rings);
     }
     pub(crate) fn push_series(&mut self, value: NamedSeries) {
         self.series.push_owned(self.active_owner, value);

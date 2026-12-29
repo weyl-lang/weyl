@@ -157,10 +157,14 @@ impl Chain {
         e.into_iter().flatten().collect()
     }
 }
-pub(super) fn series(q: usize, pinned: bool, n: usize) -> Result<BoundarySeries, String> {
+pub(super) fn supports(q: usize, n: usize) -> Result<(), String> {
     if !(2..=10).contains(&n) || q > 6 || q > 3 && n > 8 {
         return Err("Potts order outside the sparse basis budget".into());
     }
+    Ok(())
+}
+pub(super) fn series(q: usize, pinned: bool, n: usize) -> Result<BoundarySeries, String> {
+    supports(q, n)?;
     let ring = |sector, l| {
         let chain = Chain {
             l,

@@ -10,7 +10,7 @@ use weyl_num::{Rational, dd::Dd as D};
 use weyl_tir::Precision;
 
 pub type Poly = BTreeMap<(usize, usize), Rational>;
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Prediction {
     pub density: Poly,
     pub gap: Poly,
@@ -391,7 +391,7 @@ fn ray(poly: &Poly, r: usize, x: D, k: D) -> D {
     }
     sum
 }
-fn check(name: &str, values: &[D], poly: &Poly, x: D, k: D) -> Result<(), Box<Verdict>> {
+fn check_ray(name: &str, values: &[D], poly: &Poly, x: D, k: D) -> Result<(), Box<Verdict>> {
     for (r, &v) in values.iter().enumerate() {
         let diff = (v - ray(poly, r, x, k)).abs().to_f64();
         if !diff.is_finite() || diff > 1e-15 {
@@ -417,15 +417,44 @@ fn density(vac: &[D], l: usize) -> Vec<D> {
     e
 }
 
+fn potts_supported(q: usize, n: usize) -> bool {
+    (2..=6).contains(&q) && (2..=10).contains(&n) && (q <= 3 || n <= 8)
+}
+fn edge_supported(q: usize, j: usize, n: usize, l: usize) -> bool {
+    (2..=3).contains(&l) && (2..=6).contains(&q) && (1..=8).contains(&j) && (1..=6).contains(&n)
+}
+pub fn supports(
+    group: &weyl_group::FinGroup,
+    subgroup: &[u32],
+    j: u32,
+    pure: u32,
+    total: u32,
+    compare: u32,
+) -> Result<(), String> {
+    if subgroup.is_empty() || !potts_supported(group.order as usize / subgroup.len(), pure as usize)
+    {
+        return Err("Potts basis exceeds budget".into());
+    }
+    if !edge_supported(
+        group.order as usize,
+        j as usize,
+        total as usize,
+        compare as usize,
+    ) {
+        return Err("raw double-double ED supports L=2,3, |G|≤6, J=1–8 and total order 1–6".into());
+    }
+    Ok(())
+}
+
 pub fn stage_a(q: usize, n: usize, p: &Prediction) -> Verdict {
-    if !(2..=6).contains(&q) || !(2..=10).contains(&n) || q > 3 && n > 8 {
+    if !potts_supported(q, n) {
         return undecided("Potts basis exceeds budget".into());
     }
     let run = || -> Result<(), Box<Verdict>> {
         let l = n + 1;
         let mut b = potts(q, l, false);
         let vac = b.expansion(n, l, 0, D::ONE, D::ZERO).map_err(undecided)?;
-        check(
+        check_ray(
             "Potts density",
             &density(&vac, l),
             &p.density,
@@ -445,12 +474,12 @@ pub fn stage_a(q: usize, n: usize, p: &Prediction) -> Verdict {
             *a = d((l - s) * q) - d(l);
         }
         let e = b.expansion(n, l, 1, D::ONE, D::ZERO).map_err(undecided)?;
-        check("Potts gap", &difference(&e, &vac), &p.gap, D::ONE, D::ZERO)?;
+        check_ray("Potts gap", &difference(&e, &vac), &p.gap, D::ONE, D::ZERO)?;
         if let Some(pin) = &p.pinned {
             let e = potts(q, l, true)
                 .expansion(n, l, 1, D::ONE, D::ZERO)
                 .map_err(undecided)?;
-            check("pinned gap", &difference(&e, &vac), pin, D::ONE, D::ZERO)?;
+            check_ray("pinned gap", &difference(&e, &vac), pin, D::ONE, D::ZERO)?;
         }
         Ok(())
     };
@@ -459,8 +488,7 @@ pub fn stage_a(q: usize, n: usize, p: &Prediction) -> Verdict {
 impl Cylinder<'_> {
     pub fn verify(&self, l: usize, n: usize, p: &Prediction) -> Verdict {
         let q = self.order;
-        if !(2..=3).contains(&l)
-            || !(2..=6).contains(&q)
+        if !edge_supported(q, self.j, n, l)
             || self.mul.len() != q * q
             || self.inverse.len() != q
             || self
@@ -472,9 +500,6 @@ impl Cylinder<'_> {
             || self.subgroup.first() != Some(&0)
             || self.subgroup.len() >= q
             || !self.subgroup.windows(2).all(|pair| pair[0] < pair[1])
-            || self.j == 0
-            || self.j > 8
-            || !(1..=6).contains(&n)
             || p.pinned.is_some() != (self.subgroup.len() > 1)
         {
             return undecided("unsupported cylinder dimensions or group data".into());
@@ -526,7 +551,7 @@ impl Cylinder<'_> {
                     } else {
                         difference(&values, &vacuum[i])
                     };
-                    check(name, &prediction, poly, x, k)?;
+                    check_ray(name, &prediction, poly, x, k)?;
                     // Independent nonzero-coupling Lanczos residual test.
                     if i == 0 || i == n {
                         let mut prev = None;
@@ -552,6 +577,305 @@ impl Cylinder<'_> {
             Ok(())
         };
         run().map_or_else(|v| *v, |()| Verdict::Pass)
+    }
+}
+
+/// Submitted values at the two inequivalent momenta of a two- or three-cell ring.
+#[derive(Debug, Clone)]
+pub struct DoubleRingSubmission {
+    pub circumference: u32,
+    pub prediction: Prediction,
+}
+
+pub struct DoubleRequest<'a> {
+    pub density: &'a str,
+    pub dispersion: &'a str,
+    pub gap: &'a str,
+    pub pure_order: u32,
+    pub total_order: u32,
+    pub circumference: u32,
+}
+
+pub struct DoubleCoverage {
+    pub pure: Option<u32>,
+    pub pure_hopping: Option<u32>,
+    pub mixed: Option<u32>,
+    pub mixed_hopping: Option<u32>,
+}
+
+pub struct DoubleCheck {
+    pub verdict: Verdict,
+    pub results: Vec<(String, Verdict)>,
+    pub coverage: DoubleCoverage,
+}
+
+fn coeff(poly: &Poly, key: (usize, usize)) -> Rational {
+    poly.get(&key).cloned().unwrap_or_default()
+}
+
+struct Band {
+    gap: Poly,
+    hops: Vec<Poly>,
+}
+
+impl Band {
+    fn zero(&self, key: (usize, usize)) -> Rational {
+        self.hops
+            .iter()
+            .enumerate()
+            .fold(Rational::zero(), |sum, (d, t)| {
+                sum + coeff(t, key) * Rational::from_i64(if d == 0 { 1 } else { 2 })
+            })
+    }
+    fn folded(&self, key: (usize, usize), l: usize) -> Rational {
+        self.hops
+            .iter()
+            .enumerate()
+            .fold(Rational::zero(), |sum, (d, t)| {
+                // 2 cos(2πd/L), with only one on-site term.
+                let factor = if d == 0 {
+                    1
+                } else if d % l == 0 {
+                    2
+                } else if l == 2 {
+                    -2
+                } else {
+                    -1
+                };
+                sum + coeff(t, key) * Rational::from_i64(factor)
+            })
+    }
+}
+
+fn fermions(n: u32, density: &Poly, band: &Band) -> Verdict {
+    use crate::FreeFermionOracle as F;
+    let half = Rational::new_i64(1, 2).unwrap();
+    for i in 0..=n {
+        let key = (i as usize, 0);
+        let e = F::exact_e0_coeff(i) * half.clone()
+            - if i < 2 {
+                half.clone()
+            } else {
+                Rational::zero()
+            };
+        if coeff(density, key) != e || coeff(&band.gap, key) != F::exact_gap_coeff(i) * half.clone()
+        {
+            return failure(
+                "density or gap",
+                key.0,
+                format!("free-fermion disagreement at order {i}"),
+            );
+        }
+        for (d, t) in band.hops.iter().enumerate() {
+            if coeff(t, key) != F::exact_hopping_coeff(d as i32, i) * half.clone() {
+                return failure(
+                    "hopping",
+                    key.0,
+                    format!("free-fermion disagreement at order {i}, distance {d}"),
+                );
+            }
+        }
+    }
+    Verdict::Pass
+}
+
+struct Thermodynamic {
+    density: Poly,
+    pinned: Option<Poly>,
+    mobile: Band,
+    sign: Option<Band>,
+}
+
+impl Thermodynamic {
+    fn compare_ring(&self, l: usize, n: usize, f: &Prediction) -> Result<Verdict, String> {
+        let missing = || format!("incomplete ring submission for L={l}");
+        let mut bands = vec![(&self.mobile, &f.gap, f.other.as_ref().ok_or_else(missing)?)];
+        if let Some(s) = &self.sign {
+            let (zero, other) = f.sign.as_ref().ok_or_else(missing)?;
+            bands.push((s, zero, other));
+        }
+        if self.pinned.is_some() && f.pinned.is_none() {
+            return Err(missing());
+        }
+
+        for r in 0..=n {
+            for k in 0..=r {
+                let key = (r - k, k);
+                if r < l
+                    && (coeff(&self.density, key) != coeff(&f.density, key)
+                        || self
+                            .pinned
+                            .as_ref()
+                            .zip(f.pinned.as_ref())
+                            .is_some_and(|(u, v)| coeff(u, key) != coeff(v, key)))
+                {
+                    return Ok(failure(
+                        "density or pinned gap",
+                        r,
+                        format!("pre-wrap mismatch on L={l} at {key:?}"),
+                    ));
+                }
+                for (band, zero, other) in &bands {
+                    if band.zero(key) != coeff(&band.gap, key)
+                        || r < l
+                            && (coeff(&band.gap, key) != coeff(zero, key)
+                                || band.folded(key, l) != coeff(other, key))
+                    {
+                        return Ok(failure(
+                            "dispersion",
+                            r,
+                            format!("dispersion mismatch on L={l} at {key:?}"),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(Verdict::Pass)
+    }
+}
+
+/// Read the submitted thermodynamic series and finite rings. A missing table
+/// differs from a zero coefficient in a sparse table.
+pub fn check(
+    model: Option<&weyl_sir::CylinderModel>,
+    p: DoubleRequest<'_>,
+    series: impl Fn(&str, bool) -> Option<Poly>,
+    rings: &[DoubleRingSubmission],
+) -> DoubleCheck {
+    let mut results = vec![];
+    let q = model.and_then(|m| (m.group.order as usize).checked_div(m.subgroup.len()));
+    let mut run = || -> Result<(), String> {
+        let m = model.ok_or("missing cylinder")?;
+        let q = q.ok_or("missing subgroup")?;
+        let pinned = m.subgroup.len() > 1;
+        let sign = q == 6 && m.group.order == 6 && !m.group.is_abelian();
+        let read =
+            |name: &str, pure| series(name, pure).ok_or_else(|| format!("missing series {name}"));
+        let band = |suffix: &str, pure: bool| -> Result<Band, String> {
+            let n = if pure { p.pure_order } else { p.total_order };
+            Ok(Band {
+                gap: read(&format!("{}{suffix}", p.gap), pure)?,
+                hops: (0..=n)
+                    .map(|d| read(&format!("{}{suffix}.t[{d}]", p.dispersion), pure))
+                    .collect::<Result<_, _>>()?,
+            })
+        };
+        let pin = |pure, results: &mut Vec<(String, Verdict)>| -> Result<Option<Poly>, String> {
+            if !pinned {
+                return Ok(None);
+            }
+            let gap = read(&format!("{}.pinned", p.gap), pure)?;
+            let hop = read(&format!("{}.pinned.t[0]", p.dispersion), pure)?;
+            if let Some(order) = gap
+                .keys()
+                .chain(hop.keys())
+                .filter(|&&k| coeff(&gap, k) != coeff(&hop, k))
+                .map(|k| k.0 + k.1)
+                .min()
+            {
+                // The pinned band has only an on-site amplitude.
+                results.push((
+                    "pinned".into(),
+                    failure(
+                        "pinned hopping",
+                        order,
+                        "pinned amplitude differs from gap".into(),
+                    ),
+                ));
+            }
+            Ok(Some(gap))
+        };
+        let a = band("", true)?;
+        let potts = Prediction {
+            density: read(p.density, true)?,
+            gap: a.gap.clone(),
+            pinned: pin(true, &mut results)?,
+            other: None,
+            sign: None,
+        };
+        results.push(("Potts ED".into(), stage_a(q, p.pure_order as usize, &potts)));
+        if let Some(r) =
+            (0..=p.pure_order as usize).find(|&r| a.zero((r, 0)) != coeff(&a.gap, (r, 0)))
+        {
+            results.push((
+                "dispersion".into(),
+                failure(
+                    "Potts dispersion",
+                    r,
+                    "zero-momentum hopping sum differs from gap".into(),
+                ),
+            ));
+        }
+        if q == 2 {
+            results.push((
+                "free fermions".into(),
+                fermions(p.pure_order, &potts.density, &a),
+            ));
+        }
+        let bulk = Thermodynamic {
+            density: read(p.density, false)?,
+            mobile: band("", false)?,
+            pinned: pin(false, &mut results)?,
+            sign: sign.then(|| band(".sign", false)).transpose()?,
+        };
+        let raw = Cylinder {
+            order: m.group.order as usize,
+            mul: &m.group.mul,
+            inverse: &m.group.inv,
+            subgroup: &m.subgroup,
+            j: m.bulk_gap as usize,
+        };
+        for l in 2..=p.circumference {
+            let missing = || format!("missing ring submission for L={l}");
+            let f = &rings
+                .iter()
+                .find(|r| r.circumference == l)
+                .ok_or_else(missing)?
+                .prediction;
+            let l = l as usize;
+            let n = p.total_order as usize;
+            let comparison = bulk.compare_ring(l, n, f)?;
+            if !comparison.is_pass() {
+                results.push((format!("dispersion and pre-wrap L={l}"), comparison));
+                return Ok(());
+            }
+            results.push((format!("raw edge ED L={l}"), raw.verify(l, n, f)));
+        }
+        Ok(())
+    };
+    if let Err(reason) = run() {
+        results.push((
+            "cylinder inputs".into(),
+            Verdict::Inconclusive {
+                cause: InconclusiveCause::MissingInput,
+                reason,
+            },
+        ));
+    }
+    let verdict = results
+        .iter()
+        .map(|(_, v)| v)
+        .min_by_key(|v| match v {
+            Verdict::Fail(d) => (0, d.first_bad_order),
+            Verdict::Pass => (2, None),
+            _ => (1, None),
+        })
+        .cloned()
+        .unwrap_or(Verdict::Pass);
+    let pure = verdict.is_pass().then_some(p.pure_order);
+    let mixed = verdict
+        .is_pass()
+        .then_some(p.total_order.min(p.circumference.saturating_sub(1)));
+    DoubleCheck {
+        verdict,
+        results,
+        coverage: DoubleCoverage {
+            pure,
+            pure_hopping: pure.filter(|_| q == Some(2)),
+            mixed,
+            // At order two the L=3 momenta alias t[1] and t[2].
+            mixed_hopping: mixed.map(|r| r.min(1)),
+        },
     }
 }
 

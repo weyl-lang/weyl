@@ -422,6 +422,7 @@ mod tests {
             },
             terms: vec![],
             topo: None,
+            cylinder: None,
             fermi: Vec::new(),
         }
     }
