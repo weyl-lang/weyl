@@ -43,7 +43,7 @@ fn within_budget(x: &PauliPolynomial, y: &PauliPolynomial) -> bool {
 }
 
 /// `x · y`, unless it may exceed the normal-form budget.
-fn bounded_mul(x: &PauliPolynomial, y: &PauliPolynomial) -> Option<PauliPolynomial> {
+pub(super) fn bounded_mul(x: &PauliPolynomial, y: &PauliPolynomial) -> Option<PauliPolynomial> {
     within_budget(x, y).then(|| x.mul(y))
 }
 

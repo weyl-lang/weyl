@@ -20,6 +20,15 @@ impl Elaborator {
         self.module.items[item_id] = Item::Claim(ClaimDecl { clauses, operands });
     }
 
+    fn undecided_claim(&mut self, span: Span, reason: impl Into<String>) {
+        let reason = reason.into();
+        self.artifacts.undecided_claims.push((span, reason.clone()));
+        self.diagnostics.push(
+            Diagnostic::warning(DiagCode::E0341, reason)
+                .with_primary_label(span, "claim remains unverified"),
+        );
+    }
+
     pub(super) fn elaborate_clause(
         &mut self,
         claim: ast::claim::Claim,
@@ -136,8 +145,10 @@ impl Elaborator {
                         self.check_equation_indices(lhs_id, rhs_id, span);
                         *exprs = Some((lhs_id, rhs_id));
                     } else {
-                        return;
+                        self.undecided_claim(span, "missing expression for a relation");
                     }
+                } else {
+                    self.undecided_claim(span, "cohomology relation outside a cohomology model");
                 }
             }
             Claim::Conservation { target, charges } => {
@@ -160,9 +171,11 @@ impl Elaborator {
                         place: place.clone(),
                         span,
                     });
+                } else {
+                    self.undecided_claim(span, "condensation needs an explicit set of anyons");
                 }
             }
-            _ => {}
+            _ => self.undecided_claim(span, "no Hamiltonian checker for this model-specific claim"),
         }
         clauses.extend(kinds);
     }
@@ -235,6 +248,13 @@ impl Elaborator {
             matches!(
                 p,
                 Property::Exact
+                    | Property::GInjective
+                    | Property::DepthUnitary(_)
+                    | Property::Allowed
+                    | Property::Forbidden
+                    | Property::AntiHermitian
+                    | Property::Unitary
+                    | Property::Projector
                     | Property::Hermitian
                     | Property::Hamiltonian
                     | Property::Local
@@ -304,6 +324,49 @@ impl Elaborator {
         let hamiltonian = props.contains(&Property::Hamiltonian);
         let wants_herm = hamiltonian || props.contains(&Property::Hermitian);
         let wants_local = props.contains(&Property::Local);
+        for property in props {
+            use weyl_canonical::OperatorAlgebra;
+            let valid = match property {
+                Property::Unitary | Property::Projector | Property::AntiHermitian => {
+                    let poly = body.and_then(|id| self.pauli_normalize(id));
+                    match (property, poly) {
+                        (Property::Unitary, Some(p)) => super::pauli::bounded_mul(&p.adjoint(), &p)
+                            .map(|product| product == super::pauli::PauliPolynomial::identity()),
+                        (Property::Projector, Some(p)) => super::pauli::bounded_mul(&p, &p)
+                            .map(|product| product == *p && p.adjoint() == *p),
+                        (Property::AntiHermitian, Some(p)) => Some(p.adjoint() == p.neg()),
+                        (Property::AntiHermitian, None)
+                            if typed
+                                .as_ref()
+                                .and_then(|t| t.ty.op_in(&self.module.interner))
+                                .is_some_and(|op| op.herm == weyl_types::Herm::AntiHerm) =>
+                        {
+                            Some(true)
+                        }
+                        _ => None,
+                    }
+                }
+                Property::GInjective
+                | Property::DepthUnitary(_)
+                | Property::Allowed
+                | Property::Forbidden => None,
+                _ => continue,
+            };
+            match valid {
+                Some(true) => {}
+                Some(false) => self.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0341,
+                        format!("the normal form of `{target}` refutes {property:?}"),
+                    )
+                    .with_primary_label(span, "false property"),
+                ),
+                None => self.undecided_claim(
+                    span,
+                    format!("could not establish {property:?} for `{target}`"),
+                ),
+            }
+        }
         let Some(mut typed) = typed else {
             // An expression no type was inferred for: the claim is undecided, and an
             // undecided claim is not accepted.
@@ -439,7 +502,31 @@ impl Elaborator {
         approx: bool,
         span: Span,
     ) {
-        if !approx {
+        if approx {
+            if let (Some(l), Some(r)) = (self.pauli_normalize(lhs), self.pauli_normalize(rhs))
+                && [lhs, rhs].into_iter().all(|id| {
+                    self.module
+                        .types
+                        .get_expr(id)
+                        .is_some_and(|t| t.err.is_exact())
+                })
+            {
+                if l != r {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            DiagCode::E0341,
+                            "different exact values have zero uncertainty",
+                        )
+                        .with_primary_label(span, "approximate relation refuted"),
+                    );
+                }
+            } else {
+                self.undecided_claim(
+                    span,
+                    "approximate relation requires a certified uncertainty comparison",
+                );
+            }
+        } else {
             // Exact equality `=` forbids non-Exact values (E0330), which then leave
             // nothing for a normal form to decide.
             let mut inexact = false;

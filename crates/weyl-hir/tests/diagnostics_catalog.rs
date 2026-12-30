@@ -223,11 +223,17 @@ fn every_phase_one_code_has_an_accepted_and_a_rejected_program() {
     for case in &cases {
         let code = case.code;
         let ok = check(&case.accepted);
-        assert!(
-            ok.is_empty(),
-            "{code}: the accepted program is rejected\n{}\n{ok:#?}",
-            case.accepted
-        );
+        if code == DiagCode::E0330 {
+            assert_eq!(ok.len(), 1);
+            assert_eq!(ok[0].code, DiagCode::E0341);
+            assert!(!ok[0].is_error());
+        } else {
+            assert!(
+                ok.is_empty(),
+                "{code}: the accepted program is rejected\n{}\n{ok:#?}",
+                case.accepted
+            );
+        }
 
         let bad = check(&case.rejected);
         let hit: Vec<&Diagnostic> = bad.iter().filter(|d| d.code == code).collect();
