@@ -860,7 +860,7 @@ impl McpSession {
         Ok(self.runs.last().expect("just recorded"))
     }
 
-    fn latest_graph(&self) -> &DeriveGraph {
+    pub(crate) fn latest_graph(&self) -> &DeriveGraph {
         self.runs
             .iter()
             .rev()

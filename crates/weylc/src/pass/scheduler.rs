@@ -136,6 +136,10 @@ pub struct UncertaintyGateParams {
     /// The uncertainty the gate admits.
     #[serde(default)]
     pub threshold: f64,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub component: Option<(String, u8)>,
     /// The threshold as the statement states it, with its unit.
     #[serde(default)]
     pub stated: String,
@@ -391,7 +395,7 @@ impl RegisteredPass {
     }
 }
 
-static PASSES: [RegisteredPass; 18] = [
+static PASSES: [RegisteredPass; 19] = [
     RegisteredPass::tunable::<PcutCoeffsPass>(),
     RegisteredPass::tunable::<ClusterEvalPass>(),
     RegisteredPass::restricted::<combine::CombinePass, DeclaredParams>(),
@@ -410,6 +414,7 @@ static PASSES: [RegisteredPass; 18] = [
         ..RegisteredPass::gate::<DeclaredParams>(ORACLE_CHECK)
     },
     RegisteredPass::gate::<DeclaredParams>(GATE_UNCERTAINTY),
+    RegisteredPass::gate::<DeclaredParams>("gate.truncation"),
     RegisteredPass::gate::<FallbackParams>(GATE_FALLBACK),
     RegisteredPass::restricted::<double::Expand, DeclaredParams>(),
     RegisteredPass::restricted::<double::Compare, DeclaredParams>(),
@@ -596,41 +601,50 @@ impl HeuristicScheduler {
         record.graph_node = Some(id.into_raw());
         cx.telemetry.push(record);
         let r = &mut cx.telemetry[i];
-        let verdict = match cx.artifacts.verdicts.last_owner() {
-            Some(owner) if owner == id => cx.artifacts.verdicts.last().map(|(_, v)| v),
-            _ => None,
-        };
-        let (kind, summary) = match verdict {
-            Some(Verdict::Inconclusive { cause, reason }) => (
-                serde_json::json!(cause).as_str().unwrap().to_owned(),
-                reason.clone(),
-            ),
-            _ if matches!(r.status.as_str(), "needs_more" | "inconclusive") => {
-                ("prerequisite".into(), r.hints.join("; "))
-            }
-            _ => return,
-        };
-        let fact = match kind.as_str() {
-            "expansion_order" => "Raise the expansion order to the comparison order",
-            "manifold_dimension" => {
-                "Supply a smaller invariant manifold or a verified sector decomposition"
-            }
-            "symmetry_coverage" => "Supply a verified symmetry action covering the missing sectors",
-            "footprint_limit" => {
-                "Reduce the footprint count or certify the connected support bound"
-            }
-            "resource_limit" => "Increase the node budget or reduce its requested order",
-            _ => summary.as_str(),
+        let mut open = cx
+            .artifacts
+            .verdicts
+            .owned_by(id)
+            .filter_map(|(_, v)| match v {
+                Verdict::Inconclusive { cause, reason } => Some((
+                    serde_json::json!(cause).as_str().unwrap().to_owned(),
+                    reason.clone(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if open.is_empty() && matches!(r.status.as_str(), "needs_more" | "inconclusive") {
+            open.push(("prerequisite".into(), r.hints.join("; ")));
         }
-        .to_string();
-        r.obligations.push(weyl_mcp::CompilerObligation {
-            id: format!("{}:{i}", cx.run_id),
-            node: r.node.clone(),
-            kind,
-            summary,
-            needed_fact: fact,
-            suggested_tools: vec!["weyl.query".into(), "weyl.schedule.submit".into()],
-        });
+        for (index, (kind, summary)) in open.into_iter().enumerate() {
+            let fact = match kind.as_str() {
+                "expansion_order" => "Raise the expansion order to the comparison order",
+                "manifold_dimension" => {
+                    "Supply a smaller invariant manifold or a verified sector decomposition"
+                }
+                "symmetry_coverage" => {
+                    "Supply a verified symmetry action covering the missing sectors"
+                }
+                "footprint_limit" => {
+                    "Reduce the footprint count or certify the connected support bound"
+                }
+                "resource_limit" => "Increase the node budget or reduce its requested order",
+                _ => summary.as_str(),
+            }
+            .to_string();
+            r.obligations.push(weyl_mcp::CompilerObligation {
+                id: if index == 0 {
+                    format!("{}:{i}", cx.run_id)
+                } else {
+                    format!("{}:{i}:{index}", cx.run_id)
+                },
+                node: r.node.clone(),
+                kind,
+                summary,
+                needed_fact: fact,
+                suggested_tools: vec!["weyl.query".into(), "weyl.schedule.submit".into()],
+            });
+        }
     }
 
     fn settle(
@@ -718,21 +732,25 @@ impl HeuristicScheduler {
                         .iter()
                         .any(|t| t == n.pass.as_str() || t == n.label.as_str())
             })
-            .map(|(id, _)| id);
-        let selected = dependencies(graph, roots);
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
         let reuse = !targets.is_empty()
-            && targets
-                .iter()
-                .all(|t| t.starts_with("oracle.") || t.starts_with("compare_"));
+            && roots.iter().all(|&id| {
+                let pass = graph.nodes[id].pass.as_str();
+                pass.starts_with("oracle.") || pass.starts_with("compare.")
+            });
+        let selected = dependencies(graph, roots);
         for &key in &selected {
             let node = &mut graph.nodes[key];
             if matches!(
                 node.pass.as_str(),
                 "cluster.eval" | "sw.expand" | "pcut.operator"
-            ) && let Some(start) = cx.hir.items.iter().find_map(|(_, item)| match item {
-                Item::Expand(e) if e.name == node.label => e.start_order,
-                _ => None,
-            }) {
+            ) && let Some(start) = node
+                .params
+                .get("start_order")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+            {
                 node.params["order"] = start
                     .min(
                         node.params["order_limit"]
@@ -781,14 +799,11 @@ impl HeuristicScheduler {
         order: &[NodeId],
     ) -> Result<(), Vec<Diagnostic>> {
         use crate::budget::{Action, Idealizations, next_steps};
-        let enabled: BTreeSet<_> = cx
-            .hir
-            .items
+        let enabled: BTreeSet<_> = graph
+            .nodes
             .iter()
-            .filter_map(|(_, item)| match item {
-                Item::Expand(e) if e.start_order.is_some() => Some(e.name.clone()),
-                _ => None,
-            })
+            .filter(|(_, node)| node.params.get("start_order").is_some_and(|v| v.is_u64()))
+            .map(|(_, node)| node.label.clone())
             .collect();
         if enabled.is_empty() {
             return Ok(());
@@ -930,17 +945,19 @@ impl HeuristicScheduler {
                 .filter(|s| {
                     s.name == target.as_str() || matches!(&s.kind,
                         SeriesKind::Hopping { dispersion, .. } | SeriesKind::InterbandHopping { dispersion, .. } | SeriesKind::MatrixHopping { dispersion, .. }
-                            if dispersion == target.as_str())
+                            if dispersion == target.as_str()) || matches!(&s.kind,
+                        SeriesKind::Weight {weight, ..} | SeriesKind::WeightPoint {weight, ..} if weight == target.as_str())
                 })
                 .filter_map(|s| match &s.kernel {
-                    TirKernel::SeriesTable { err, .. } | TirKernel::MultiSeriesTable { err, .. } => Some(err.clone()),
+                    TirKernel::SeriesTable { err, .. } | TirKernel::MultiSeriesTable { err, .. } | TirKernel::OperatorSeries { err, .. } => Some(err.clone()),
                     _ => None,
                 })
                 .reduce(|a, b| Err { trunc: a.trunc.join(&b.trunc), epi: a.epi.join(&b.epi) })
+                .or_else(|| cx.spin_waves.get(target.as_str()).map(|w| w.error()))
                 .or_else(|| {
                     graph.nodes.iter().find_map(|(_, node)| {
                         (node.label == *target
-                            && matches!(node.pass.as_str(), "sw.expand" | "pcut.operator" | "cluster.eval")
+                            && matches!(node.pass.as_str(), "sw.expand" | "pcut.operator" | "cluster.eval" | "pcut.double")
                             && node.state == NodeState::Done)
                             .then(|| node.out_err.clone())
                     })
@@ -992,10 +1009,39 @@ impl HeuristicScheduler {
         cx: &mut PassCx,
     ) -> Result<(), Vec<Diagnostic>> {
         let t0 = Instant::now();
-        let p: UncertaintyGateParams =
-            serde_json::from_value(graph.nodes[gate].params.clone()).unwrap_or_default();
         let hard = |message: String| vec![Diagnostic::error(DiagCode::E0331, message)];
-        let threshold = p.threshold;
+        let p: UncertaintyGateParams = serde_json::from_value(graph.nodes[gate].params.clone())
+            .map_err(|e| hard(e.to_string()))?;
+        let threshold = if let Some(unit) = &p.unit {
+            use crate::data_compare::{target_dim, uncertainty_scale, unit_dim};
+            let dim = target_dim(cx, &p.target)
+                .or_else(|| p.component.as_ref().and_then(|(v, _)| target_dim(cx, v)));
+            if dim.is_none() || dim != unit_dim(unit) {
+                graph.nodes[gate].state = NodeState::Failed;
+                return Err(hard(format!(
+                    "unit `{unit}` does not match the dimension of `{}`",
+                    p.target
+                )));
+            }
+            let units = cx
+                .hir
+                .items
+                .iter()
+                .filter_map(|(_, item)| match item {
+                    Item::Units(u) => Some(&u.names),
+                    _ => None,
+                })
+                .flatten()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            p.threshold
+                * uncertainty_scale(&p.target, unit, &units).map_err(|(_, msg)| hard(msg))?
+        } else {
+            p.threshold
+        };
+        if !threshold.is_finite() || threshold < 0.0 {
+            return Err(hard("invalid uncertainty threshold".into()));
+        }
         let fallback = graph
             .edges
             .iter()

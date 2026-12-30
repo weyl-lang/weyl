@@ -252,7 +252,8 @@ impl McpSession {
                     json!({"qubits":bits,"hilbert_dimension":dimension,"estimated_ms":dim*self.sir.terms.len().max(1) as f64*0.001,"assumption":"unreduced, 100 matvecs at 10 ns per term and state"}),
                 )
             }
-            _ => anyhow::bail!("unsupported preview"),
+            // Every registered pass exposes its validated effective parameters.
+            _ => Ok(merged),
         }
     }
 }

@@ -83,6 +83,10 @@ impl Orders {
                         Some(table_order(&p["multi_parameter"]).unwrap_or(0))
                     },
                 },
+                "pcut.double" => ExpansionOrders {
+                    order: order(&p["pure_order"]),
+                    alt_order: order(&p["total_order"]),
+                },
                 "sw.expand" | "pcut.operator" => ExpansionOrders {
                     order: order(&p["order"]),
                     alt_order: None,
@@ -120,7 +124,37 @@ pub struct Attempt {
 pub trait Policy {
     fn name(&self) -> String;
     /// `None` gives up.
-    fn next(&mut self, target: &Target, history: &[Attempt]) -> Option<Vec<PlannedStep>>;
+    fn next(
+        &mut self,
+        graph: &weyl_hir::DeriveGraph,
+        target: &Target,
+        history: &[Attempt],
+    ) -> Option<Vec<PlannedStep>>;
+}
+
+/// Translate the policy's choices only for methods in this derivation.
+/// Fixed passes run with their declared parameters.
+fn plan(graph: &weyl_hir::DeriveGraph, cluster: Value, ed: Value) -> Vec<PlannedStep> {
+    let mut passes = std::collections::BTreeSet::new();
+    graph
+        .nodes
+        .iter()
+        .filter_map(|(_, node)| {
+            let name = node.pass.as_str();
+            if !passes.insert(name) {
+                return None;
+            }
+            let params = match name {
+                "cluster.eval" => cluster.clone(),
+                "oracle.ed" => ed.clone(),
+                "sw.expand" | "pcut.operator" | "oracle.sw_spectrum" => {
+                    json!({"order": cluster["order"]})
+                }
+                _ => return None,
+            };
+            Some(step(name, params))
+        })
+        .collect()
 }
 
 fn step(node: &str, params: Value) -> PlannedStep {
@@ -158,7 +192,12 @@ impl Policy for HeuristicPolicy {
         "heuristic".to_string()
     }
 
-    fn next(&mut self, target: &Target, history: &[Attempt]) -> Option<Vec<PlannedStep>> {
+    fn next(
+        &mut self,
+        graph: &weyl_hir::DeriveGraph,
+        target: &Target,
+        history: &[Attempt],
+    ) -> Option<Vec<PlannedStep>> {
         let rungs = Self::rungs(target);
         let mut bump = 0;
         if let Some(last) = history.last() {
@@ -173,16 +212,11 @@ impl Policy for HeuristicPolicy {
             }
         }
         let &(order, alt_order, size_l) = rungs.get(self.rung as usize)?;
-        Some(vec![
-            step(
-                "cluster.eval",
-                json!({ "order": order, "alt_order": alt_order }),
-            ),
-            step(
-                "oracle.ed",
-                json!({ "order": alt_order, "size_l": size_l + bump }),
-            ),
-        ])
+        Some(plan(
+            graph,
+            json!({ "order": order, "alt_order": alt_order }),
+            json!({ "order": alt_order, "size_l": size_l.saturating_add(bump) }),
+        ))
     }
 }
 
@@ -210,7 +244,12 @@ impl Policy for RandomPolicy {
         format!("random:{}", self.seed)
     }
 
-    fn next(&mut self, target: &Target, history: &[Attempt]) -> Option<Vec<PlannedStep>> {
+    fn next(
+        &mut self,
+        graph: &weyl_hir::DeriveGraph,
+        target: &Target,
+        history: &[Attempt],
+    ) -> Option<Vec<PlannedStep>> {
         if history.len() as u32 >= self.max_plans {
             return None;
         }
@@ -227,16 +266,14 @@ impl Policy for RandomPolicy {
         let threads = [1, 2, 4, 8][rng.gen_range(4) as usize];
         let primes = 4 + rng.gen_range(5);
         let size_l = 3 + rng.gen_range(u64::from(target.size_l)) as u32;
-        Some(vec![
-            step(
-                "cluster.eval",
-                json!({
-                    "order": order, "alt_order": alt_order,
-                    "primes": primes, "shard": shard, "threads": threads,
-                }),
-            ),
-            step("oracle.ed", json!({ "order": alt_order, "size_l": size_l })),
-        ])
+        Some(plan(
+            graph,
+            json!({
+                "order": order, "alt_order": alt_order,
+                "primes": primes, "shard": shard, "threads": threads,
+            }),
+            json!({ "order": alt_order, "size_l": size_l }),
+        ))
     }
 }
 
@@ -272,7 +309,12 @@ impl Policy for RecordedPolicy {
         self.name.clone()
     }
 
-    fn next(&mut self, _: &Target, _: &[Attempt]) -> Option<Vec<PlannedStep>> {
+    fn next(
+        &mut self,
+        _: &weyl_hir::DeriveGraph,
+        _: &Target,
+        _: &[Attempt],
+    ) -> Option<Vec<PlannedStep>> {
         self.plans.next()
     }
 }
@@ -334,7 +376,7 @@ pub fn run_policy(
         target_sha256: None,
     };
     let mut published: BTreeMap<Orders, Value> = BTreeMap::new();
-    while let Some(plan) = policy.next(target, &report.attempts) {
+    while let Some(plan) = policy.next(session.latest_graph(), target, &report.attempts) {
         let action = ActionEnvelope {
             targets: Vec::new(),
             schema: ACTION_SCHEMA.to_string(),
@@ -511,7 +553,10 @@ mod tests {
     #[test]
     fn refusing_every_plan_cannot_prove_consistency() {
         let source = include_str!("../../../examples/chained_operator.weyl");
-        let mut policies: Vec<Box<dyn Policy>> = vec![Box::<HeuristicPolicy>::default()];
+        let mut policies: Vec<Box<dyn Policy>> = vec![Box::new(RecordedPolicy::new(
+            "invalid target",
+            vec![vec![step("missing.pass", json!({}))]],
+        ))];
         let eval = evaluate(
             "chained.weyl",
             source,
@@ -524,6 +569,7 @@ mod tests {
             &SessionBudget::default(),
         )
         .unwrap();
+        assert_eq!(eval.reports[0].plans, 1);
         assert_eq!(eval.reports[0].refused, eval.reports[0].plans);
         assert!(!eval.consistent());
         assert!(render(&eval).contains("insufficient coverage"));

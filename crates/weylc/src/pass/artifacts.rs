@@ -105,8 +105,11 @@ impl<T> Table<T> {
             }
         }
     }
-    pub(super) fn last_owner(&self) -> Option<NodeId> {
-        self.owners.last().copied().flatten()
+    pub(super) fn owned_by(&self, id: NodeId) -> impl Iterator<Item = &T> {
+        self.owners
+            .iter()
+            .zip(&self.items)
+            .filter_map(move |(owner, value)| (*owner == Some(id)).then_some(value))
     }
     pub(super) fn first_owned(&self, id: NodeId) -> &[T] {
         self.owners

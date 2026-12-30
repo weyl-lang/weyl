@@ -369,6 +369,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         params: json!({
                             "method": exp.method,
                             "order": model.order(),
+                            "start_order": exp.start_order,
+                            "sector": exp.sector,
                             "modes": model.modes().len(),
                         }),
                         out_err,
@@ -399,6 +401,7 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         "trunc": exp.primary_trunc.to_string(),
                         "alt_trunc": exp.alt_trunc.as_ref().map(ToString::to_string),
                         "sector": exp.sector,
+                        "start_order": exp.start_order,
                         "zeroed": exp.zeroed,
                         "point": exp.point,
                         "integers": exp.integers,
@@ -582,9 +585,9 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 }
                 crate::hir::RequireKind::Uncertainty {
                     target,
+                    component,
                     threshold,
                     otherwise,
-                    ..
                 } => {
                     // Runtime threshold gate on the measured uncertainty.
                     let gate = graph.add_node(PassNode {
@@ -593,6 +596,8 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                         params: json!({
                             "target": target,
                             "threshold": threshold.value(),
+                            "unit": threshold.unit,
+                            "component": component,
                             "stated": threshold.to_string(),
                             "on_violation": if otherwise.is_some() { "fallback" } else { "error" },
                         }),

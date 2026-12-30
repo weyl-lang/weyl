@@ -486,12 +486,7 @@ impl Pass for SwExpandPass {
                 format!("no operator cluster model for `{}` in the SIR", node.label),
             ));
         };
-        if let Some(weyl_hir::hir::ExpansionSector::Named(sector)) =
-            cx.hir.items.iter().find_map(|(_, item)| match item {
-                weyl_hir::Item::Expand(e) if e.name == node.label => e.sector.as_ref(),
-                _ => None,
-            })
-        {
+        if let Some(sector) = node.params.get("sector").filter(|v| !v.is_null()) {
             node.state = NodeState::Failed;
             return PassOutcome::Failed(Diagnostic::error(
                 DiagCode::E0320,
@@ -1067,10 +1062,10 @@ fn one_particle_series(
         let dressed =
             |name: &smol_str::SmolStr| probes.iter().find(|(n, _)| n == name).map(|(_, d)| d);
         let Some(left) = dressed(&w.observable) else {
-            continue;
+            return Err(format!("missing dressed observable {}", w.observable));
         };
         let Some(right) = dressed(w.partner.as_ref().unwrap_or(&w.observable)) else {
-            continue;
+            return Err(format!("missing dressed partner for {}", w.name));
         };
         let mut table = weyl_series::sw_particle::one_particle_weight(cell, left, right)
             .map_err(|reason| format!("`{}` of `{}`: {reason}", w.name, model.name))?;
@@ -1147,7 +1142,7 @@ fn one_particle_series(
             }
         }
         if ops.len() != sf.observables.len() {
-            continue;
+            return Err(format!("missing dressed observable for {}", sf.name));
         }
         let orders = ops.iter().map(|d| d.order as usize).min().unwrap_or(0) + 1;
         let positions: Vec<[i32; 2]> = if cell_positions.len() == ops.len() {
