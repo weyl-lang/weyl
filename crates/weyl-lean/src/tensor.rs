@@ -28,6 +28,7 @@ type File = (String, Vec<String>);
 #[derive(Clone, Debug, Default)]
 pub struct Obligations {
     proofs: Vec<File>,
+    pub open: Vec<String>,
     boundaries: BTreeMap<Vec<u32>, (FinGroup, Vec<Boundary>)>,
 }
 
@@ -209,11 +210,11 @@ impl Obligations {
             source,
             "theorem separated : ¬ ({equality}) := by decide +kernel
 #print axioms separated
-theorem noLU {{LU : Prop}} (preserves : LU → {equality}) : ¬LU := fun h => separated (preserves h)
-#print axioms noLU"
+-- Open: physical local-unitary equivalence must preserve the compared invariant."
         )
         .unwrap();
-        names.extend(["separated".into(), "noLU".into()]);
+        names.push("separated".into());
+        self.open.push(format!("LU preservation of {equality}"));
         self.proofs.push((source, names));
         Ok(())
     }

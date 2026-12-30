@@ -12,7 +12,14 @@ fn closed_tensor_networks_and_lu_witnesses_execute() {
     );
     let report = weylc::exact::execute(&checked.exact, false);
     assert!(report.ok(), "{:?}", report.diagnostics);
-    assert_eq!(report.verification(), "pass");
+    assert_eq!(report.verification(), "inconclusive");
+    assert!(
+        report
+            .lean()
+            .open
+            .iter()
+            .any(|s| s.contains("LU preservation"))
+    );
     let source = weylc::model_data::lean(&checked).unwrap();
     for theorem in [
         "contractions0",
@@ -21,7 +28,7 @@ fn closed_tensor_networks_and_lu_witnesses_execute() {
         "circuitLayout",
         "boundaryRank0",
         "cylinderDegeneracy0",
-        "noLU",
+        "separated",
     ] {
         assert!(
             source.contains(&format!("theorem {theorem}")),

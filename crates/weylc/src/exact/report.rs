@@ -359,6 +359,8 @@ pub(super) fn evidence(program: &ExactProgram, results: &ExactResults) -> weyl_c
             ));
         }
         if program.tensor.active {
+            lean.open
+                .extend_from_slice(&program.tensor.obligations.open);
             let target = "tensor model contractions and declared identities".to_owned();
             if results.checked_tensor {
                 lean.proved.push(target);
