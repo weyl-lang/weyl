@@ -824,10 +824,7 @@ fn incremental_model_family_edit_reaches_its_dependents_only() {
     let source = include_str!("../../../../examples/string_net_peps_mpo.weyl");
     db.set_source(file, source);
     let before = db.elaborate_file(file);
-    assert!(matches!(
-        before.module.family,
-        crate::ModelFamily::Tensor(_)
-    ));
+    assert!(before.module.tensor().is_some());
     let id = before.module.symbols.get("A_g").unwrap().item;
     let memo = db.conserved(file, id);
     let edit = source.replace("define K ≔ {0}", "define K ≔ {0,1}");
@@ -844,10 +841,7 @@ fn incremental_model_family_edit_reaches_its_dependents_only() {
     let source = include_str!("../../../../examples/double_semion_czx.weyl");
     db.set_source(file, source);
     let before = db.elaborate_file(file);
-    assert!(matches!(
-        before.module.family,
-        crate::ModelFamily::Cohomology(_)
-    ));
+    assert!(before.module.cohomology().is_some());
     let edit = source.replace("claim ω ~ ω", "claim ω ~ 0");
     db.set_source(file, edit.clone());
     let after = db.elaborate_file(file);

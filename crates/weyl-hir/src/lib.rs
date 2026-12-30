@@ -21,7 +21,7 @@ pub use hir::{
     CompareDecl, ComparedSector, ConservedSummary, DefineDecl, DiagnosticEvidence, Diagonalization,
     DomainExpr, Equation, EstimateDecl, EstimateMethod, Estimated, ExpandDecl, Expr, ExprId,
     Fallback, FamilyTemplates, FourierDirection, GivenDecl, GivenIdentity, GroupBinding,
-    GroupRange, HirModule, InferDecl, IrFieldTerm, Item, ItemId, ModelFamily, ModuloDecl,
+    GroupRange, HirModule, InferDecl, IrFieldTerm, Item, ItemId, ModelBundle, ModuloDecl,
     ModuloGenerator, OperatorAnchor, ParamKind, PointValue, ProofSource, Reference, RequireDecl,
     RequireKind, Rival, ScalarExpr, SectorValue, SiteExpr, SolveDecl, SpanMap, StateExpr,
     SupportClass, SymbolInfo, SymbolTable, SymmetryGenKind, SymmetryHom, Term, TheoremClaim,
@@ -34,9 +34,10 @@ pub use query::{DeltaQTable, HamTerm, IncrementalDb, QueryStats, Revision, TypeD
 pub use sir::{
     BosePower, BoundarySpec, CellModes, ClusterGeometry, ClusterSymmetry,
     CompletedLatticeExpansion, CovariantCouplings, CylinderModel, DeriveGraph,
-    EffectiveHamiltonian, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings, LocalFactor,
-    LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode, ReducedForm,
-    SirModel, SpinPower, SpinRotations, SpinSite, SwLattice, SymmetryGenerator, TermTags,
+    EffectiveHamiltonian, ExactSystemKind, FermiSwModel, FermiTerm, Geometry, GroundSpaceCouplings,
+    LocalFactor, LocalOp, MixedPoly, MixedWord, NodeId, NodeState, OrbitSpec, ParamPoly, PassNode,
+    ReducedForm, SirModel, SirSystem, SpinPower, SpinRotations, SpinSite, SwLattice,
+    SymmetryGenerator, TermTags,
     TermTemplate, TopoData, ValueKind, dump_sir, fermi_poly, fermi_terms, format_fermi_terms,
     mixed_poly, mixed_poly_with_bose_caps, mixed_terms,
 };
@@ -1533,10 +1534,33 @@ define C ≔ scaling_limit of M by theorem IsingLimit
             assert!(result.has_transient_host_result);
         }
         assert_eq!(db.stats().elaborate_runs, 2);
+        // Transient open Lean obligations also recover through the item diagnostic memo.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SCALING_RETRIED: AtomicBool = AtomicBool::new(false);
+        let item = db.elaborate_file(f).module.symbols.get("C").unwrap().item;
+        db.set_host(
+            Host {
+                verify_scaling: Some(|_, _| {
+                    if SCALING_RETRIED.swap(true, Ordering::Relaxed) {
+                        KernelOutcome::Proved
+                    } else {
+                        KernelOutcome::NotRun("no lake".into())
+                    }
+                }),
+                ..Host::default()
+            },
+            "recover-scaling",
+        );
+        assert!(db.check_item(f, item).is_empty());
+        assert!(
+            db.elaborate_file(f).module.types.named_types["C"]
+                .err
+                .is_exact()
+        );
     }
 
     #[test]
-    fn only_deferred_expansions_bypass_the_memo() {
+    fn expansion_outcomes_are_memoized_and_preserve_diagnostics() {
         use crate::sir::{SwEffective, SwModel};
         use weyl_syntax::Diagnostic;
         let mut db = IncrementalDb::new();
@@ -1555,21 +1579,18 @@ expand Again ≔ SW of E around H₀ to O(t³)
         db.set_host(
             Host {
                 expand: |_| {
-                    ExpandOutcome::Deferred(
-                        Diagnostic::error(DiagCode::E0330, "deadline reached").with_reasoning(
-                            "T-SW",
-                            None,
-                            "deadline reached",
-                        ),
+                    ExpandOutcome::Failed(
+                        Diagnostic::error(DiagCode::E0330, "term cap")
+                            .with_reasoning("T-SW", None, "term cap"),
                     )
                 },
                 ..Host::default()
             },
-            "deferred",
+            "failed",
         );
         for _ in 0..2 {
             let result = db.elaborate_file(f);
-            assert!(result.has_transient_host_result, "{:?}", result.diagnostics);
+            assert!(!result.has_transient_host_result);
             let d = result
                 .diagnostics
                 .iter()
@@ -1578,48 +1599,7 @@ expand Again ≔ SW of E around H₀ to O(t³)
             assert!(!d.labels.is_empty());
             assert!(format!("{:?}", d.reasoning).contains("T-SW"));
         }
-        assert_eq!(db.stats().elaborate_runs, 2);
-        // Recover within the same revision, including through the item diagnostic memo.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static RETRIED: AtomicBool = AtomicBool::new(false);
-        let item = db.elaborate_file(f).module.symbols.get("E").unwrap().item;
-        db.set_host(
-            Host {
-                expand: |m| {
-                    if RETRIED.swap(true, Ordering::Relaxed) {
-                        (Host::default().expand)(m)
-                    } else {
-                        ExpandOutcome::Deferred(Diagnostic::error(DiagCode::E0330, "retry"))
-                    }
-                },
-                ..Host::default()
-            },
-            "recover",
-        );
-        assert!(
-            db.check_item(f, item)
-                .iter()
-                .any(|d| d.code == DiagCode::E0330)
-        );
-        assert!(
-            db.check_item(f, item)
-                .iter()
-                .any(|d| d.code == DiagCode::E0412)
-        );
-        let runs = db.stats().elaborate_runs;
-        db.set_host(
-            Host {
-                expand: |_| ExpandOutcome::Failed(Diagnostic::error(DiagCode::E0330, "term cap")),
-                ..Host::default()
-            },
-            "failed",
-        );
-        for _ in 0..2 {
-            let result = db.elaborate_file(f);
-            assert!(!result.has_transient_host_result);
-            assert!(result.diagnostics.iter().any(|d| d.code == DiagCode::E0330));
-        }
-        assert_eq!(db.stats().elaborate_runs, runs + 1);
+        assert_eq!(db.stats().elaborate_runs, 1);
         db.set_host(
             Host {
                 expand: |m| {
@@ -1652,6 +1632,6 @@ expand Again ≔ SW of E around H₀ to O(t³)
             assert!(result.artifacts.expansions.contains_key("E"));
             assert!(!result.has_transient_host_result);
         }
-        assert_eq!(db.stats().elaborate_runs, runs + 2);
+        assert_eq!(db.stats().elaborate_runs, 2);
     }
 }

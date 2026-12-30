@@ -49,3 +49,47 @@ theorem sparseShape :
     let output = project.verified(&source, &names, &[]).unwrap();
     assert_eq!(weyl_lean::lean::audit_error(&output, &names, &[]), None);
 }
+
+#[test]
+fn positive_rejects_negative_and_nonreal_cyclotomic_elements() {
+    let project = LeanProject::discover();
+    if let Some(reason) = project.unavailable() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let mut source = include_str!("../../../lean/ModularCheck.lean").to_owned();
+    source.push_str(
+        r#"
+open ModularCheck
+theorem positiveCheck :
+    (positive [1, 0, 0, 0] 8 [0, 1, 0, -1] &&
+    !positive [1, 0, 0, 0] 8 [0, -1, 0, 1] &&
+    positive [1, 1, 1, 1] 5 [0, 0, -1, -1] &&
+    !positive [1, 1, 1, 1] 5 [2, 0, 2, 2] &&
+    !positive [1, 0] 4 [0, 1] &&
+    !positive [1, 0] 4 [1, 1] &&
+    !positive [1] 2 [0] &&
+    !positive [1] 2 [-1] &&
+    !positive [] 2 [1]) = true := by decide +kernel
+#print axioms positiveCheck
+"#,
+    );
+    let names = ["positiveCheck".to_string()];
+    let output = project.verified(&source, &names, &[]).unwrap();
+    assert_eq!(weyl_lean::lean::audit_error(&output, &names, &[]), None);
+}
+
+#[test]
+fn irrational_cyclotomic_positivity_bridge_certifies_in_lean() {
+    let category =
+        ModularCategory::from_chiral_double("Fibonacci", weyl_topo::FusionData::fibonacci())
+            .unwrap();
+    let cert = weyl_lean::modular::positivity_certificate(&category).unwrap();
+    assert_eq!(weyl_lean::lean::forbidden_word(&cert.source), None);
+    let project = LeanProject::discover();
+    if let Some(reason) = project.unavailable() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    project.certify(&cert.source, &cert.names).unwrap();
+}

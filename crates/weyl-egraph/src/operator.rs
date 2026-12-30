@@ -182,7 +182,7 @@ fn obligations(
     real: &CoreRealize,
     definitions: &mut String,
     modes: &mut Modes,
-) -> Result<Vec<(String, Goal)>, String> {
+) -> Result<(Vec<(String, Goal)>, usize), String> {
     let src = module
         .theories
         .get(&real.source_theory)
@@ -261,8 +261,9 @@ fn obligations(
     {
         // The universal proof checks every list of sites. Do not also
         // enumerate finite instances of these same implicit relations.
-        return Ok(goals);
+        return Ok((goals, modes.len()));
     }
+    let mut max_modes = modes.len();
     for group in by_object.values() {
         let mut targets = Modes::new();
         let mut sources = Modes::new();
@@ -313,10 +314,11 @@ fn obligations(
                 images.push(format!("⟨.{kind}, {slot}, {value}⟩"));
             }
         }
+        max_modes = max_modes.max(targets.len());
         goals.push(("implicit".into(), Goal::Implicit(images.join(",\n  "))));
     }
 
-    Ok(goals)
+    Ok((goals, max_modes.max(modes.len())))
 }
 
 fn prelude() -> String {
@@ -396,12 +398,15 @@ fn certificates(
     let mut concrete = vec![];
     let mut reserved = vec![];
     let mut modes = Modes::new();
-    for (label, goal) in obligations(module, real, source, &mut modes)
-        .map_err(|e| format!("realize `{}`: {e}", real.name))?
-    {
+    let (goal_list, max_modes) = obligations(module, real, source, &mut modes)
+        .map_err(|e| format!("realize `{}`: {e}", real.name))?;
+    let qubits = 3 * max_modes.max(1);
+    for (label, goal) in goal_list {
         let i = names.len();
         let mut name = format!("realizeOperators_{i}_{}_{}", real.name, label);
         name.retain(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut hilbert_name = format!("hilbertBridge_{i}_{}_{}", real.name, label);
+        hilbert_name.retain(|c| c.is_ascii_alphanumeric() || c == '_');
         match goal {
             Goal::Family => {
                 reserved.push(i);
@@ -425,28 +430,36 @@ fn certificates(
                     &format!("same operatorLimit lhs{i} rhs{i}"),
                 );
                 if physical {
-                    writeln!(source, "theorem {name} : computationalBasis.eval lhs{i} = computationalBasis.eval rhs{i} :=
-  computationalBasis.sound {witness}
-#print axioms {name}").unwrap();
+                    writeln!(
+                        source,
+                        "theorem {name} : computationalBasis.eval lhs{i} = computationalBasis.eval rhs{i} :=\n  computationalBasis.sound {witness}\n#print axioms {name}\ntheorem {hilbert_name} :\n    (WeylLib.RealizeBridge.hilbertModel {qubits}).eval (bridgeExpr lhs{i}) =\n      (WeylLib.RealizeBridge.hilbertModel {qubits}).eval (bridgeExpr rhs{i}) :=\n  hilbert_eq_of_computationalBasis (by decide +kernel) (by decide +kernel) {name}\n#print axioms {hilbert_name}"
+                    )
+                    .unwrap();
                     concrete.push(name);
+                    concrete.push(hilbert_name);
                 }
             }
             Goal::Implicit(images) => {
                 writeln!(
                     source,
-                    "def images{i} : List RealizeCheck.Image := [{images}]
-theorem {name} : computationalBasis.realizes images{i} :=
-  computationalBasis.preserves_sound (limit := operatorLimit) (xs := images{i}) (by decide +kernel)
-#print axioms {name}"
+                    "def images{i} : List RealizeCheck.Image := [{images}]\ntheorem {name} : computationalBasis.realizes images{i} :=\n  computationalBasis.preserves_sound (limit := operatorLimit) (xs := images{i}) (by decide +kernel)\n#print axioms {name}"
                 )
                 .unwrap();
+                if physical {
+                    writeln!(
+                        source,
+                        "theorem {hilbert_name} :\n    ∀ e ∈ RealizeCheck.equations images{i},\n      (WeylLib.RealizeBridge.hilbertModel {qubits}).eval (bridgeExpr e.1) =\n        (WeylLib.RealizeBridge.hilbertModel {qubits}).eval (bridgeExpr e.2) :=\n  hilbert_realizes_of_computationalBasis (by decide +kernel) {name}\n#print axioms {hilbert_name}"
+                    )
+                    .unwrap();
+                    concrete.push(hilbert_name);
+                }
                 names.push(name);
             }
         }
     }
     names.extend(concrete);
     if indexed::needed(module, real) {
-        match indexed::families(module, real, &modes, &names) {
+        match indexed::families(module, real, &modes, &names, physical) {
             Ok((body, claims)) => {
                 source.push_str(&body);
                 names.extend(claims);
@@ -476,12 +489,160 @@ pub fn realization_source(
     Ok((source, names))
 }
 
+const HILBERT_BRIDGE_PRELUDE: &str = r#"
+def bridgeTerm (t : RealizeCheck.Term) : WeylLib.RealizeBridge.PauliTerm :=
+  ⟨t.x, t.z, t.re, t.im⟩
+
+def unbridgeTerm (t : WeylLib.RealizeBridge.PauliTerm) : RealizeCheck.Term :=
+  ⟨t.x, t.z, t.re, t.im⟩
+
+def bridgePoly (p : RealizeCheck.Poly) : List WeylLib.RealizeBridge.PauliTerm :=
+  p.map bridgeTerm
+
+def unbridgePoly (p : List WeylLib.RealizeBridge.PauliTerm) : RealizeCheck.Poly :=
+  p.map unbridgeTerm
+
+def bridgeExpr : RealizeCheck.Expr → WeylLib.RealizeBridge.PauliExpr
+  | .leaf v => .leaf (bridgePoly v)
+  | .sum a b => .sum (bridgeExpr a) (bridgeExpr b)
+  | .prod a b => .prod (bridgeExpr a) (bridgeExpr b)
+  | .star a => .star (bridgeExpr a)
+
+private theorem unbridge_bridgePoly (p : RealizeCheck.Poly) :
+    unbridgePoly (bridgePoly p) = p := by
+  induction p with
+  | nil => rfl
+  | cons t ts ih =>
+    change unbridgeTerm (bridgeTerm t) :: unbridgePoly (bridgePoly ts) = t :: ts
+    rw [ih]
+    rfl
+
+private theorem ketActPoly_eq_basis (p : List WeylLib.RealizeBridge.PauliTerm)
+    (v : RealizeCheck.Basis.Ket) (n : Nat) :
+    WeylLib.RealizeBridge.ketActPoly p v n =
+      (RealizeCheck.Basis.poly (unbridgePoly p)).f.run v n := by
+  induction p with
+  | nil => rfl
+  | cons t ts ih =>
+    change WeylLib.RealizeBridge.ketAdd (WeylLib.RealizeBridge.ketActTerm t v n)
+        (WeylLib.RealizeBridge.ketActPoly ts v n) =
+      RealizeCheck.Basis.add ((RealizeCheck.Basis.atom (unbridgeTerm t)).f.run v)
+        ((RealizeCheck.Basis.poly (unbridgePoly ts)).f.run v) n
+    rw [ih]
+    rfl
+
+private theorem poly_unbridge_map_wordMul (a : WeylLib.RealizeBridge.PauliTerm)
+    (q : List WeylLib.RealizeBridge.PauliTerm) :
+    RealizeCheck.Basis.poly (unbridgePoly (q.map fun b => WeylLib.RealizeBridge.wordMul a b)) =
+      RealizeCheck.Basis.prod (RealizeCheck.Basis.atom (unbridgeTerm a))
+        (RealizeCheck.Basis.poly (unbridgePoly q)) := by
+  induction q with
+  | nil =>
+    change RealizeCheck.Basis.null = RealizeCheck.Basis.prod _ RealizeCheck.Basis.null
+    exact (RealizeCheck.Basis.prod_null _).symm
+  | cons b rest ih =>
+    change RealizeCheck.Basis.plus
+        (RealizeCheck.Basis.atom (RealizeCheck.word (unbridgeTerm a) (unbridgeTerm b)))
+        (RealizeCheck.Basis.poly (unbridgePoly (rest.map fun c => WeylLib.RealizeBridge.wordMul a c))) =
+      RealizeCheck.Basis.prod (RealizeCheck.Basis.atom (unbridgeTerm a))
+        (RealizeCheck.Basis.plus (RealizeCheck.Basis.atom (unbridgeTerm b))
+          (RealizeCheck.Basis.poly (unbridgePoly rest)))
+    rw [ih, RealizeCheck.Basis.atom_prod, RealizeCheck.Basis.prod_plus]
+
+private theorem poly_unbridge_polyMul (p q : List WeylLib.RealizeBridge.PauliTerm) :
+    RealizeCheck.Basis.poly (unbridgePoly (WeylLib.RealizeBridge.polyMul p q)) =
+      RealizeCheck.Basis.prod (RealizeCheck.Basis.poly (unbridgePoly p))
+        (RealizeCheck.Basis.poly (unbridgePoly q)) := by
+  induction p with
+  | nil =>
+    change RealizeCheck.Basis.null = RealizeCheck.Basis.prod RealizeCheck.Basis.null _
+    exact (RealizeCheck.Basis.null_prod _).symm
+  | cons a rest ih =>
+    unfold WeylLib.RealizeBridge.polyMul at ih ⊢
+    rw [List.flatMap_cons, unbridgePoly, List.map_append]
+    change RealizeCheck.Basis.poly
+        (unbridgePoly (q.map fun b => WeylLib.RealizeBridge.wordMul a b) ++
+          unbridgePoly (rest.flatMap fun x => q.map fun b => WeylLib.RealizeBridge.wordMul x b)) =
+      RealizeCheck.Basis.prod
+        (RealizeCheck.Basis.plus (RealizeCheck.Basis.atom (unbridgeTerm a))
+          (RealizeCheck.Basis.poly (unbridgePoly rest)))
+        (RealizeCheck.Basis.poly (unbridgePoly q))
+    rw [RealizeCheck.Basis.poly_append, poly_unbridge_map_wordMul, ih,
+      RealizeCheck.Basis.plus_prod]
+
+private theorem unbridge_polyAdj (p : List WeylLib.RealizeBridge.PauliTerm) :
+    unbridgePoly (WeylLib.RealizeBridge.polyAdj p) =
+      RealizeCheck.adj (unbridgePoly p) := by
+  induction p with
+  | nil => rfl
+  | cons a rest ih =>
+    unfold unbridgePoly WeylLib.RealizeBridge.polyAdj RealizeCheck.adj at ih ⊢
+    simp only [List.map_cons]
+    exact congrArg (List.cons _) ih
+
+private theorem basis_poly_unbridge_expand (e : RealizeCheck.Expr) :
+    RealizeCheck.Basis.poly (unbridgePoly (bridgeExpr e).expand) =
+      RealizeCheck.computationalBasis.eval e := by
+  induction e with
+  | leaf v =>
+    change RealizeCheck.Basis.poly (unbridgePoly (bridgePoly v)) = RealizeCheck.Basis.poly v
+    rw [unbridge_bridgePoly]
+  | sum a b iha ihb =>
+    change RealizeCheck.Basis.poly
+        (unbridgePoly ((bridgeExpr a).expand ++ (bridgeExpr b).expand)) =
+      RealizeCheck.Basis.plus (RealizeCheck.computationalBasis.eval a)
+        (RealizeCheck.computationalBasis.eval b)
+    rw [unbridgePoly, List.map_append]
+    change RealizeCheck.Basis.poly
+        (unbridgePoly (bridgeExpr a).expand ++ unbridgePoly (bridgeExpr b).expand) = _
+    rw [RealizeCheck.Basis.poly_append, iha, ihb]
+  | prod a b iha ihb =>
+    change RealizeCheck.Basis.poly
+        (unbridgePoly (WeylLib.RealizeBridge.polyMul (bridgeExpr a).expand (bridgeExpr b).expand)) =
+      RealizeCheck.Basis.prod (RealizeCheck.computationalBasis.eval a)
+        (RealizeCheck.computationalBasis.eval b)
+    rw [poly_unbridge_polyMul, iha, ihb]
+  | star a ih =>
+    change RealizeCheck.Basis.poly
+        (unbridgePoly (WeylLib.RealizeBridge.polyAdj (bridgeExpr a).expand)) =
+      RealizeCheck.Basis.star (RealizeCheck.computationalBasis.eval a)
+    rw [unbridge_polyAdj, RealizeCheck.Basis.poly_adj, ih]
+
+theorem hilbert_eq_of_computationalBasis {N : Nat} {a b : RealizeCheck.Expr}
+    (ha : (bridgeExpr a).inRangeBool N = true)
+    (hb : (bridgeExpr b).inRangeBool N = true)
+    (h : RealizeCheck.computationalBasis.eval a = RealizeCheck.computationalBasis.eval b) :
+    (WeylLib.RealizeBridge.hilbertModel N).eval (bridgeExpr a) =
+      (WeylLib.RealizeBridge.hilbertModel N).eval (bridgeExpr b) := by
+  refine WeylLib.RealizeBridge.hilbertModel_sound ha hb fun r s => ?_
+  rw [ketActPoly_eq_basis, ketActPoly_eq_basis, basis_poly_unbridge_expand,
+    basis_poly_unbridge_expand, h]
+
+theorem hilbert_realizes_of_computationalBasis {N : Nat} {xs : List RealizeCheck.Image}
+    (hxs : ((RealizeCheck.equations xs).all fun e =>
+      (bridgeExpr e.1).inRangeBool N && (bridgeExpr e.2).inRangeBool N) = true)
+    (h : RealizeCheck.computationalBasis.realizes xs) :
+    ∀ e ∈ RealizeCheck.equations xs,
+      (WeylLib.RealizeBridge.hilbertModel N).eval (bridgeExpr e.1) =
+        (WeylLib.RealizeBridge.hilbertModel N).eval (bridgeExpr e.2) := by
+  intro e he
+  have hr := (Bool.and_eq_true _ _).mp (List.all_eq_true.mp hxs e he)
+  exact hilbert_eq_of_computationalBasis hr.1 hr.2 (h e he)
+"#;
+
 /// Keep physical equations and unresolved functor obligations separate.
 pub fn standalone(
     module: &CoreModule,
     open: &mut Vec<String>,
 ) -> Result<(String, Vec<String>), String> {
-    let mut source = prelude();
+    let base_prelude = prelude();
+    let mut source = format!(
+        "import Std\nimport WeylLib.RealizeBridge\n{}",
+        base_prelude
+            .strip_prefix("import Std\n")
+            .unwrap_or(&base_prelude)
+    );
+    source.push_str(HILBERT_BRIDGE_PRELUDE);
     source.push_str(crate::trace::PRELUDE);
     if module
         .realizations()

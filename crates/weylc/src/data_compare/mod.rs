@@ -46,7 +46,7 @@ pub struct CorrelationSource {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-pub struct Params {
+pub struct CompareParams {
     #[serde(default)]
     pub backend: Option<(String, u64, u64)>,
     #[serde(default)]
@@ -139,7 +139,7 @@ pub struct EstimatedInput {
 }
 
 /// The estimates a statement takes parameters from.
-fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
+fn inputs(cx: &PassCx, p: &CompareParams) -> Result<Vec<EstimatedInput>, Undecided> {
     let mut given = p
         .estimated
         .iter()
@@ -267,12 +267,12 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
 /// The sums that turn `Σ r²/v` into `rᵀC⁻¹r` for `C = diag(v) + GGᵀ`, where the columns
 /// of `G` are the changes of the prediction when each estimated parameter moves by its
 /// standard error: those changes are common to all rows.
-struct Common {
+struct WoodburyAccumulator {
     matrix: Vec<Vec<f64>>,
     vector: Vec<f64>,
 }
 
-impl Common {
+impl WoodburyAccumulator {
     fn new(n: usize) -> Self {
         Self {
             matrix: vec![vec![0.0; n]; n],
@@ -473,7 +473,7 @@ fn judge(p_data: f64, p_total: f64, level: f64) -> &'static str {
     }
 }
 
-fn compare(cx: &PassCx, p: &Params) -> Result<(DataComparison, Err), Undecided> {
+fn compare(cx: &PassCx, p: &CompareParams) -> Result<(DataComparison, Err), Undecided> {
     check_column_dim(cx, &p.target, p)?;
     let (mut prediction, theory_err) = prediction(cx, &p.target).map_err(missing)?;
     let available = prediction.top();
@@ -577,7 +577,7 @@ pub(crate) fn rank_suspected_assumptions(
 ) -> Vec<SuspectedAssumption> {
     let mut omissions = Vec::new();
     for name in std::iter::once(target).chain(inputs.iter().map(|i| i.estimate.as_str())) {
-        for source in cx.hir.idealizations_of(name) {
+        for source in cx.hir().idealizations_of(name) {
             let weyl_types::EpiSource::ModelOmission(omission) = source else {
                 continue;
             };
@@ -690,6 +690,7 @@ impl DataComparison {
         match self.verdict.as_str() {
             "consistent" => Verdict::Pass,
             "excluded" => Verdict::Fail(OracleDiag {
+                kind: weyl_oracle::FailureKind::DataExcluded,
                 oracle: DataComparePass::NAME.to_string(),
                 observable: self.target.clone(),
                 message: format!(
@@ -763,6 +764,15 @@ fn record(
     };
     cx.artifacts
         .push_verdict((name.to_string(), verdict.clone()));
+    let verifier = match name {
+        DataComparePass::NAME => weyl_oracle::VerifierKind::DataCompare,
+        ModelComparePass::NAME => weyl_oracle::VerifierKind::ModelCompare,
+        LeastSquaresPass::NAME => weyl_oracle::VerifierKind::LeastSquares,
+        _ => weyl_oracle::VerifierKind::DataCompare,
+    };
+    let mut vrec = verdict.to_record(target, verifier, name);
+    vrec.notes = hints.clone();
+    cx.artifacts.push_verification(vrec);
     node.state = NodeState::Done;
     let mut rec = TelemetryRecord::done(&cx.run_id, name, &node.out_err, 0);
     rec.status = status.to_string();
@@ -813,15 +823,12 @@ pub struct DataComparePass;
 
 impl Pass for DataComparePass {
     const NAME: &'static str = "compare.data";
-    type Params = Params;
+    type Params = CompareParams;
 
-    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Params) -> PassOutcome {
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &CompareParams) -> PassOutcome {
         let (verdict, hints, document) = match compare(cx, p) {
             Ok((comparison, err)) => {
                 node.out_err = err;
-                if let Some(params) = node.params.as_object_mut() {
-                    params.insert("sha256".into(), serde_json::json!(comparison.sha256));
-                }
                 let found = (
                     comparison.verdict(),
                     vec![comparison.summary()],
@@ -843,15 +850,12 @@ pub struct ModelComparePass;
 
 impl Pass for ModelComparePass {
     const NAME: &'static str = "compare.models";
-    type Params = Params;
+    type Params = CompareParams;
 
-    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Params) -> PassOutcome {
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &CompareParams) -> PassOutcome {
         let (verdict, hints, document) = match weigh(cx, p) {
             Ok((comparison, err)) => {
                 node.out_err = err;
-                if let Some(params) = node.params.as_object_mut() {
-                    params.insert("sha256".into(), serde_json::json!(comparison.sha256));
-                }
                 let mut hints = vec![comparison.summary()];
                 let chosen = comparison
                     .candidates
@@ -885,18 +889,16 @@ pub struct LeastSquaresPass;
 
 impl Pass for LeastSquaresPass {
     const NAME: &'static str = "infer.least_squares";
-    type Params = Params;
+    type Params = CompareParams;
 
-    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Params) -> PassOutcome {
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &CompareParams) -> PassOutcome {
         let (verdict, hints, document) = match infer(cx, p) {
             Ok((inference, err)) => {
                 node.out_err = Err {
                     trunc: node.out_err.trunc.clone(),
                     epi: node.out_err.epi.join(&err.epi),
                 };
-                if let Some(params) = node.params.as_object_mut() {
-                    params.insert("sha256".into(), serde_json::json!(inference.sha256));
-                }
+
                 let found = (
                     inference.verdict(),
                     vec![inference.summary()],

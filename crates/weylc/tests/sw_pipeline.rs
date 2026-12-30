@@ -118,7 +118,7 @@ compare H_eff with exact diagonalization at t = 1/20
     assert_eq!(ed.levels, 4);
     assert!((ed.max_error - (exact - truncated).abs()).abs() < 1e-13);
     let cert = ed
-        .certified_bound
+        .remainder_estimate
         .as_ref()
         .expect("t = 1/20 is inside the certified SW convergence domain");
     assert!(cert.two_level);
@@ -149,13 +149,14 @@ compare H_eff with exact diagonalization at t = 1/20
         .iter()
         .find(|b| b.targets == ["H_eff spectrum (4 levels) at t = 1/20"])
         .expect("scoped spectral budget");
-    assert_eq!(
-        spectral_budget.certified.as_ref().map(|c| c.bound),
-        Some(cert.bound)
+    assert!(
+        spectral_budget.certified.is_none(),
+        "Rust exact-rational SW remainder estimate must not claim Lean certification"
     );
     assert!(spectral_budget.entries.iter().any(|e| {
         e.source == weyl_types::BudgetSource::Truncation
-            && matches!(e.standing, weyl_types::BudgetStanding::Bound(v) if v == cert.bound)
+            && e.detail.contains("not Lean-verified")
+            && matches!(e.standing, weyl_types::BudgetStanding::Diagnostic(v) if v == cert.bound)
     }));
 
     // Outside the proven convergence domain, no certified bound is fabricated.
@@ -163,7 +164,7 @@ compare H_eff with exact diagonalization at t = 1/20
     let large_report = CompileSession::from_source("exchange-large.weyl", &large_t)
         .run_pipeline()
         .expect("ED executes outside SW convergence domain");
-    assert!(large_report.spectral_errors[0].certified_bound.is_none());
+    assert!(large_report.spectral_errors[0].remainder_estimate.is_none());
     assert!(large_report.budget.iter().all(|b| b.certified.is_none()));
     let bad = source.replace("claim J4 = −16", "claim J4 = −15");
     let errors = CompileSession::from_source("wrong-exchange.weyl", bad)
@@ -841,8 +842,12 @@ fn a_term_limit_keeps_the_complete_orders_and_leaves_the_node_pending() {
         .find(|(_, n)| n.pass.as_str() == "sw.expand")
         .unwrap();
     assert_eq!(node.state, weyl_hir::NodeState::Pending);
-    assert_eq!(node.params["requested_order"], requested);
-    assert_eq!(node.params["order"], effective.order);
+    assert_eq!(node.params["order"], requested);
+    assert!(node.params.get("requested_order").is_none());
+    assert_eq!(
+        capped.reached_orders.get(&node.label).copied(),
+        Some(effective.order)
+    );
     let record = capped
         .telemetry
         .iter()
@@ -1548,11 +1553,10 @@ fn the_per_cell_expansion_of_a_chain_sums_to_the_expansion_of_a_ring() {
 
 fn sw_clusters(report: &weylc::PipelineReport) -> Vec<serde_json::Value> {
     report
-        .graph
-        .nodes
-        .iter()
-        .find(|(_, n)| n.pass == "sw.expand")
-        .and_then(|(_, n)| n.params["clusters"].as_array().cloned())
+        .sw_cluster_plans
+        .values()
+        .next()
+        .and_then(|v| v.as_array().cloned())
         .expect("the lattice expansion records its clusters")
 }
 
@@ -1799,15 +1803,13 @@ fn the_alternating_chain_reproduces_the_published_triplet_dispersion() {
         "{:?}",
         report.verdicts
     );
-    let node = report
-        .graph
-        .nodes
-        .iter()
-        .find(|(_, n)| n.pass == "sw.expand")
-        .map(|(_, n)| n)
-        .expect("the expansion ran");
-    assert_eq!(node.params["one_particle"]["level_states"], 3);
-    assert_eq!(node.params["one_particle"]["max_displacement"], 3);
+    let one_particle = report
+        .sw_one_particle
+        .values()
+        .next()
+        .expect("the lattice expansion records one-particle metadata");
+    assert_eq!(one_particle["level_states"], 3);
+    assert_eq!(one_particle["max_displacement"], 3);
     let coverage = report
         .telemetry
         .iter()
@@ -2819,9 +2821,10 @@ compare H_eff with exact diagonalization at U = 5, t = 1/20
     assert!(
         spectral.entries.iter().any(|e| {
             e.source == weyl_types::BudgetSource::Truncation
-                && matches!(e.standing, weyl_types::BudgetStanding::Bound(_))
+                && e.detail.contains("not Lean-verified")
+                && matches!(e.standing, weyl_types::BudgetStanding::Diagnostic(_))
         }),
-        "expected retained SW truncation bound entry: {spectral:?}"
+        "expected retained SW truncation estimate entry: {spectral:?}"
     );
     assert!(
         spectral.entries.iter().any(|e| {

@@ -269,3 +269,8 @@ import WeylLib.FreeCentral
 import WeylLib.RigidFull
 import WeylLib.TwistedDetection
 import WeylLib.TwistedInductionLift
+import WeylLib.AnomalyBridge
+import WeylLib.MetricGroupBridge
+import WeylLib.ModularPositivityBridge
+import WeylLib.RealizeBridge
+import WeylLib.CoreDiagramBridge

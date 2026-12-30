@@ -6,10 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use weyl_canonical::{PauliAxis, PauliWord, Phase};
-use weyl_ffi::dense::{Jacobi, SymmetricEigen, backends, cross_check, dense_matrix};
+use weyl_ffi::dense::{
+    DEFAULT_MAX_DENSE_BYTES, Jacobi, SymmetricEigen, backends, cross_check, dense_matrix,
+    dense_matrix_with_limit,
+};
 use weyl_ffi::{FfiError, Kernels};
 use weyl_num::Rational;
-use weyl_tir::{PauliTerm, Precision, SectorBasis, TirKernel};
+use weyl_tir::{ApproxF64, BasisKind, PauliTerm, Precision, SectorBasis, SparseEntries, TirKernel};
 
 fn term(num: i64, den: i64, spec: &[(u32, PauliAxis)]) -> PauliTerm {
     let (phase, word) = PauliWord::from_factors(spec.iter().copied());
@@ -52,13 +55,13 @@ fn fixture() -> Kernels {
 
 #[test]
 fn operator_evaluation_retains_the_exact_basis_element() {
-    let operator = weyl_tir::FermionOperator {
+    let operator = weyl_tir::ClusterOperator {
         source: "H_eff".into(),
         label: "c†".into(),
         modes: vec!["a".into()],
         bose_modes: vec![],
         spins: vec![],
-        terms: vec![weyl_tir::FermionMonomial {
+        terms: vec![weyl_tir::ClusterMonomial {
             create: vec![0],
             annihilate: vec![],
             bose: vec![],
@@ -77,7 +80,7 @@ fn operator_evaluation_retains_the_exact_basis_element() {
     let (value, encoded) = ks.eval_operator_at(0, &[3.]).unwrap();
     assert_eq!(value, 9.);
     assert_eq!(
-        serde_json::from_str::<weyl_tir::FermionOperator>(&encoded).unwrap(),
+        serde_json::from_str::<weyl_tir::ClusterOperator>(&encoded).unwrap(),
         operator
     );
 }
@@ -131,6 +134,186 @@ fn kernels_round_trip_and_evaluate() {
         Kernels::new(vec![precise]).apply(0, &[0.0; 16]),
         Err(FfiError::Precision)
     );
+}
+
+#[test]
+fn sparse_matrix_roundtrip_apply_dense_and_validation() {
+    // Wire backwards compatibility: SectorBasis JSON without `kind` defaults to Qubit.
+    let legacy_basis: SectorBasis =
+        serde_json::from_str(r#"{"n_qubits":1,"label":"full(1q)","states":[0,1]}"#).unwrap();
+    assert_eq!(legacy_basis.kind, BasisKind::Qubit);
+
+    let q = |n, d| Rational::new_i64(n, d).unwrap();
+    // [[0, -1], [-1, 1]], exact eigenvalues (1 ± sqrt(5)) / 2.
+    let sparse = TirKernel::SparseMatrix {
+        label: "hubbard_2x2".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 2,
+        entries: SparseEntries::Exact(vec![(0, 1, q(-1, 1)), (1, 0, q(-1, 1)), (1, 1, q(1, 1))]),
+        precision: Precision::F64,
+    };
+    let ks = Kernels::new(vec![sparse.clone()]);
+    let again = Kernels::from_json(&ks.to_json()).unwrap();
+    assert_eq!(again, ks);
+    assert_eq!(again.size(0).unwrap(), 2);
+    let desc = again.describe(0).unwrap();
+    assert!(desc.contains("Fock") && desc.contains("2 states"), "{desc}");
+
+    let applied = again.apply(0, &[2.0, 3.0]).unwrap();
+    assert!((applied[0] - (-3.0)).abs() < 1e-12);
+    assert!((applied[1] - 1.0).abs() < 1e-12);
+
+    let (n, a) = dense_matrix(&again, 0).unwrap();
+    assert_eq!(n, 2);
+    let evals = Jacobi.eigenvalues(n, &a).unwrap();
+    let expected = [(1.0 - 5.0f64.sqrt()) / 2.0, (1.0 + 5.0f64.sqrt()) / 2.0];
+    assert!((evals[0] - expected[0]).abs() < 1e-12);
+    assert!((evals[1] - expected[1]).abs() < 1e-12);
+    let (_, worst) = cross_check(&again, 0).unwrap();
+    assert!(worst < 1e-10, "{worst:e}");
+
+    // MPS export rejects SparseMatrix cleanly.
+    assert!(matches!(
+        again.pauli_hamiltonian(0),
+        Err(FfiError::Kind {
+            expected: "matvec kernel",
+            found: "sparse matrix",
+        })
+    ));
+
+    // Length, precision, shape, and symmetry rejections.
+    assert_eq!(
+        again.apply(0, &[1.0, 2.0, 3.0]),
+        Err(FfiError::Length {
+            expected: 2,
+            found: 3
+        })
+    );
+    let dd = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "dd".into(),
+        basis_kind: BasisKind::Spin,
+        dim: 2,
+        entries: SparseEntries::Exact(vec![(0, 0, q(1, 1))]),
+        precision: Precision::DoubleDouble,
+    }]);
+    assert_eq!(dd.apply(0, &[1.0, 0.0]), Err(FfiError::Precision));
+    assert_eq!(dense_matrix(&dd, 0), Err(FfiError::Precision));
+
+    let bad_shape = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "oob".into(),
+        basis_kind: BasisKind::Qudit,
+        dim: 2,
+        entries: SparseEntries::Exact(vec![(0, 2, q(1, 1))]),
+        precision: Precision::F64,
+    }]);
+    assert!(matches!(
+        bad_shape.apply(0, &[1.0, 0.0]),
+        Err(FfiError::Backend { .. })
+    ));
+    assert!(matches!(
+        dense_matrix(&bad_shape, 0),
+        Err(FfiError::Backend { .. })
+    ));
+
+    let asym = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "asym".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 2,
+        entries: SparseEntries::Exact(vec![(0, 1, q(1, 1)), (1, 0, q(2, 1))]),
+        precision: Precision::F64,
+    }]);
+    assert!(matches!(
+        dense_matrix(&asym, 0),
+        Err(FfiError::NotSymmetric { .. })
+    ));
+
+    // Explicitly approximate f64 entries roundtrip, apply, and diagonalize cleanly.
+    let s2 = ApproxF64::new(2.0f64.sqrt()).unwrap();
+    let approx = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "rabi_2x2".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 2,
+        entries: SparseEntries::ApproxF64(vec![(0, 1, s2), (1, 0, s2)]),
+        precision: Precision::F64,
+    }]);
+    let approx_rt = Kernels::from_json(&approx.to_json()).unwrap();
+    assert_eq!(approx_rt, approx);
+    assert!(approx_rt.describe(0).unwrap().contains("approx_f64"));
+    let (an, amat) = dense_matrix(&approx_rt, 0).unwrap();
+    let aevals = Jacobi.eigenvalues(an, &amat).unwrap();
+    assert!((aevals[0] + 2.0f64.sqrt()).abs() < 1e-12);
+    assert!((aevals[1] - 2.0f64.sqrt()).abs() < 1e-12);
+}
+
+#[test]
+fn from_json_rejects_invalid_sparse_matrix_shapes_at_boundary() {
+    // ApproxF64 entries claiming DoubleDouble precision must fail immediately on from_json.
+    let bad_dd_approx = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "bad_dd_approx".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 2,
+        entries: SparseEntries::ApproxF64(vec![(0, 0, ApproxF64::new(1.0).unwrap())]),
+        precision: Precision::DoubleDouble,
+    }]);
+    let dd_err = Kernels::from_json(&bad_dd_approx.to_json()).unwrap_err();
+    assert!(
+        matches!(dd_err, FfiError::Backend { backend: "TIR", ref message } if message.contains("DoubleDouble")),
+        "{dd_err}"
+    );
+
+    // Out-of-bounds sparse indices must also fail immediately on from_json.
+    let bad_oob = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "bad_oob".into(),
+        basis_kind: BasisKind::Qudit,
+        dim: 2,
+        entries: SparseEntries::Exact(vec![(0, 2, Rational::one())]),
+        precision: Precision::F64,
+    }]);
+    let oob_err = Kernels::from_json(&bad_oob.to_json()).unwrap_err();
+    assert!(
+        matches!(oob_err, FfiError::Backend { backend: "TIR", ref message } if message.contains("out of bounds")),
+        "{oob_err}"
+    );
+}
+
+#[test]
+fn dense_matrix_rejects_oversized_sparse_and_matvec_allocations() {
+    // 100_000 x 100_000 dense f64 matrix would require 80 GB; must be rejected cleanly.
+    let huge = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "huge_empty".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 100_000,
+        entries: SparseEntries::Exact(Vec::new()),
+        precision: Precision::F64,
+    }]);
+    assert!(DEFAULT_MAX_DENSE_BYTES < 100_000usize * 100_000 * std::mem::size_of::<f64>());
+    let err = dense_matrix(&huge, 0).unwrap_err();
+    assert!(
+        matches!(err, FfiError::Backend { backend: "dense", ref message } if message.contains("exceeding limit")),
+        "{err}"
+    );
+
+    // Custom tight byte limits apply to both SparseMatrix and MatVec.
+    let small_sparse = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "four_by_four".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 4,
+        entries: SparseEntries::Exact(Vec::new()),
+        precision: Precision::F64,
+    }]);
+    assert!(matches!(
+        dense_matrix_with_limit(&small_sparse, 0, 127),
+        Err(FfiError::Backend { backend: "dense", .. })
+    ));
+    assert!(dense_matrix_with_limit(&small_sparse, 0, 128).is_ok());
+
+    let kernels = fixture();
+    // Kernel 1 is a 16x16 MatVec (2048 bytes).
+    assert!(matches!(
+        dense_matrix_with_limit(&kernels, 1, 2047),
+        Err(FfiError::Backend { backend: "dense", .. })
+    ));
+    assert!(dense_matrix_with_limit(&kernels, 1, 2048).is_ok());
 }
 
 /// The ground energy of the open chain by its free-fermion solution is not needed
@@ -281,6 +464,18 @@ fn a_c_program_uses_the_library() {
         err: Default::default(),
     })])
     .to_json();
+    let sparse_json = Kernels::new(vec![TirKernel::SparseMatrix {
+        label: "c_sparse".into(),
+        basis_kind: BasisKind::Fock,
+        dim: 2,
+        entries: SparseEntries::Exact(vec![
+            (0, 1, Rational::from_i64(-1)),
+            (1, 0, Rational::from_i64(-1)),
+            (1, 1, Rational::from_i64(1)),
+        ]),
+        precision: Precision::F64,
+    }])
+    .to_json();
     let source = format!(
         r#"#include "weyl.h"
 #include <math.h>
@@ -289,6 +484,7 @@ fn a_c_program_uses_the_library() {
 
 static const char *JSON = {json:?};
 static const char *AFFINE = {affine_json:?};
+static const char *SPARSE = {sparse_json:?};
 
 int main(void) {{
   if (weyl_abi_version() != WEYL_ABI_VERSION) return 1;
@@ -325,6 +521,14 @@ int main(void) {{
   double scalar = 4.0, pair[2];
   if (weyl_kernel_apply(ks, 0, &scalar, 1, pair, 2) != 0 || pair[0] != 9.0 || pair[1] != -3.0) return 19;
   if (weyl_kernel_apply(ks, 0, &scalar, 1, pair, 1) != WEYL_E_LENGTH) return 20;
+  weyl_kernels_free(ks);
+  ks = weyl_kernels_from_json(SPARSE, &error);
+  if (ks == NULL) return 21;
+  if (WEYL_KIND_SPARSE_MATRIX != 5 || weyl_kernel_kind(ks, 0) != WEYL_KIND_SPARSE_MATRIX) return 22;
+  if (weyl_kernel_size(ks, 0) != 2 || weyl_kernel_input_size(ks, 0) != 2) return 23;
+  double sp_in[2] = {{2.0, 3.0}}, sp_out[2];
+  if (weyl_kernel_apply(ks, 0, sp_in, 2, sp_out, 2) != 0) return 24;
+  if (fabs(sp_out[0] + 3.0) > 1e-15 || fabs(sp_out[1] - 1.0) > 1e-15) return 25;
   weyl_kernels_free(ks);
   weyl_kernels_free(NULL);
   weyl_string_free(NULL);

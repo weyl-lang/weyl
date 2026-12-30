@@ -34,7 +34,10 @@ fn the_design_example_checks_as_written() {
     let checked = session.check();
     assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
     let gauge = checked.hir.gauge().expect("elaborated finite-group model");
-    assert!(std::sync::Arc::ptr_eq(gauge, &checked.exact.gauge.0));
+    assert!(std::sync::Arc::ptr_eq(
+        gauge,
+        &checked.exact.gauge().unwrap().0
+    ));
     assert!(gauge.active);
     assert_eq!(gauge.defs.len(), 9);
     assert_eq!(gauge.instances, ["S₃"]);
@@ -186,7 +189,8 @@ fn false_claims_are_caught_on_the_instance() {
     let checked = session.check();
     let failed: Vec<&str> = checked
         .exact
-        .gauge
+        .gauge()
+        .unwrap()
         .claims
         .iter()
         .filter(|(_, r)| r.failure.is_some())
@@ -195,7 +199,8 @@ fn false_claims_are_caught_on_the_instance() {
     assert!(failed.contains(&"T_l^K : projector"), "{failed:?}");
     let (_, report) = checked
         .exact
-        .gauge
+        .gauge()
+        .unwrap()
         .claims
         .iter()
         .find(|(_, r)| r.text == "T_l^K : projector")
@@ -555,7 +560,7 @@ fn the_operator_theorem_is_proved_for_every_group() {
     }
     let session = CompileSession::from_source("quantum_double_boundary.weyl", DOUBLE);
     let checked = session.check();
-    let gauge = &checked.exact.gauge;
+    let gauge = checked.exact.gauge().unwrap();
     // The statement quantifies over the group, the field, the lattice and the subgroup.
     let statement = gauge.lean_statement(&gauge.theorems[0]).unwrap();
     for binder in [
@@ -600,7 +605,7 @@ fn the_operator_theorem_is_proved_for_every_group() {
     let wrong = variant("[A_v^K, T_l^K] = 0", "[A_v^g, T_l^K] = 0");
     let session = CompileSession::from_source("test.weyl", wrong);
     let checked = session.check();
-    let gauge = &checked.exact.gauge;
+    let gauge = checked.exact.gauge().unwrap();
     let (source, names) = gauge
         .lean_instance_source(&gauge.theorems[0], &weyl_group::FinGroup::symmetric(3))
         .unwrap();
@@ -626,7 +631,7 @@ fn proved_for_every_group(statement: &str, assumes_lattice: bool) {
     let session =
         CompileSession::from_source("test.weyl", variant("[A_v^K, T_l^K] = 0", statement));
     let checked = session.check();
-    let gauge = &checked.exact.gauge;
+    let gauge = checked.exact.gauge().unwrap();
     assert_eq!(
         gauge.theorems.len(),
         1,
@@ -698,7 +703,7 @@ fn a_false_statement_about_the_plaquette_term_is_refuted() {
     if project.unavailable().is_some() {
         return;
     }
-    let gauge = &checked.exact.gauge;
+    let gauge = checked.exact.gauge().unwrap();
     let (source, _) = gauge
         .lean_instance_source(&gauge.theorems[0], &weyl_group::FinGroup::cyclic(2))
         .unwrap();
@@ -712,7 +717,7 @@ fn a_false_statement_about_the_plaquette_term_is_refuted() {
 fn inactive_gauge_diagnostics_preserve_hamiltonian() {
     let source = "given G : finite group\ngiven ∂Λ : boundary of Λ at y = 0\ngiven h : energy\n";
     let checked = CompileSession::from_source("test.weyl", source).check();
-    assert!(!checked.exact.gauge.active);
+    assert!(checked.exact.gauge().is_none());
     // Ordinary Hamiltonian elaboration still typed the energy parameter.
     assert!(checked.hir.types.named_types.contains_key("h"));
     assert!(
@@ -722,12 +727,15 @@ fn inactive_gauge_diagnostics_preserve_hamiltonian() {
             .theories
             .contains_key(weyl_core::SURFACE_THEORY)
     );
-    assert!(matches!(&checked.hir.family, weyl_hir::ModelFamily::Gauge(model) if !model.active));
+    let Some(gauge_probe) = checked.hir.gauge() else {
+        panic!("expected inactive gauge probe");
+    };
+    assert!(!gauge_probe.active);
     let message = "`Λ` is not a declared lattice";
     for diagnostics in [
         &checked.diagnostics,
         &checked.exact.diagnostics,
-        &checked.exact.gauge.diagnostics,
+        &gauge_probe.diagnostics,
     ] {
         assert_eq!(
             diagnostics

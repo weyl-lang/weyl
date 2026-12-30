@@ -1290,14 +1290,7 @@ fn synthesize_surface_theory(module: &HirModule, host: &Host) -> Option<CoreTheo
         }
     }
 
-    use crate::ModelFamily;
-    let model_theory = match module.family {
-        ModelFamily::Hamiltonian | ModelFamily::DoubleCylinder(_) => false,
-        ModelFamily::Gauge(_)
-        | ModelFamily::Cohomology(_)
-        | ModelFamily::StringNet(_)
-        | ModelFamily::Tensor(_) => true,
-    };
+    let model_theory = module.has_exact_models();
     if model_theory || !module.modular_orders.is_empty() {
         active = true;
         for name in module.modular_orders.keys() {

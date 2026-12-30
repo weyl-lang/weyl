@@ -127,7 +127,7 @@ fn resolve(mut op: SpinOperator, l: &Layout) -> Result<[Q; 4], String> {
 }
 
 pub(super) fn extract(cx: &PassCx, args: &[ExprId]) -> Result<Wave, String> {
-    let (m, unit, z) = parse(&cx.hir, args)?;
+    let (m, unit, z) = parse(cx.hir(), args)?;
     let eff = computed(cx, &m.name, 0)?;
     let [var] = eff.vars.as_slice() else {
         return Err("expected one SW variable".into());

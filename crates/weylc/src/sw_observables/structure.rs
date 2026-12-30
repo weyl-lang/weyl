@@ -59,7 +59,7 @@ impl Structure {
     pub(super) fn series(&self, cx: &PassCx) -> Result<Response, String> {
         let first = &self.probes[0];
         let eff = computed(cx, &first.expansion, first.order)?;
-        let model = numeric_sw_model(&cx.hir, &first.expansion, "static_structure_factor")?;
+        let model = numeric_sw_model(cx.hir(), &first.expansion, "static_structure_factor")?;
         let (_, states, _) = p0_ground_state_series(&model.h0, eff, eff.order as usize)?;
         let n = self.probes.len();
         let dim = 1usize << n;

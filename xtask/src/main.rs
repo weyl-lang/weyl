@@ -131,26 +131,131 @@ fn cargo_metadata(tree: &std::path::Path) -> Result<Metadata> {
     serde_json::from_slice(&output.stdout).context("failed to parse cargo metadata JSON")
 }
 
-fn forbidden_hir_path(name: &str, source: &str) -> bool {
-    !matches!(name, "weyl-sir" | "weyl-hir" | "weyl-models")
-        && source.contains("weyl_sir")
-        && source
-            .split_whitespace()
-            .collect::<String>()
-            .contains("weyl_sir::hir")
+fn forbidden_hir_path(name: &str, source: &str) -> Result<bool> {
+    if matches!(name, "weyl-sir" | "weyl-hir" | "weyl-models") || !source.contains("weyl_sir") {
+        return Ok(false);
+    }
+    let file = syn::parse_file(source).context("parsing Rust source for HIR confinement check")?;
+    let mut visitor = HirPathVisitor::default();
+    syn::visit::Visit::visit_file(&mut visitor, &file);
+    Ok(visitor.found)
+}
+
+#[derive(Default)]
+struct HirPathVisitor {
+    aliases: BTreeSet<String>,
+    found: bool,
+}
+
+impl HirPathVisitor {
+    fn is_sir_root(&self, ident: &str) -> bool {
+        ident == "weyl_sir" || self.aliases.contains(ident)
+    }
+
+    fn visit_use_tree(&mut self, tree: &syn::UseTree, in_sir: bool) {
+        if self.found {
+            return;
+        }
+        match tree {
+            syn::UseTree::Path(path) => {
+                let seg = path.ident.to_string();
+                if in_sir && seg == "hir" {
+                    self.found = true;
+                    return;
+                }
+                let next_in_sir = !in_sir && self.is_sir_root(&seg);
+                self.visit_use_tree(&path.tree, next_in_sir);
+            }
+            syn::UseTree::Name(name) => {
+                if in_sir && name.ident == "hir" {
+                    self.found = true;
+                }
+            }
+            syn::UseTree::Rename(rename) => {
+                let ident = rename.ident.to_string();
+                if in_sir {
+                    if ident == "hir" {
+                        self.found = true;
+                    } else if ident == "self" {
+                        self.aliases.insert(rename.rename.to_string());
+                    }
+                } else if self.is_sir_root(&ident) {
+                    self.aliases.insert(rename.rename.to_string());
+                }
+            }
+            syn::UseTree::Glob(_) => {
+                if in_sir {
+                    self.found = true;
+                }
+            }
+            syn::UseTree::Group(group) => {
+                for item in &group.items {
+                    self.visit_use_tree(item, in_sir);
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for HirPathVisitor {
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        if item.ident == "weyl_sir"
+            && let Some((_, alias)) = &item.rename
+        {
+            self.aliases.insert(alias.to_string());
+        }
+    }
+
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        self.visit_use_tree(&item.tree, false);
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let mut segments = path.segments.iter();
+        if let (Some(first), Some(second)) = (segments.next(), segments.next())
+            && self.is_sir_root(&first.ident.to_string())
+            && second.ident == "hir"
+        {
+            self.found = true;
+        }
+        syn::visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let text: String = mac.tokens.to_string().split_whitespace().collect();
+        if text.contains("weyl_sir::hir") || text.contains("weyl_sir::{") && text.contains("hir") {
+            self.found = true;
+        }
+        syn::visit::visit_macro(self, mac);
+    }
 }
 
 #[test]
 fn hir_declarations_are_private_to_frontend_crates() {
     for name in ["weyl-sir", "weyl-hir", "weyl-models"] {
-        assert!(!forbidden_hir_path(name, "use weyl_sir::hir::Item;"));
+        assert!(!forbidden_hir_path(name, "use weyl_sir::hir::Item;").unwrap());
     }
     for name in ["weylc", "weyl-symtft", "weyl-mcp"] {
-        assert!(forbidden_hir_path(name, "use weyl_sir :: hir::Item;"));
-        assert!(!forbidden_hir_path(
-            name,
-            "use weyl_sir::plan::DeriveGraph;"
-        ));
+        assert!(forbidden_hir_path(name, "use weyl_sir :: hir::Item;").unwrap());
+        assert!(forbidden_hir_path(name, "use weyl_sir::{plan::DeriveGraph, hir::Item};").unwrap());
+        assert!(forbidden_hir_path(name, "use ::weyl_sir::{hir::{self, Item}};").unwrap());
+        assert!(forbidden_hir_path(name, "use weyl_sir::*;").unwrap());
+        assert!(forbidden_hir_path(name, "use weyl_sir as sir; use sir::hir::Item;").unwrap());
+        assert!(
+            forbidden_hir_path(
+                name,
+                "extern crate weyl_sir as sir; fn f(_: sir::hir::Item) {}"
+            )
+            .unwrap()
+        );
+        assert!(forbidden_hir_path(name, "fn f(_: weyl_sir::hir::Item) {}").unwrap());
+        assert!(
+            !forbidden_hir_path(
+                name,
+                "// weyl_sir::hir in a comment\nuse weyl_sir::plan::DeriveGraph;\nconst S: &str = \"weyl_sir::hir\";"
+            )
+            .unwrap()
+        );
     }
 }
 
@@ -345,7 +450,9 @@ fn check_layers() -> Result<()> {
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path)
                         .with_context(|| format!("reading {}", path.display()))?;
-                    if forbidden_hir_path(&pkg.name, &text) {
+                    if forbidden_hir_path(&pkg.name, &text)
+                        .with_context(|| format!("checking {}", path.display()))?
+                    {
                         violations.push(format!(
                             "`{}` names `weyl_sir::hir` in {}",
                             pkg.name,

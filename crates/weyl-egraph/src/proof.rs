@@ -682,14 +682,15 @@ fn verify_structure<'a>(
             },
         ));
     }
-    if before.cylinder != after.cylinder {
+    if before.systems != after.systems {
         return Err(RewriteRejection::type_not_preserved(
             TypeMismatchCounterexample {
                 template: None,
-                check: "cylinder".into(),
-                expected: format!("{:?}", before.cylinder),
-                got: format!("{:?}", after.cylinder),
-                detail: "cylinder projectors or couplings changed".into(),
+                check: "systems".into(),
+                expected: format!("{:?}", before.systems),
+                got: format!("{:?}", after.systems),
+                detail: "subsystem descriptors (cylinder, exact, core, or cluster models) changed"
+                    .into(),
             },
         ));
     }
@@ -856,4 +857,57 @@ pub fn lean_obligations(
         products,
         sums: rows.into_values().collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weyl_num::Rational;
+    use weyl_sir::{Geometry, LocalFactor, LocalOp, OrbitSpec, SirSystem, TermTags};
+
+    #[test]
+    fn pauli_lattice_rewrite_changing_template_count_passes_verify_structure() {
+        let make_term = |coeff: i64| TermTemplate {
+            name: SmolStr::new("V"),
+            coeff: ParamPoly::constant(Rational::from_i64(coeff)),
+            local: LocalOp {
+                factors: vec![LocalFactor {
+                    offset: CellOffset::new(0, 0),
+                    sublattice: SmolStr::new("v"),
+                    axis: PauliAxis::X,
+                }],
+            },
+            orbit: OrbitSpec {
+                region_name: SmolStr::new("bulk"),
+                region_class: RegionClassId(0),
+                translation_axes: vec![SmolStr::new("x")],
+            },
+            tags: TermTags {
+                herm: Herm::Herm,
+                is_unperturbed: false,
+                op_ty: None,
+                allowed_delta_q: vec![-2, 2],
+                allowed_delta_q_sym: vec![],
+            },
+        };
+        let base = |terms: Vec<TermTemplate>| SirModel {
+            systems: vec![SirSystem::PauliLattice],
+            duality: None,
+            conserved_axes: vec![],
+            name: "merge_test".into(),
+            geometry: Geometry {
+                lattice_name: SmolStr::new("Λ"),
+                description: "chain".into(),
+                boundaries: vec![],
+                lattice: None,
+            },
+            terms,
+            topo: None,
+            fermi: vec![],
+        };
+        let before = base(vec![make_term(1), make_term(2)]);
+        let after = base(vec![make_term(3)]);
+        let proof = EquivalenceProof::proposal(&before, &after, RULE_MERGE_COEFF);
+        assert_eq!(verify_sir_equivalence(&before, &after, &proof), Ok(()));
+    }
 }

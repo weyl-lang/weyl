@@ -1,6 +1,6 @@
 //! Concrete cylinder constructors in the Hamiltonian family. These are
-//! ordinary applications in the existing expression grammar. Abstract
-//! group and gauge programs have already been dispatched by Model::read.
+//! ordinary applications in the existing expression grammar. Exact-layer
+//! models have already been read by `weyl_models::read`.
 use super::*;
 use weyl_group::FinGroup;
 use weyl_syntax::ast::statement::{self as ast_stmt, DefinitionBody, Truncation};
@@ -30,8 +30,8 @@ fn application<'a>(term: &'a Term, name: &str) -> Option<&'a [Term]> {
     }
 }
 const CYLINDER: &str = "doubleCylinder";
-pub(super) fn elaborate(root: &SyntaxNode, file: FileId) -> Option<ElaborateResult> {
-    let stmt = root.children().into_iter().find(|s| {
+pub(super) fn try_elaborate(root: &SyntaxNode, file: FileId, elab: &mut Elaborator) -> bool {
+    let Some(stmt) = root.children().into_iter().find(|s| {
         if s.kind() != SyntaxKind::DefineStmt {
             return false;
         }
@@ -42,19 +42,20 @@ pub(super) fn elaborate(root: &SyntaxNode, file: FileId) -> Option<ElaborateResu
             return false;
         };
         application(&v.term, CYLINDER).is_some()
-    })?;
-    let mut elab = declared_elaborator(root, file);
+    }) else {
+        return false;
+    };
     if elab.module.symbols.get(CYLINDER).is_some() {
-        return None;
+        return false;
     }
-    match read(&mut elab) {
-        Ok(spec) => elab.module.family = crate::ModelFamily::DoubleCylinder(spec),
+    match read(elab) {
+        Ok(spec) => elab.module.bundle.double_cylinder = Some(spec),
         Err(message) => elab.diagnostics.push(
             Diagnostic::error(DiagCode::E0412, message)
                 .with_primary_label(stmt.span(file), "double cylinder"),
         ),
     }
-    Some(elab.into_result())
+    true
 }
 fn read(elab: &mut Elaborator) -> Result<DoubleBoundary, String> {
     let mut defs = Vec::new();

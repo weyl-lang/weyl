@@ -704,7 +704,7 @@ define W ≔ x (condense {1, e} in B)
                 }
                 let expanded = result.module.expanded_source.as_deref().unwrap();
                 assert!(
-                    expanded.contains("σgˣ_l") && expanded.contains("σᶻ_l"),
+                    expanded.contains("σ1ˣ_l") && expanded.contains("σᶻ_l"),
                     "{expanded}"
                 );
             } else if outer == "gauge" {

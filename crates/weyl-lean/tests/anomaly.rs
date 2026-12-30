@@ -1,8 +1,10 @@
 //! Kernel checks for transport, including nontriviality and symmetry extension.
 
 use weyl_group::FinGroup;
-use weyl_lean::{anomaly::check, lean::LeanProject};
-use weyl_topo::GroupCohomology;
+use weyl_lean::{anomaly::check, lean::LeanProject, modular::cohomology};
+use weyl_topo::{
+    GroupCohomology, NCocycle, cohomology::CohomologyWitness, trivializes_on_subgroup,
+};
 
 #[test]
 fn pullback_is_bound_to_the_homomorphism_and_the_reported_class() {
@@ -46,4 +48,44 @@ fn smith_and_explicit_product_generators_have_detecting_cycles() {
         assert!(!h.separating_cycle(&w).unwrap().is_empty());
         check(&h, &h, &[0, 1, 2, 3], &coords, &coords, &w).unwrap();
     }
+}
+
+#[test]
+fn cohomology_bridge_certifies_closure_equivalence_and_subgroup_trivialization() {
+    if let Some(reason) = LeanProject::discover().unavailable() {
+        eprintln!("skipped: {reason}");
+        return;
+    }
+    let z3 = FinGroup::cyclic(3);
+    let mut p = NCocycle::trivial(3, 2);
+    p.den = 3;
+    p.values[4] = 1;
+    let exact_w = p.coboundary(&z3);
+    let zero3 = NCocycle::trivial(3, 3);
+    let p_triv_z3 = trivializes_on_subgroup(&exact_w, &z3, &[0, 1, 2])
+        .unwrap()
+        .unwrap();
+
+    let z4 = FinGroup::cyclic(4);
+    let h3_z4 = GroupCohomology::compute(&z4, 3).unwrap();
+    let w2 = h3_z4.cocycle(&[2]);
+    let p_triv_sub = trivializes_on_subgroup(&w2, &z4, &[0, 2]).unwrap().unwrap();
+
+    cohomology(
+        [&(z3.clone(), exact_w.clone()), &(z4.clone(), w2.clone())].into_iter(),
+        &[
+            CohomologyWitness::Equivalent(z3.clone(), exact_w.clone(), zero3, p),
+            CohomologyWitness::Admissible(z3, exact_w, vec![0, 1, 2], p_triv_z3),
+            CohomologyWitness::Admissible(z4.clone(), w2.clone(), vec![0, 2], p_triv_sub.clone()),
+        ],
+    )
+    .unwrap();
+
+    // Passing a subset that is not closed under multiplication must fail inside Lean.
+    let err = cohomology(
+        std::iter::empty(),
+        &[CohomologyWitness::Admissible(z4, w2, vec![0, 1], p_triv_sub)],
+    )
+    .unwrap_err();
+    assert!(err.contains("decide") || err.contains("false"), "{err}");
 }

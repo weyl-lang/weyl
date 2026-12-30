@@ -69,6 +69,157 @@ fn through_order(kernel: &TirKernel, order: Option<u32>) -> TirKernel {
     }
 }
 
+/// Independently derive the expected order-0 reference shift for a free-fermion
+/// vacuum density series from the immutable source HIR and `original_sir`.
+///
+/// The oracle must never trust `SeriesKind::VacuumDensity.reference_shift` emitted by
+/// the solver, otherwise a correlated mutation `(coeff[0] += δ, reference_shift += δ)`
+/// would bypass verification.
+fn canonical_free_fermion_name(name: &str) -> &str {
+    name.strip_suffix(" @ origin").unwrap_or(name)
+}
+
+fn expected_free_fermion_shift(
+    hir: &HirModule,
+    original_sir: &SirModel,
+    source: &str,
+    series_name: &str,
+    density: Option<&str>,
+) -> Result<Rational, String> {
+    let canon = canonical_free_fermion_name(series_name);
+    let declared: Vec<_> = weyl_hir::query::vacuum_densities(hir)
+        .into_iter()
+        .filter(|d| d.operator == source)
+        .collect();
+    let Some(density_name) = density else {
+        if !declared.is_empty() {
+            return Err(format!(
+                "vacuum series `{series_name}` of `{source}` omitted its declared density metadata"
+            ));
+        }
+        return Ok(Rational::one());
+    };
+    if density_name != canon {
+        return Err(format!(
+            "vacuum series `{series_name}` of `{source}` claims density `{density_name}`, which does not match its declared observable identity `{canon}`"
+        ));
+    }
+    let Some(d) = declared.iter().find(|d| d.name == canon) else {
+        return Err(format!(
+            "vacuum density `{canon}` of `{source}` is not declared in HIR"
+        ));
+    };
+    let integers: Vec<SmolStr> = hir
+        .items
+        .iter()
+        .filter_map(|(_, item)| match item {
+            Item::Given(g) if matches!(g.identity, GivenIdentity::PositiveInteger) => {
+                Some(g.names.iter().cloned())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let zero_ints: BTreeMap<SmolStr, i64> = integers.iter().cloned().map(|n| (n, 0)).collect();
+    let mut h0_const = Rational::zero();
+    for term in original_sir
+        .terms
+        .iter()
+        .filter(|t| t.tags.is_unperturbed && t.local.factors.is_empty())
+    {
+        if let Some(c) = eval_poly_at(&term.coeff, &zero_ints) {
+            h0_const = h0_const + c;
+        }
+    }
+    if d.offset.terms.is_empty() {
+        return Ok(h0_const);
+    }
+    let lattice = original_sir
+        .geometry
+        .lattice
+        .as_ref()
+        .unwrap_or(&hir.lattice);
+    if lattice.open_chain() {
+        match &lattice.circumference {
+            Some(Extent::Symbol(length_var)) => {
+                let mut slope = Rational::zero();
+                for (mono, c) in &d.offset.terms {
+                    let mut deg = 0u32;
+                    let mut coeff = c.clone();
+                    for (v, &e) in mono {
+                        if v == length_var {
+                            deg += e;
+                        } else if let Some(&val) = zero_ints.get(v) {
+                            let n = Rational::from_i64(val);
+                            for _ in 0..e {
+                                coeff = &coeff * &n;
+                            }
+                        } else {
+                            return Err(format!(
+                                "the offset of `{}` depends on unexpected symbol `{v}`",
+                                d.name
+                            ));
+                        }
+                    }
+                    if deg >= 2 && !coeff.is_zero() {
+                        return Err(format!(
+                            "the offset of `{}` is not linear in `{length_var}`",
+                            d.name
+                        ));
+                    }
+                    if deg == 1 {
+                        slope = slope + coeff;
+                    }
+                }
+                return Ok(h0_const - slope);
+            }
+            Some(Extent::Fixed(n)) => {
+                let offset = eval_poly_at(&d.offset, &zero_ints).ok_or_else(|| {
+                    format!(
+                        "the offset of `{}` depends on parameters other than fixed integers",
+                        d.name
+                    )
+                })?;
+                return Ok(h0_const - offset / Rational::from_i64(i64::from(*n)));
+            }
+            None => {}
+        }
+    }
+    let probe = |lc: i32, wc: i32| -> Result<Rational, String> {
+        let (cells, mut at) =
+            instantiated_extents(lattice, weyl_series::cluster::StripSize { lc, wc });
+        at.extend(zero_ints.iter().map(|(k, v)| (k.clone(), *v)));
+        let offset = eval_poly_at(&d.offset, &at).ok_or_else(|| {
+            format!(
+                "the offset of `{}` depends on parameters other than lattice extents and fixed integers",
+                d.name
+            )
+        })?;
+        Ok(h0_const.clone() - offset / Rational::from_i64(cells))
+    };
+    let s1 = probe(2, 1)?;
+    let s2 = probe(3, 2)?;
+    if s1 != s2 {
+        return Err(format!(
+            "the reference offset of `{}` is not extensive per cell ({s1} vs {s2})",
+            d.name
+        ));
+    }
+    Ok(s1)
+}
+
+enum FreeFermionItem {
+    Claim {
+        claim: Claim,
+        shift_mismatch: Option<(Rational, Rational)>,
+    },
+    ContractViolation {
+        observable: String,
+        series: TirKernel,
+        diag: weyl_oracle::OracleDiag,
+    },
+}
+
 #[derive(Default)]
 pub struct FreeFermionOraclePass;
 
@@ -78,33 +229,153 @@ impl Pass for FreeFermionOraclePass {
 
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t0 = Instant::now();
+        let declared_densities = weyl_hir::query::vacuum_densities(cx.hir());
+        let declared_dispersions = weyl_hir::query::dispersions(cx.hir());
+        let contract_violation =
+            |observable: String, series: TirKernel, message: String, hint: &str| {
+                FreeFermionItem::ContractViolation {
+                    observable: observable.clone(),
+                    series,
+                    diag: weyl_oracle::OracleDiag {
+                        kind: weyl_oracle::FailureKind::ContractViolated,
+                        oracle: Self::NAME.to_string(),
+                        observable,
+                        message,
+                        residual_slope: None,
+                        expected_slope: None,
+                        first_bad_order: Some(0),
+                        precision: Precision::F64,
+                        hints: vec![hint.to_string()],
+                        counterexample: None,
+                    },
+                }
+            };
+        let mut seen_densities: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_hoppings: BTreeSet<(String, String, i32)> = BTreeSet::new();
+        let mut sources_seen: BTreeSet<String> = BTreeSet::new();
         // Every series of the compared operator that the closed form covers: the vacuum
-        // density and each hopping amplitude. All of them are compared, term by term.
-        let claims: Vec<_> = cx
+        // density and each hopping amplitude. All of them are compared, term by term,
+        // and bound against the independently enumerated HIR observable declarations.
+        let mut claims: Vec<(Option<usize>, FreeFermionItem)> = cx
             .series
             .iter()
             .enumerate()
             .filter(|(_, s)| p.target.is_empty() || s.source == p.target)
             .filter(|(_, s)| s.slice.is_none() && matches!(s.kernel, TirKernel::SeriesTable { .. }))
             .filter_map(|(position, s)| {
-                let claim = match &s.kind {
+                let canon = canonical_free_fermion_name(&s.name);
+                let item = match &s.kind {
                     SeriesKind::VacuumDensity {
-                        reference_shift, ..
-                    } => Some(Claim::FreeFermionGroundEnergy {
-                        reference_shift: reference_shift.clone(),
-                        observable: s.name.clone(),
-                        series: through_order(&s.kernel, p.order),
-                    }),
+                        density,
+                        reference_shift,
+                    } => {
+                        sources_seen.insert(s.source.clone());
+                        let series = through_order(&s.kernel, p.order);
+                        if !seen_densities.insert((s.source.clone(), canon.to_string())) {
+                            Some(contract_violation(
+                                s.name.clone(),
+                                series,
+                                format!(
+                                    "duplicate vacuum density series `{canon}` submitted for `{}`",
+                                    s.source
+                                ),
+                                "each declared vacuum density must appear at most once",
+                            ))
+                        } else {
+                            let sir_ref = if cx.expansion_models.contains_key(s.source.as_str()) {
+                                std::borrow::Cow::Owned(weyl_hir::lower_sir_for_expand(
+                                    cx.hir(),
+                                    &s.source,
+                                ))
+                            } else {
+                                std::borrow::Cow::Borrowed(cx.original_sir())
+                            };
+                            match expected_free_fermion_shift(
+                                cx.hir(),
+                                sir_ref.as_ref(),
+                                &s.source,
+                                &s.name,
+                                density.as_deref(),
+                            ) {
+                                Ok(expected_shift) => {
+                                    let shift_mismatch = (*reference_shift != expected_shift)
+                                        .then(|| (reference_shift.clone(), expected_shift.clone()));
+                                    Some(FreeFermionItem::Claim {
+                                        claim: Claim::FreeFermionGroundEnergy {
+                                            reference_shift: expected_shift,
+                                            observable: s.name.clone(),
+                                            series,
+                                        },
+                                        shift_mismatch,
+                                    })
+                                }
+                                Err(reason) => Some(contract_violation(
+                                    s.name.clone(),
+                                    series,
+                                    reason,
+                                    "free-fermion vacuum shift must derive from the declared HIR density",
+                                )),
+                            }
+                        }
+                    }
                     SeriesKind::Hopping {
+                        dispersion,
                         delta,
                         row: 0,
                         imaginary: false,
-                        ..
-                    } => Some(Claim::FreeFermionHopping {
-                        observable: s.name.clone(),
-                        delta: *delta,
-                        series: through_order(&s.kernel, p.order),
-                    }),
+                    } => {
+                        sources_seen.insert(s.source.clone());
+                        let series = through_order(&s.kernel, p.order);
+                        let declared = declared_dispersions
+                            .iter()
+                            .any(|d| d.operator == s.source && d.name == dispersion.as_str());
+                        let expected_1d = format!("{dispersion}.t[{delta}]");
+                        let expected_2d = format!("{dispersion}.t[{delta},0]");
+                        if !declared {
+                            Some(contract_violation(
+                                s.name.clone(),
+                                series,
+                                format!(
+                                    "hopping series `{}` of `{}` references undeclared dispersion `{dispersion}`",
+                                    s.name, s.source
+                                ),
+                                "free-fermion hopping series must match a declared HIR dispersion",
+                            ))
+                        } else if canon != expected_1d && canon != expected_2d {
+                            Some(contract_violation(
+                                s.name.clone(),
+                                series,
+                                format!(
+                                    "hopping series `{}` of `{}` does not match declared dispersion `{dispersion}` at delta {delta}",
+                                    s.name, s.source
+                                ),
+                                "free-fermion hopping series names must bind to their declared (dispersion, delta)",
+                            ))
+                        } else if !seen_hoppings.insert((
+                            s.source.clone(),
+                            dispersion.clone(),
+                            *delta,
+                        )) {
+                            Some(contract_violation(
+                                s.name.clone(),
+                                series,
+                                format!(
+                                    "duplicate hopping series for `{dispersion}` at delta {delta} of `{}`",
+                                    s.source
+                                ),
+                                "each (dispersion, delta) hopping amplitude must appear at most once",
+                            ))
+                        } else {
+                            Some(FreeFermionItem::Claim {
+                                claim: Claim::FreeFermionHopping {
+                                    observable: s.name.clone(),
+                                    delta: *delta,
+                                    series,
+                                },
+                                shift_mismatch: None,
+                            })
+                        }
+                    }
                     SeriesKind::Hopping { .. }
                     | SeriesKind::StaticStructureFactor { .. }
                     | SeriesKind::Combination { .. }
@@ -115,7 +386,7 @@ impl Pass for FreeFermionOraclePass {
                     | SeriesKind::Weight { .. }
                     | SeriesKind::WeightPoint { .. } => None,
                 }?;
-                Some((position, claim))
+                Some((Some(position), item))
             })
             .collect();
         if claims.is_empty()
@@ -128,12 +399,15 @@ impl Pass for FreeFermionOraclePass {
                 "the free-fermion comparison of {} requires an explicit zero point for the auxiliary couplings",
                 p.target
             );
-            cx.artifacts.push_verdict((
-                Self::NAME.into(),
-                Verdict::Inconclusive {
-                    cause: weyl_oracle::InconclusiveCause::MissingInput,
-                    reason: reason.clone(),
-                },
+            let v = Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::MissingInput,
+                reason: reason.clone(),
+            };
+            cx.artifacts.push_verdict((Self::NAME.into(), v.clone()));
+            cx.artifacts.push_verification(v.to_record(
+                p.target.clone(),
+                weyl_oracle::VerifierKind::FreeFermion,
+                Self::NAME,
             ));
             node.state = NodeState::Done;
             return PassOutcome::NeedsMore { hint: reason };
@@ -148,28 +422,99 @@ impl Pass for FreeFermionOraclePass {
                 ),
             ));
         }
+        let target_sources: BTreeSet<&str> = if !p.target.is_empty() {
+            BTreeSet::from([p.target.as_str()])
+        } else {
+            sources_seen.iter().map(String::as_str).collect()
+        };
+        for d in &declared_densities {
+            if target_sources.contains(d.operator.as_str())
+                && !seen_densities.contains(&(d.operator.to_string(), d.name.to_string()))
+            {
+                claims.push((
+                    None,
+                    contract_violation(
+                        d.name.to_string(),
+                        TirKernel::SeriesTable {
+                            var: "x".to_string(),
+                            coeffs: Vec::new(),
+                            err: Err::exact(),
+                        },
+                        format!(
+                            "declared vacuum density `{}` of `{}` is missing from submitted free-fermion series",
+                            d.name, d.operator
+                        ),
+                        "all declared free-fermion densities for the target expansion must be submitted",
+                    ),
+                ));
+            }
+        }
 
         let oracle = FreeFermionOracle;
         let mut coverage = Vec::new();
         let mut compared = Vec::new();
         let mut verdict = Verdict::Pass;
-        for &(position, ref claim) in &claims {
-            let (name, series) = match claim {
-                Claim::FreeFermionGroundEnergy {
-                    observable, series, ..
+        for &(position, ref item) in &claims {
+            let (name, series, checked) = match item {
+                FreeFermionItem::Claim {
+                    claim,
+                    shift_mismatch,
+                } => {
+                    let (name, series) = match claim {
+                        Claim::FreeFermionGroundEnergy {
+                            observable, series, ..
+                        }
+                        | Claim::FreeFermionHopping {
+                            observable, series, ..
+                        } => (observable.clone(), series),
+                        Claim::ExactDiagonalization(_) => unreachable!("built above"),
+                    };
+                    let remaining_ms = cx.deadline.map_or(cx.budget.wall_ms(), |end| {
+                        end.saturating_duration_since(Instant::now()).as_millis() as u64
+                    });
+                    let oracle_budget = Budget {
+                        max_wall_ms: remaining_ms,
+                        max_mem_bytes: u64::from(cx.budget.max_mem_gb) << 30,
+                        ..Budget::default()
+                    };
+                    let mut checked = oracle.check(claim, &oracle_budget);
+                    if checked.is_pass()
+                        && let Some((got_shift, exp_shift)) = shift_mismatch
+                    {
+                        checked = Verdict::Fail(weyl_oracle::OracleDiag {
+                            kind: weyl_oracle::FailureKind::ContractViolated,
+                            oracle: oracle.name().to_string(),
+                            observable: name.clone(),
+                            message: format!(
+                                "solver-reported reference_shift ({got_shift}) disagrees with HIR-derived reference_shift ({exp_shift})"
+                            ),
+                            residual_slope: None,
+                            expected_slope: None,
+                            first_bad_order: Some(0),
+                            precision: Precision::F64,
+                            hints: vec![
+                                "free-fermion reference shifts are computed independently from the source HIR"
+                                    .to_string(),
+                            ],
+                            counterexample: None,
+                        });
+                    }
+                    (name, series, checked)
                 }
-                | Claim::FreeFermionHopping {
-                    observable, series, ..
-                } => (observable.clone(), series),
-                Claim::ExactDiagonalization(_) => unreachable!("built above"),
+                FreeFermionItem::ContractViolation {
+                    observable,
+                    series,
+                    diag,
+                } => (observable.clone(), series, Verdict::Fail(diag.clone())),
             };
             let TirKernel::SeriesTable { coeffs, .. } = series else {
                 unreachable!()
             };
-            let checked = oracle.check(claim, &Budget::default());
             let reached = coeffs.len().saturating_sub(1) as u32;
-            if checked.is_pass() {
-                let row = &mut cx.artifacts.series[position];
+            if checked.is_pass()
+                && let Some(pos) = position
+            {
+                let row = &mut cx.artifacts.series[pos];
                 let through = row
                     .coefficient_coverage
                     .first()
@@ -212,10 +557,20 @@ impl Pass for FreeFermionOraclePass {
         }
         cx.artifacts
             .push_verdict((oracle.name().to_string(), verdict.clone()));
-        if let Some(obj) = node.params.as_object_mut() {
-            obj.insert("compared".to_string(), serde_json::json!(compared));
-            obj.insert("comparisons".into(), serde_json::json!(coverage));
-        }
+        let subject = match &verdict {
+            Verdict::Fail(d) => d.observable.clone(),
+            _ if !compared.is_empty() => compared.join(", "),
+            _ => p.target.clone(),
+        };
+        let mut vrec = verdict.to_record(
+            subject,
+            weyl_oracle::VerifierKind::FreeFermion,
+            oracle.name(),
+        );
+        vrec.coverage = Some(
+            "exact rational comparison against 1D TFIM free-fermion series".to_string(),
+        );
+        cx.artifacts.push_verification(vrec);
 
         let wall_ms = t0.elapsed().as_millis() as u64;
         match verdict {
@@ -227,6 +582,7 @@ impl Pass for FreeFermionOraclePass {
                     expansion_scope: None,
                     obligations: vec![],
                     remarks: vec![],
+                    verifications: vec![],
                     schema: TELEMETRY_SCHEMA.to_string(),
                     run_id: cx.run_id.clone(),
                     node: Self::NAME.to_string(),
@@ -263,6 +619,47 @@ impl Pass for FreeFermionOraclePass {
             }
             Verdict::Fail(diag) => {
                 node.state = NodeState::Failed;
+                let rec = TelemetryRecord {
+                    graph_node: None,
+                    inferred_order: None,
+                    expansion_scope: None,
+                    obligations: vec![],
+                    remarks: vec![],
+                    verifications: vec![],
+                    schema: TELEMETRY_SCHEMA.to_string(),
+                    run_id: cx.run_id.clone(),
+                    node: Self::NAME.to_string(),
+                    status: "oracle_failed".to_string(),
+                    ir: IrStats {
+                        layer: "TIR".to_string(),
+                        ..Default::default()
+                    },
+                    timing_ms: TimingStats {
+                        wall_ms,
+                        normalize_ms: 0,
+                    },
+                    err: weyl_mcp::err_value(&node.out_err),
+                    oracle: Some(OracleTelemetry {
+                        kind: "free_fermion".to_string(),
+                        verdict: "oracle_failed".to_string(),
+                        observable: diag.observable.clone(),
+                        residual_slope: diag.residual_slope,
+                        expected_slope: diag.expected_slope,
+                        first_bad_order: diag.first_bad_order,
+                        sectors: None,
+                        precision: Some("exact rational".to_string()),
+                        size_l: None,
+                        comparisons: Some(serde_json::json!(coverage)),
+                        unreduced_control: None,
+                        ed_work: None,
+                        counterexample: diag
+                            .counterexample
+                            .as_ref()
+                            .and_then(|c| serde_json::to_value(c).ok()),
+                    }),
+                    hints: diag.hints.clone(),
+                };
+                cx.telemetry.push(rec);
                 PassOutcome::Failed(diag.to_compiler_diagnostic())
             }
             Verdict::Inconclusive { reason, .. } => {
@@ -515,7 +912,24 @@ impl Pass for EdOraclePass {
         use weyl_oracle::protocol::{EdObservable, EdQuantity, RayStatus, default_t_values};
 
         let t0 = Instant::now();
-        let lattice = &cx.hir.lattice;
+        let Some(lattice) = cx.original_sir().geometry.lattice.clone() else {
+            let reason = format!(
+                "SIR model for `{}` is missing lowered lattice geometry (`geometry.lattice`)",
+                p.target
+            );
+            let v = Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::MissingInput,
+                reason: reason.clone(),
+            };
+            cx.artifacts.push_verdict((Self::NAME.into(), v.clone()));
+            cx.artifacts.push_verification(v.to_record(
+                p.target.clone(),
+                weyl_oracle::VerifierKind::ExactDiagonalization,
+                Self::NAME,
+            ));
+            node.state = NodeState::Done;
+            return PassOutcome::NeedsMore { hint: reason };
+        };
         let size_l = p.size_l;
         let height_w = p.height_w;
         let precision = match p.precision.as_deref() {
@@ -549,7 +963,7 @@ impl Pass for EdOraclePass {
             };
             groups.entry((s.source.clone(), fixed)).or_default().push(s);
         }
-        let densities = weyl_hir::query::vacuum_densities(&cx.hir);
+        let densities = weyl_hir::query::vacuum_densities(cx.hir());
 
         let budget_ms =
             p.max_wall_ms
@@ -617,6 +1031,9 @@ impl Pass for EdOraclePass {
         let mut control_hits = 0;
         let mut control_runs = 0;
         let mut controls: Vec<serde_json::Value> = Vec::new();
+        let mut control_records: Vec<weyl_types::verdict::VerificationRecord> = Vec::new();
+        let mut tir_kernels: Vec<TirKernel> = Vec::new();
+        let mut matvec_hints: Vec<String> = Vec::new();
         let mut sectors = serde_json::Value::Null;
         let mut observables_done: Vec<String> = Vec::new();
         let mut worst: Option<(f64, f64, Option<u32>)> = None;
@@ -788,20 +1205,20 @@ impl Pass for EdOraclePass {
                         }
                     }
                     let tick = Instant::now();
-                    let sir = weyl_hir::lower_sir_for_expand(&cx.hir, source);
+                    let sir = weyl_hir::lower_sir_for_expand(cx.hir(), source);
                     let result = if let Some(entry) = cx.ed_controls.iter().find(|entry| {
                         entry.report.size_l == control_l
                             && entry.report.height_w == height_w
                             && entry.at == at
                             && entry.sir == sir
-                            && entry.lattice == *lattice
+                            && entry.lattice == lattice
                     }) {
                         control_hits += 1;
                         Ok(entry.report.clone())
                     } else {
                         control_runs += 1;
                         crate::control::unreduced_control_for_expand(
-                            &cx.hir,
+                            cx.hir(),
                             Some(source.as_str()),
                             control_l,
                             height_w,
@@ -823,35 +1240,139 @@ impl Pass for EdOraclePass {
                     match result {
                         Ok(report) => {
                             let agrees = report.max_difference < crate::control::CONTROL_TOLERANCE;
+                            let max_diff = report.max_difference;
                             controls.push(serde_json::json!({ "at": fixed, "agrees": agrees, "report": report }));
                             if !agrees {
+                                let reason = format!(
+                                    "the oracle's stabilizer reduction disagrees with the unreduced Hamiltonian on L = {control_l}, W = {height_w} by {max_diff:.2e}; no comparison of the series is made with it"
+                                );
+                                control_records.push(
+                                    Verdict::Inconclusive {
+                                        cause: weyl_oracle::InconclusiveCause::MissingInput,
+                                        reason: reason.clone(),
+                                    }
+                                    .to_record(
+                                        format!("{source} (L={control_l}, W={height_w})"),
+                                        weyl_oracle::VerifierKind::UnreducedControl,
+                                        "oracle.ed.unreduced_control",
+                                    ),
+                                );
                                 verdict = Verdict::Inconclusive {
                                     cause: weyl_oracle::InconclusiveCause::MissingInput,
-                                    reason: format!(
-                                        "the oracle's stabilizer reduction disagrees with the unreduced Hamiltonian on L = {control_l}, W = {height_w} by {:.2e}; no comparison of the series is made with it",
-                                        report.max_difference
-                                    ),
+                                    reason,
                                 };
                                 break;
                             }
+                            control_records.push(Verdict::Pass.to_record(
+                                format!("{source} (L={control_l}, W={height_w})"),
+                                weyl_oracle::VerifierKind::UnreducedControl,
+                                "oracle.ed.unreduced_control",
+                            ));
                         }
                         Err(e) => {
+                            let reason = format!(
+                                "the unreduced control on L = {control_l}, W = {height_w} could not run: {e}"
+                            );
+                            control_records.push(
+                                Verdict::Inconclusive {
+                                    cause: weyl_oracle::InconclusiveCause::MissingInput,
+                                    reason: reason.clone(),
+                                }
+                                .to_record(
+                                    format!("{source} (L={control_l}, W={height_w})"),
+                                    weyl_oracle::VerifierKind::UnreducedControl,
+                                    "oracle.ed.unreduced_control",
+                                ),
+                            );
                             verdict = Verdict::Inconclusive {
                                 cause: weyl_oracle::InconclusiveCause::MissingInput,
-                                reason: format!(
-                                    "the unreduced control on L = {control_l}, W = {height_w} could not run: {e}"
-                                ),
+                                reason,
                             };
                             break;
                         }
+                    }
+                }
+                // Publish a matrix-free TIR kernel for small microscopic lattices so
+                // `dump-ir --emit tir-json` and `weyl-ffi` can consume the exact lattice
+                // Hamiltonian directly.
+                let matvec_l = if control_l > 0 { control_l } else { size_l };
+                let matvec_max_qubits = if control_l > 0 { 18 } else { 16 };
+                let mut matvec_at: BTreeMap<SmolStr, Rational> = fixed
+                    .iter()
+                    .map(|(n, v)| (SmolStr::new(n), Rational::from_i64(*v)))
+                    .collect();
+                for v in &vars {
+                    matvec_at.insert(v.clone(), Rational::new_i64(1, 8).expect("nonzero"));
+                }
+                for (extent, value) in [
+                    (&lattice.circumference, matvec_l),
+                    (&lattice.height, height_w),
+                ] {
+                    if let Some(Extent::Symbol(s)) = extent {
+                        matvec_at.insert(s.clone(), Rational::from_i64(i64::from(value)));
+                    }
+                }
+                let matvec_sir = weyl_hir::lower_sir_for_expand(cx.hir(), source);
+                let matvec_role = if control_l > 0 {
+                    "unreduced_control"
+                } else {
+                    "ed_cylinder"
+                };
+                match weyl_oracle::micro::MicroModel::place(
+                    &matvec_sir,
+                    &lattice,
+                    matvec_l as i32,
+                    height_w as i32,
+                ) {
+                    Ok(m) if m.n_qubits <= matvec_max_qubits => {
+                        match EdOracle::build_microscopic_matvec(
+                            &matvec_sir,
+                            &lattice,
+                            matvec_l,
+                            height_w,
+                            &matvec_at,
+                            Precision::F64,
+                        ) {
+                            Ok(mut kernel) => {
+                                if let TirKernel::MatVec { basis, .. } = &mut kernel {
+                                    let params: Vec<String> = matvec_at
+                                        .iter()
+                                        .map(|(k, v)| format!("{k}={v}"))
+                                        .collect();
+                                    basis.label = format!(
+                                        "{} ({matvec_l}x{height_w}; role: {matvec_role}; at: {}; {})",
+                                        matvec_sir.name,
+                                        params.join(", "),
+                                        basis.label
+                                    );
+                                }
+                                tir_kernels.push(kernel);
+                            }
+                            Err(err) => {
+                                matvec_hints.push(format!(
+                                    "skipped microscopic MatVec kernel ({matvec_l}x{height_w}, {matvec_role}): {err}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(m) => {
+                        matvec_hints.push(format!(
+                            "skipped microscopic MatVec kernel ({matvec_l}x{height_w}, {matvec_role}): {} qubits exceeds limit {matvec_max_qubits}",
+                            m.n_qubits
+                        ));
+                    }
+                    Err(err) => {
+                        matvec_hints.push(format!(
+                            "skipped microscopic MatVec kernel ({matvec_l}x{height_w}, {matvec_role}): {err}"
+                        ));
                     }
                 }
                 let spent = t0.elapsed().as_millis() as u64;
                 // Each group gets an equal share of what is left.
                 let share = budget_ms.saturating_sub(spent) / (n_groups - index as u64);
                 let claim = Claim::ExactDiagonalization(Box::new(EdClaim {
-                    sir: weyl_hir::lower_sir_for_expand(&cx.hir, source),
-                    lattice: cx.hir.lattice.clone(),
+                    sir: weyl_hir::lower_sir_for_expand(cx.hir(), source),
+                    lattice: lattice.clone(),
                     size_l,
                     height_w,
                     vars,
@@ -935,11 +1456,23 @@ impl Pass for EdOraclePass {
         }
         cx.artifacts
             .push_verdict((oracle.name().to_string(), verdict.clone()));
-        if let Some(obj) = node.params.as_object_mut() {
-            obj.insert("compared".to_string(), serde_json::json!(observables_done));
-            obj.insert("comparisons".to_string(), serde_json::json!(comparisons));
-            obj.insert("unreduced_control".to_string(), serde_json::json!(controls));
-        }
+        cx.artifacts.extend_verifications(control_records);
+        cx.artifacts.extend_tir_kernels(tir_kernels);
+        let subject = match &verdict {
+            Verdict::Fail(d) => d.observable.clone(),
+            _ => p.target.clone(),
+        };
+        let mut vrec = verdict.to_record(
+            subject,
+            weyl_oracle::VerifierKind::ExactDiagonalization,
+            oracle.name(),
+        );
+        vrec.coverage = Some(format!(
+            "finite-size ED rays (L={:?}, W={:?}, precision={precision_name})",
+            size_l, height_w
+        ));
+        cx.artifacts.push_verification(vrec);
+
 
         let status = match &verdict {
             Verdict::Pass => "pass",
@@ -956,6 +1489,7 @@ impl Pass for EdOraclePass {
             expansion_scope: None,
             obligations: vec![],
             remarks: vec![],
+            verifications: vec![],
             schema: TELEMETRY_SCHEMA.to_string(),
             run_id: cx.run_id.clone(),
             node: Self::NAME.to_string(),
@@ -993,13 +1527,17 @@ impl Pass for EdOraclePass {
                     _ => None,
                 },
             }),
-            hints: match &verdict {
-                Verdict::Inconclusive { reason,.. } => vec![reason.clone()],
-                Verdict::Fail(d) => d.hints.clone(),
-                Verdict::Pass => vec![
-                    "finite-size residuals agree on the sampled rays; this checks directional series only"
-                        .to_string(),
-                ],
+            hints: {
+                let mut hints = match &verdict {
+                    Verdict::Inconclusive { reason, .. } => vec![reason.clone()],
+                    Verdict::Fail(d) => d.hints.clone(),
+                    Verdict::Pass => vec![
+                        "finite-size residuals agree on the sampled rays; this checks directional series only"
+                            .to_string(),
+                    ],
+                };
+                hints.extend(matvec_hints);
+                hints
             },
         };
         match verdict {
@@ -1039,5 +1577,280 @@ impl Pass for EdOraclePass {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn free_fermion_series(shift: Rational, coeff0_delta: Rational) -> NamedSeries {
+        let mut coeffs: Vec<Rational> = (0..=4)
+            .map(FreeFermionOracle::exact_e0_coeff)
+            .collect();
+        coeffs[0] = coeffs[0].clone() + coeff0_delta;
+        NamedSeries {
+            coefficient_coverage: Vec::new(),
+            name: "e₀".to_string(),
+            source: "H_eff".to_string(),
+            fixed: BTreeMap::new(),
+            kind: SeriesKind::VacuumDensity {
+                density: Some("e₀".to_string()),
+                reference_shift: shift,
+            },
+            kernel: TirKernel::SeriesTable {
+                var: "x".to_string(),
+                coeffs,
+                err: Err::perturbative(Trunc::box_trunc(&[("x", 5)])),
+            },
+            slice: None,
+        }
+    }
+
+    #[test]
+    fn free_fermion_oracle_rejects_correlated_coeff0_and_reference_shift_mutation() {
+        let src = include_str!("../../../../examples/toric_boundary.weyl");
+        let checked = crate::CompileSession::from_source("toric.weyl", src).check();
+        assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+        let (sir, graph) = weyl_hir::lower_to_sir(&checked.hir);
+        let base_node = graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.pass == FreeFermionOraclePass::NAME)
+            .expect("free-fermion oracle node")
+            .1
+            .clone();
+        let params = OracleParams {
+            target: "H_eff".to_string(),
+            reference: "free fermions".to_string(),
+            order: Some(4),
+        };
+
+        // 1. Unmutated series with HIR-consistent shift (0) passes.
+        let mut cx_ok = PassCx::new(checked.hir.clone(), sir.clone(), SessionBudget::default());
+        cx_ok
+            .artifacts
+            .push_series(free_fermion_series(Rational::zero(), Rational::zero()));
+        let mut node_ok = base_node.clone();
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_ok, &mut cx_ok, &params),
+            PassOutcome::Done { .. }
+        ));
+        assert!(cx_ok.verdicts.iter().all(|(_, v)| v.is_pass()));
+
+        // 2. Correlated mutation: coeff[0] += 1 AND reference_shift += 1 MUST be rejected!
+        let mut cx_corr = PassCx::new(checked.hir.clone(), sir.clone(), SessionBudget::default());
+        cx_corr
+            .artifacts
+            .push_series(free_fermion_series(Rational::one(), Rational::one()));
+        let mut node_corr = base_node.clone();
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_corr, &mut cx_corr, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(
+            cx_corr
+                .verdicts
+                .iter()
+                .any(|(_, v)| matches!(v, Verdict::Fail(d) if d.first_bad_order == Some(0))),
+            "{:?}",
+            cx_corr.verdicts
+        );
+        assert!(
+            cx_corr
+                .verifications
+                .iter()
+                .any(|r| r.verifier == weyl_oracle::VerifierKind::FreeFermion && r.outcome.is_fail())
+        );
+
+        // 3. Tampering with reference_shift alone (while leaving coeff[0] unchanged) is also rejected.
+        let mut cx_shift = PassCx::new(checked.hir, sir, SessionBudget::default());
+        cx_shift
+            .artifacts
+            .push_series(free_fermion_series(Rational::one(), Rational::zero()));
+        let mut node_shift = base_node;
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_shift, &mut cx_shift, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(cx_shift.verdicts.iter().any(|(_, v)| matches!(
+            v,
+            Verdict::Fail(d) if d.kind == weyl_oracle::FailureKind::ContractViolated
+        )));
+    }
+
+    #[test]
+    fn free_fermion_oracle_rejects_density_substitution_omission_and_duplicate_hopping() {
+        let base = include_str!("../../../../examples/toric_boundary.weyl");
+        let src = format!(
+            "{base}\ndefine E_alt ≔ −J (2W + 1) L − 2 L\ndefine e₁ ≔ (⟨vac| H_eff |vac⟩ − E_alt) / L\n"
+        );
+        let checked = crate::CompileSession::from_source("toric_two_densities.weyl", src).check();
+        assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+        let (sir, graph) = weyl_hir::lower_to_sir(&checked.hir);
+        let base_node = graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.pass == FreeFermionOraclePass::NAME)
+            .expect("free-fermion oracle node")
+            .1
+            .clone();
+        let params = OracleParams {
+            target: "H_eff".to_string(),
+            reference: "free fermions".to_string(),
+            order: Some(4),
+        };
+        let make_density = |name: &str, density: &str, shift: Rational| -> NamedSeries {
+            let mut coeffs: Vec<Rational> =
+                (0..=4).map(FreeFermionOracle::exact_e0_coeff).collect();
+            coeffs[0] = coeffs[0].clone() + shift.clone();
+            NamedSeries {
+                coefficient_coverage: Vec::new(),
+                name: name.to_string(),
+                source: "H_eff".to_string(),
+                fixed: BTreeMap::new(),
+                kind: SeriesKind::VacuumDensity {
+                    density: Some(density.to_string()),
+                    reference_shift: shift,
+                },
+                kernel: TirKernel::SeriesTable {
+                    var: "x".to_string(),
+                    coeffs,
+                    err: Err::perturbative(Trunc::box_trunc(&[("x", 5)])),
+                },
+                slice: None,
+            }
+        };
+        let make_hopping = |name: &str, dispersion: &str, delta: i32| -> NamedSeries {
+            let coeffs: Vec<Rational> = (0..=4)
+                .map(|k| FreeFermionOracle::exact_hopping_coeff(delta, k))
+                .collect();
+            NamedSeries {
+                coefficient_coverage: Vec::new(),
+                name: name.to_string(),
+                source: "H_eff".to_string(),
+                fixed: BTreeMap::new(),
+                kind: SeriesKind::Hopping {
+                    dispersion: dispersion.to_string(),
+                    delta,
+                    row: 0,
+                    imaginary: false,
+                },
+                kernel: TirKernel::SeriesTable {
+                    var: "x".to_string(),
+                    coeffs,
+                    err: Err::perturbative(Trunc::box_trunc(&[("x", 5)])),
+                },
+                slice: None,
+            }
+        };
+        let shift_e0 = Rational::zero();
+        let shift_e1 = Rational::from_i64(2);
+
+        // 1. Honest pair (e₀, e₁) passes.
+        let mut cx_ok = PassCx::new(checked.hir.clone(), sir.clone(), SessionBudget::default());
+        cx_ok
+            .artifacts
+            .push_series(make_density("e₀", "e₀", shift_e0.clone()));
+        cx_ok
+            .artifacts
+            .push_series(make_density("e₁", "e₁", shift_e1.clone()));
+        let mut node_ok = base_node.clone();
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_ok, &mut cx_ok, &params),
+            PassOutcome::Done { .. }
+        ));
+        assert!(cx_ok.verdicts.iter().all(|(_, v)| v.is_pass()));
+
+        // 2. Substitution attack: density A (`e₀`) masquerades as density B (`e₁`)
+        //    with `density = Some("e₁")`, `reference_shift = shift(e₁)`, and `coeffs[0] = coeff(e₁)`.
+        let mut cx_sub = PassCx::new(checked.hir.clone(), sir.clone(), SessionBudget::default());
+        cx_sub
+            .artifacts
+            .push_series(make_density("e₀", "e₁", shift_e1.clone()));
+        cx_sub
+            .artifacts
+            .push_series(make_density("e₁", "e₁", shift_e1.clone()));
+        let mut node_sub = base_node.clone();
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_sub, &mut cx_sub, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(
+            cx_sub.verdicts.iter().any(|(_, v)| matches!(
+                v,
+                Verdict::Fail(d) if d.kind == weyl_oracle::FailureKind::ContractViolated
+            )),
+            "{:?}",
+            cx_sub.verdicts
+        );
+
+        // 3. Silent omission of declared density `e₁` is rejected.
+        let mut cx_omit = PassCx::new(checked.hir.clone(), sir.clone(), SessionBudget::default());
+        cx_omit
+            .artifacts
+            .push_series(make_density("e₀", "e₀", shift_e0.clone()));
+        let mut node_omit = base_node.clone();
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_omit, &mut cx_omit, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(
+            cx_omit.verdicts.iter().any(|(_, v)| matches!(
+                v,
+                Verdict::Fail(d) if d.kind == weyl_oracle::FailureKind::ContractViolated
+            )),
+            "{:?}",
+            cx_omit.verdicts
+        );
+
+        // 4. Duplicate hopping `(ω, delta = 1)` is rejected.
+        let mut cx_dup = PassCx::new(checked.hir.clone(), sir.clone(), SessionBudget::default());
+        cx_dup
+            .artifacts
+            .push_series(make_density("e₀", "e₀", shift_e0.clone()));
+        cx_dup
+            .artifacts
+            .push_series(make_density("e₁", "e₁", shift_e1.clone()));
+        cx_dup.artifacts.push_series(make_hopping("ω.t[1]", "ω", 1));
+        cx_dup.artifacts.push_series(make_hopping("ω.t[1]", "ω", 1));
+        let mut node_dup = base_node.clone();
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_dup, &mut cx_dup, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(
+            cx_dup.verdicts.iter().any(|(_, v)| matches!(
+                v,
+                Verdict::Fail(d) if d.kind == weyl_oracle::FailureKind::ContractViolated
+            )),
+            "{:?}",
+            cx_dup.verdicts
+        );
+
+        // 5. Undeclared hopping dispersion is rejected.
+        let mut cx_undec = PassCx::new(checked.hir, sir, SessionBudget::default());
+        cx_undec
+            .artifacts
+            .push_series(make_density("e₀", "e₀", shift_e0));
+        cx_undec
+            .artifacts
+            .push_series(make_density("e₁", "e₁", shift_e1));
+        cx_undec
+            .artifacts
+            .push_series(make_hopping("bogus.t[1]", "bogus", 1));
+        let mut node_undec = base_node;
+        assert!(matches!(
+            FreeFermionOraclePass.run(&mut node_undec, &mut cx_undec, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(
+            cx_undec.verdicts.iter().any(|(_, v)| matches!(
+                v,
+                Verdict::Fail(d) if d.kind == weyl_oracle::FailureKind::ContractViolated
+            )),
+            "{:?}",
+            cx_undec.verdicts
+        );
     }
 }

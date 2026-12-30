@@ -210,6 +210,7 @@ mod mps {
                 n_qubits: 3,
                 label: "even".to_string(),
                 states: vec![0, 3, 5, 6],
+                kind: weyl_tir::BasisKind::Qubit,
             },
             terms: vec![term(1, 1, &[(0, PauliAxis::Z)])],
             precision: Precision::F64,

@@ -20,7 +20,11 @@ pub(in crate::modular) trait Emit: Presentation {
     const DUALITY: &'static str;
     const STABILIZER: &'static str;
     const OBSTRUCTION: &'static str;
-    fn realize(source: &mut String, d: &TwistedCharacters, symmetry_only: bool) -> super::Bulk;
+    fn realize(
+        source: &mut String,
+        d: &TwistedCharacters,
+        symmetry_only: bool,
+    ) -> super::RealizationForm;
     fn phase(category: &ModularCategory, i: usize, j: usize) -> Result<String, String>;
     fn gauge(
         source: &mut String,
@@ -38,7 +42,11 @@ impl Emit for Monomial {
     const DUALITY: &'static str = "import WeylLib.TwistedDoubleDualityCertificate\n";
     const STABILIZER: &'static str = "import WeylLib.TwistedDoubleStabilizerCheck\n";
     const OBSTRUCTION: &'static str = "import WeylLib.TwistedMonomialObstruction\n";
-    fn realize(source: &mut String, d: &TwistedCharacters, symmetry_only: bool) -> super::Bulk {
+    fn realize(
+        source: &mut String,
+        d: &TwistedCharacters,
+        symmetry_only: bool,
+    ) -> super::RealizationForm {
         let n = d.n;
         monomial::check_rows(source, d.n_anyons(), n, !symmetry_only);
         super::valid(
@@ -48,9 +56,9 @@ impl Emit for Monomial {
         );
         if symmetry_only {
             source.insert_str(0, "import WeylLib.TwistedMonomialSpectrum\n");
-            super::Bulk::Intrinsic(n)
+            super::RealizationForm::MonomialIntrinsic(n)
         } else {
-            super::Bulk::Full
+            super::RealizationForm::FullFusion
         }
     }
     fn phase(_: &ModularCategory, i: usize, j: usize) -> Result<String, String> {
@@ -121,9 +129,14 @@ impl Emit for Matrix {
     const EXTRA: &'static str = " relation pos";
     const GAUGE: &'static str = "import WeylLib.TwistedMatrixLift\n";
     const DUALITY: &'static str = "import WeylLib.TwistedMatrixDuality\n";
-    const STABILIZER: &'static str = Self::GAUGE;
+    // Matrix gauge-lift and stabilizer-exclusion theorems both live in TwistedMatrixLift.
+    const STABILIZER: &'static str = "import WeylLib.TwistedMatrixLift\n";
     const OBSTRUCTION: &'static str = "import WeylLib.TwistedMatrixObstruction\n";
-    fn realize(source: &mut String, d: &TwistedCharacters, symmetry_only: bool) -> super::Bulk {
+    fn realize(
+        source: &mut String,
+        d: &TwistedCharacters,
+        symmetry_only: bool,
+    ) -> super::RealizationForm {
         let (size, n, rank) = (d.group.order, d.n, d.n_anyons());
         source.insert_str(0, "import WeylLib.TwistedMatrix\n");
         matrix::check_rows(source, rank, size, n, !symmetry_only);
@@ -141,9 +154,9 @@ abbrev X : I → TwistedDouble w := valid.X primitive relation pos
         .unwrap();
         if symmetry_only {
             source.insert_str(0, Self::GAUGE);
-            super::Bulk::Spectrum
+            super::RealizationForm::MatrixSpectrum
         } else {
-            super::Bulk::Full
+            super::RealizationForm::FullFusion
         }
     }
     fn phase(category: &ModularCategory, i: usize, j: usize) -> Result<String, String> {

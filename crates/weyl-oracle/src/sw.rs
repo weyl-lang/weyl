@@ -45,7 +45,7 @@ mod manifold;
 mod probes;
 
 pub use bound::{SwTruncationBound, certified_remainder_bound, verify_canonical_sw_on_ground};
-pub use footprint::{FootprintReport, check_sw_footprint};
+pub use footprint::{FootprintReport, check_sw_footprint, check_sw_footprint_with_budget};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SpectralError {
@@ -60,7 +60,7 @@ pub struct SpectralError {
     pub solver_residual: f64,
     pub observed_order: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub certified_bound: Option<SwTruncationBound>,
+    pub remainder_estimate: Option<SwTruncationBound>,
 }
 
 /// Direct finite-cluster diagonalization, independent of the SW algebra and spin extraction.
@@ -232,7 +232,7 @@ pub fn diagonalize_sw(
             }
         }
     }
-    let certified_bound = if model.higher.is_empty() {
+    let remainder_estimate = if model.higher.is_empty() {
         let h0_diag: Vec<Rational> = (0..states.len())
             .map(|i| exact_h0_q[i][i].clone())
             .collect();
@@ -284,7 +284,7 @@ pub fn diagonalize_sw(
         max_error,
         solver_residual: exact_residual + approx_residual,
         observed_order: None,
-        certified_bound,
+        remainder_estimate,
     })
 }
 
@@ -994,6 +994,7 @@ fn fail(
     counterexample: OracleCounterexample,
 ) -> Verdict {
     Verdict::Fail(OracleDiag {
+        kind: crate::FailureKind::DerivationRefuted,
         oracle: "sw_spectrum".to_string(),
         observable: observable.to_string(),
         message,
@@ -1138,7 +1139,25 @@ pub fn check_sw_spectrum(
     model: &FermiSwModel,
     effective: &EffectiveHamiltonian,
 ) -> (Verdict, SwSpectrumReport) {
+    check_sw_spectrum_with_budget(model, effective, None)
+}
+
+/// Check `effective` against the microscopic `model`, aborting with
+/// [`crate::InconclusiveCause::ResourceLimit`] if `deadline` is reached.
+pub fn check_sw_spectrum_with_budget(
+    model: &FermiSwModel,
+    effective: &EffectiveHamiltonian,
+    deadline: Option<std::time::Instant>,
+) -> (Verdict, SwSpectrumReport) {
     let mut report = SwSpectrumReport::default();
+    let budget_exceeded = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    let budget_verdict = || Verdict::Inconclusive {
+        cause: crate::InconclusiveCause::ResourceLimit,
+        reason: "session budget deadline exceeded".into(),
+    };
+    if budget_exceeded() {
+        return (budget_verdict(), report);
+    }
     let name = effective.name.as_str();
     if model.higher.iter().any(|(e, _)| {
         e.len() != model.perturbations.len() || e.iter().map(|&x| usize::from(x)).sum::<usize>() < 2
@@ -1311,6 +1330,9 @@ pub fn check_sw_spectrum(
         );
     }
     if local {
+        if budget_exceeded() {
+            return (budget_verdict(), report);
+        }
         let with_i: Vec<(u64, u64)> = primes
             .iter()
             .filter_map(|&p| Some((p, imaginary_unit(p)?)))
@@ -1354,6 +1376,9 @@ pub fn check_sw_spectrum(
 
     let mut incomplete = std::collections::BTreeSet::new();
     for &p in &primes {
+        if budget_exceeded() {
+            return (budget_verdict(), report);
+        }
         let Some(i_unit) = imaginary_unit(p) else {
             incomplete.insert("no imaginary unit for a selected prime");
             continue;
@@ -1363,6 +1388,9 @@ pub fn check_sw_spectrum(
             .enumerate()
             .filter(|(_, s)| s.len() <= MAX_BLOCK)
         {
+            if budget_exceeded() {
+                return (budget_verdict(), report);
+            }
             let n = states.len();
             let build = |terms: &[FermiTerm]| block_matrix(terms, states, &layout, p, i_unit);
             let h0 = match build(&model.h0) {
@@ -1461,6 +1489,9 @@ pub fn check_sw_spectrum(
             }
             let mut eff: Vec<(&Vec<u8>, Matrix)> = Vec::new();
             for (exponent, terms) in &effective.terms {
+                if budget_exceeded() {
+                    return (budget_verdict(), report);
+                }
                 let degree: u32 = exponent.iter().map(|k| u32::from(*k)).sum();
                 match build(terms).map(rotate) {
                     Ok(m) => {
@@ -1525,6 +1556,9 @@ pub fn check_sw_spectrum(
 
             // 2. Trace identities along each ray.
             for ray in &rays {
+                if budget_exceeded() {
+                    return (budget_verdict(), report);
+                }
                 let zero = vec![0u64; n * n];
                 let mut bare = vec![h0.clone()];
                 for (exponent, vj) in exponents.iter().zip(&v) {
@@ -1585,6 +1619,9 @@ pub fn check_sw_spectrum(
                 };
                 let (mut pb, mut pd) = (bare.clone(), dressed.clone());
                 for power in 1..=MAX_POWER {
+                    if budget_exceeded() {
+                        return (budget_verdict(), report);
+                    }
                     for (word, w) in &weights {
                         for (d, dressed_d) in pd.iter().enumerate() {
                             report.comparisons += 1;
@@ -1650,6 +1687,9 @@ pub fn check_sw_spectrum(
             },
             report,
         );
+    }
+    if budget_exceeded() {
+        return (budget_verdict(), report);
     }
     if let Err(verdict) = probes::check(&layout, effective, &var_perm, &rays, &primes, &mut report)
     {
@@ -2235,6 +2275,28 @@ mod tests {
         assert!(matches!(
             check_sw_footprint(&m, &eff(term(1, &[0, 3], &[3, 0]))).0,
             Verdict::Fail(_)
+        ));
+    }
+
+    #[test]
+    fn sw_spectrum_and_footprint_respect_expired_deadline() {
+        let hop = vec![term(1, &[0], &[1]), term(1, &[1], &[0])];
+        let m = model(2, hop.clone());
+        let h = effective(&m, hop);
+        let expired = Some(std::time::Instant::now());
+        assert!(matches!(
+            check_sw_spectrum_with_budget(&m, &h, expired).0,
+            Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::ResourceLimit,
+                ..
+            }
+        ));
+        assert!(matches!(
+            check_sw_footprint_with_budget(&m, &h, expired).0,
+            Verdict::Inconclusive {
+                cause: crate::InconclusiveCause::ResourceLimit,
+                ..
+            }
         ));
     }
 }

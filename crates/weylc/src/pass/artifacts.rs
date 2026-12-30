@@ -60,6 +60,9 @@ impl<'a, T> IntoIterator for &'a mut Table<T> {
 }
 
 impl<T> Table<T> {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
     pub fn clear(&mut self) {
         self.items.clear();
         self.owners.clear();
@@ -208,6 +211,9 @@ pub struct Artifacts {
     /// Stage B critical analyses at fixed `J` and small parameters, failed ones included.
     pub critical: Table<CriticalSlice>,
     pub verdicts: Table<(String, Verdict)>,
+    /// Unified typed verification records across all oracles and proof backends.
+    #[serde(skip_serializing_if = "Table::is_empty")]
+    pub verifications: Table<weyl_types::verdict::VerificationRecord>,
     /// Effective Hamiltonians of the program's Schrieffer–Wolff expansions.
     pub effective: Table<weyl_hir::sir::SwEffective>,
     /// Projected SW models including their embedding and parameter domain.
@@ -220,6 +226,24 @@ pub struct Artifacts {
     #[serde(skip)]
     pub sw_clusters:
         OwnedMap<SmolStr, Vec<(weyl_hir::FermiSwModel, weyl_hir::EffectiveHamiltonian)>>,
+    /// Linked-cluster plan metadata emitted by `sw.expand` (kept out of `PassNode::params`).
+    #[serde(skip)]
+    pub sw_cluster_plans: OwnedMap<SmolStr, serde_json::Value>,
+    /// One-particle metadata emitted by `sw.expand` (kept out of `PassNode::params`).
+    #[serde(skip)]
+    pub sw_one_particle: OwnedMap<SmolStr, serde_json::Value>,
+    /// Anti-Hermitian SW generators `S` emitted by `sw.expand` for Lean algebraic certification.
+    #[serde(skip)]
+    pub sw_generators: OwnedMap<SmolStr, weyl_hir::sir::SwTermSeries>,
+    /// Cluster-evaluation metadata emitted by `cluster.eval` (kept out of `PassNode::params`).
+    #[serde(skip)]
+    pub cluster_metadata: OwnedMap<SmolStr, serde_json::Value>,
+    /// Achieved expansion orders keyed by expansion name (kept out of `PassNode::params`).
+    #[serde(skip)]
+    pub reached_orders: OwnedMap<SmolStr, u32>,
+    /// Band-branch diagnostics emitted by `cluster.eval` (kept out of `PassNode::params`).
+    #[serde(skip)]
+    pub band_diagnostics: Table<String>,
     #[serde(skip_serializing_if = "OwnedMap::is_empty")]
     pub symbolic_observables: OwnedMap<String, weyl_hir::sir::Symbolic<weyl_canonical::SymRatFunc>>,
     pub observables: OwnedMap<String, Rational>,
@@ -255,10 +279,17 @@ impl Artifacts {
             estimates,
             critical,
             verdicts,
+            verifications,
             effective,
             spin_manifolds,
             spin_exchange,
             sw_clusters,
+            sw_cluster_plans,
+            sw_one_particle,
+            sw_generators,
+            cluster_metadata,
+            reached_orders,
+            band_diagnostics,
             symbolic_observables,
             spin_waves,
             mapping_errors,
@@ -277,10 +308,17 @@ impl Artifacts {
         estimates.invalidate(stale);
         critical.invalidate(stale);
         verdicts.invalidate(stale);
+        verifications.invalidate(stale);
         effective.invalidate(stale);
         spin_manifolds.invalidate(stale);
         spin_exchange.invalidate(stale);
         sw_clusters.invalidate(stale);
+        sw_cluster_plans.invalidate(stale);
+        sw_one_particle.invalidate(stale);
+        sw_generators.invalidate(stale);
+        cluster_metadata.invalidate(stale);
+        reached_orders.invalidate(stale);
+        band_diagnostics.invalidate(stale);
         symbolic_observables.invalidate(stale);
         spin_waves.invalidate(stale);
         mapping_errors.invalidate(stale);
@@ -301,10 +339,17 @@ impl Artifacts {
             estimates,
             critical,
             verdicts,
+            verifications,
             effective,
             spin_manifolds,
             spin_exchange,
             sw_clusters,
+            sw_cluster_plans,
+            sw_one_particle,
+            sw_generators,
+            cluster_metadata,
+            reached_orders,
+            band_diagnostics,
             symbolic_observables,
             spin_waves,
             mapping_errors,
@@ -323,10 +368,17 @@ impl Artifacts {
         estimates.clone_owned_from(&previous.estimates, expansion);
         critical.clone_owned_from(&previous.critical, expansion);
         verdicts.clone_owned_from(&previous.verdicts, expansion);
+        verifications.clone_owned_from(&previous.verifications, expansion);
         effective.clone_owned_from(&previous.effective, expansion);
         spin_manifolds.clone_owned_from(&previous.spin_manifolds, expansion);
         spin_exchange.clone_owned_from(&previous.spin_exchange, expansion);
         sw_clusters.clone_owned_from(&previous.sw_clusters, expansion);
+        sw_cluster_plans.clone_owned_from(&previous.sw_cluster_plans, expansion);
+        sw_one_particle.clone_owned_from(&previous.sw_one_particle, expansion);
+        sw_generators.clone_owned_from(&previous.sw_generators, expansion);
+        cluster_metadata.clone_owned_from(&previous.cluster_metadata, expansion);
+        reached_orders.clone_owned_from(&previous.reached_orders, expansion);
+        band_diagnostics.clone_owned_from(&previous.band_diagnostics, expansion);
         symbolic_observables.clone_owned_from(&previous.symbolic_observables, expansion);
         spin_waves.clone_owned_from(&previous.spin_waves, expansion);
         mapping_errors.clone_owned_from(&previous.mapping_errors, expansion);
@@ -346,6 +398,10 @@ impl Artifacts {
             |_, k| !matches!(k, TirKernel::OperatorSeries {operator,..} if operator.source == name),
         );
         self.sw_clusters.remove(name);
+        self.sw_cluster_plans.remove(name);
+        self.sw_one_particle.remove(name);
+        self.sw_generators.remove(name);
+        self.reached_orders.remove(name);
         self.spin_exchange.remove(name);
         self.spin_manifolds.retain(|_, m| m.source != name);
     }
@@ -422,6 +478,30 @@ impl Artifacts {
     ) {
         self.sw_clusters.insert_owned(self.active_owner, key, value);
     }
+    pub(crate) fn insert_sw_cluster_plan(&mut self, key: SmolStr, value: serde_json::Value) {
+        self.sw_cluster_plans
+            .insert_owned(self.active_owner, key, value);
+    }
+    pub(crate) fn insert_sw_one_particle(&mut self, key: SmolStr, value: serde_json::Value) {
+        self.sw_one_particle
+            .insert_owned(self.active_owner, key, value);
+    }
+    pub(crate) fn insert_sw_generator(&mut self, key: SmolStr, value: weyl_hir::sir::SwTermSeries) {
+        self.sw_generators
+            .insert_owned(self.active_owner, key, value);
+    }
+    pub(crate) fn insert_cluster_metadata(&mut self, key: SmolStr, value: serde_json::Value) {
+        self.cluster_metadata
+            .insert_owned(self.active_owner, key, value);
+    }
+    pub(crate) fn insert_reached_order(&mut self, key: SmolStr, value: u32) {
+        self.reached_orders
+            .insert_owned(self.active_owner, key, value);
+    }
+    pub(crate) fn extend_band_diagnostics(&mut self, values: impl IntoIterator<Item = String>) {
+        self.band_diagnostics
+            .extend_owned(self.active_owner, values);
+    }
     pub(crate) fn extend_symbolic_observables(
         &mut self,
         values: impl IntoIterator<Item = (String, weyl_hir::sir::Symbolic<weyl_canonical::SymRatFunc>)>,
@@ -440,6 +520,15 @@ impl Artifacts {
     }
     pub(crate) fn push_verdict(&mut self, value: (String, Verdict)) {
         self.verdicts.push_owned(self.active_owner, value);
+    }
+    pub fn push_verification(&mut self, value: weyl_types::verdict::VerificationRecord) {
+        self.verifications.push_owned(self.active_owner, value);
+    }
+    pub fn extend_verifications(
+        &mut self,
+        values: impl IntoIterator<Item = weyl_types::verdict::VerificationRecord>,
+    ) {
+        self.verifications.extend_owned(self.active_owner, values);
     }
 }
 
@@ -464,6 +553,11 @@ mod tests {
         for (id, key) in [(stale, "old"), (live, "live")] {
             outputs.set_owner(Some(id));
             outputs.push_verdict((key.into(), Verdict::Pass));
+            outputs.push_verification(Verdict::Pass.to_record(
+                key,
+                weyl_oracle::VerifierKind::FreeFermion,
+                "oracle.free_fermion",
+            ));
             outputs.insert_double_rings(key.into(), vec![]);
             outputs.extend_spin_manifolds([(key.into(), report.spin_manifolds["M"].clone())]);
             outputs.insert_spin_exchange(
@@ -496,6 +590,8 @@ mod tests {
         reused.reuse_expansions_from(&outputs);
         assert_eq!(reused.verdicts.len(), 1);
         assert_eq!(reused.verdicts[0].0, "old");
+        assert_eq!(reused.verifications.len(), 1);
+        assert_eq!(reused.verifications[0].subject, "old");
         assert_eq!(reused.sw_clusters.len(), 1);
         assert!(reused.sw_clusters.contains_key("old"));
         assert_eq!(reused.double_rings.len(), 1);
@@ -504,6 +600,7 @@ mod tests {
         assert!(reused.double_rings.is_empty());
         assert!(reused.sw_clusters.is_empty());
         assert!(reused.verdicts.is_empty());
+        assert!(reused.verifications.is_empty());
 
         outputs.invalidate(&BTreeSet::from([stale]));
         assert!(outputs.expansion_inputs.is_empty());

@@ -44,6 +44,8 @@ pub struct RunRecord {
     pub result: Value,
     pub result_sha256: String,
     pub graph: Option<DeriveGraph>,
+    pub(crate) cluster_metadata: std::collections::BTreeMap<smol_str::SmolStr, Value>,
+    pub(crate) reached_orders: std::collections::BTreeMap<smol_str::SmolStr, u32>,
 }
 
 /// Why an action was refused. Refused actions are not logged and cost nothing.
@@ -150,6 +152,7 @@ fn verdict_json(v: &Verdict) -> Value {
         Verdict::Fail(d) => {
             let mut doc = json!({
                 "verdict": "fail",
+                "kind": d.kind,
                 "observable": d.observable,
                 "message": d.message,
                 "residual_slope": d.residual_slope,
@@ -161,8 +164,8 @@ fn verdict_json(v: &Verdict) -> Value {
             }
             doc
         }
-        Verdict::Inconclusive { reason, .. } => {
-            json!({ "verdict": "inconclusive", "reason": reason })
+        Verdict::Inconclusive { cause, reason } => {
+            json!({ "verdict": "inconclusive", "cause": cause, "reason": reason })
         }
     }
 }
@@ -199,6 +202,15 @@ fn numerical_kernels(kernels: &[weyl_tir::TirKernel]) -> Vec<Value> {
                 "planes": kernel.matvec_planes(),
                 "terms": terms.len(), "precision": format!("{precision:?}"), "sector": basis.label,
             }),
+            TirKernel::SparseMatrix { label, basis_kind, dim, entries, precision } => json!({
+                "kind": "sparse_matrix",
+                "label": label,
+                "basis_kind": basis_kind,
+                "input_len": dim,
+                "output_len": dim,
+                "nonzeros": entries.len(),
+                "precision": format!("{precision:?}"),
+            }),
             TirKernel::SeriesTable { var, coeffs, err } => json!({
                 "kind": "series", "input_len": 1, "output_len": 1,
                 "coefficients": coeffs.len(), "variables": [var], "error": err.to_string(),
@@ -222,7 +234,7 @@ fn numerical_kernels(kernels: &[weyl_tir::TirKernel]) -> Vec<Value> {
 /// The canonical result of a pipeline run.
 fn result_document(
     run_id: &str,
-    outcome: &Result<PipelineReport, Vec<Diagnostic>>,
+    outcome: &Result<PipelineReport, (Vec<Diagnostic>, Option<Box<PipelineReport>>)>,
     format: ResultFormat,
 ) -> Value {
     match outcome {
@@ -267,6 +279,9 @@ fn result_document(
                     .map(|r| json!({ "node": r.node, "hints": r.hints }))
                     .collect::<Vec<_>>(),
             });
+            if !report.verifications.is_empty() {
+                doc["verifications"] = json!(report.verifications);
+            }
             // Absent rather than empty, so that sessions recorded before fixed-point
             // estimates existed replay byte for byte.
             if !report.budget.is_empty() {
@@ -358,17 +373,55 @@ fn result_document(
             }
             doc
         }
-        Err(diags) => json!({
-            "run_id": run_id,
-            "status": "failed",
-            "obligations": crate::driver::rejection_obligations(run_id, diags),
-            "diagnostics": diags.iter().map(|d| json!({
-                "code": format!("{:?}", d.code),
-                "claim": d.claim,
-                "message": d.message,
-                "notes": d.notes,
-            })).collect::<Vec<_>>(),
-        }),
+        Err((diags, partial)) => {
+            let mut doc = json!({
+                "run_id": run_id,
+                "status": "failed",
+                "obligations": crate::driver::rejection_obligations(run_id, diags),
+                "diagnostics": diags.iter().map(|d| json!({
+                    "code": format!("{:?}", d.code),
+                    "claim": d.claim,
+                    "message": d.message,
+                    "notes": d.notes,
+                })).collect::<Vec<_>>(),
+            });
+            if let Some(report) = partial {
+                doc["nodes"] = json!(nodes_json(&report.graph));
+                if !report.verdicts.is_empty() {
+                    doc["verdicts"] = json!(report.verdicts.iter().map(|(oracle, v)| {
+                        let mut d = verdict_json(v);
+                        d["oracle"] = json!(oracle);
+                        d
+                    }).collect::<Vec<_>>());
+                }
+                if !report.verifications.is_empty() {
+                    doc["verifications"] = json!(report.verifications);
+                }
+                let counterexample = report
+                    .verdicts
+                    .iter()
+                    .find_map(|(_, v)| match v {
+                        Verdict::Fail(d) => d
+                            .counterexample
+                            .as_ref()
+                            .and_then(|c| serde_json::to_value(c).ok()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        report.verifications.iter().find_map(|r| match &r.outcome {
+                            weyl_types::verdict::VerdictOutcome::Fail {
+                                counterexample: Some(ce),
+                                ..
+                            } => serde_json::to_value(ce).ok(),
+                            _ => None,
+                        })
+                    });
+                if let Some(ce) = counterexample {
+                    doc["counterexample"] = ce;
+                }
+            }
+            doc
+        }
     }
 }
 
@@ -544,6 +597,7 @@ impl McpSession {
     }
 
     /// Book an accepted action: budget, log, run list.
+    #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
         action: ActionEnvelope,
@@ -551,6 +605,8 @@ impl McpSession {
         result: Value,
         telemetry: Vec<TelemetryRecord>,
         graph: Option<DeriveGraph>,
+        cluster_metadata: std::collections::BTreeMap<smol_str::SmolStr, Value>,
+        reached_orders: std::collections::BTreeMap<smol_str::SmolStr, u32>,
         started: (Instant, Option<u64>),
     ) -> Result<&RunRecord, Refusal> {
         let run_id = result["run_id"].as_str().unwrap_or_default().to_string();
@@ -589,6 +645,8 @@ impl McpSession {
             result,
             result_sha256,
             graph,
+            cluster_metadata,
+            reached_orders,
         });
         Ok(self.runs.last().expect("just pushed"))
     }
@@ -650,30 +708,67 @@ impl McpSession {
                 return Err(Refusal(format!("unknown target {target}")));
             }
         }
-        let outcome = self.compile.run_targets(
-            &run_id,
-            &overrides,
-            budget.clone(),
-            Some(&self.sir),
-            &action.targets,
-            self.previous.as_ref(),
+        let checked = self.compile.check();
+        let verified = self.compile.run_verified(
+            checked,
+            crate::driver::VerifiedRunOptions {
+                run_id: &run_id,
+                overrides: &overrides,
+                budget: budget.clone(),
+                sir: Some(&self.sir),
+                targets: &action.targets,
+                previous: self.previous.as_ref(),
+                verify_lean: true,
+            },
         );
-        let mut result = result_document(&run_id, &outcome, format);
+        let mut result = result_document(&run_id, &verified.pipeline, format);
+        result["verification"] = json!(verified.verification.as_str());
+        if !verified.verifications.is_empty() && result.get("verifications").is_none() {
+            result["verifications"] = json!(verified.verifications);
+        }
+        if let Some(exact_report) = &verified.exact {
+            result["exact"] = json!({
+                "ok": exact_report.ok(),
+                "output": exact_report.output(),
+                "lean": exact_report.lean(),
+                "verification": verified.exact_verification.as_str(),
+            });
+            if verified.exact_verification == weyl_types::verdict::VerificationStatus::Fail {
+                result["status"] = json!("failed");
+            }
+        }
         if !self.check_warnings.is_empty() {
             result["warnings"] = json!(self.check_warnings);
         }
-        let (telemetry, graph) = match outcome {
+        let (telemetry, graph, cluster_metadata, reached_orders) = match verified.pipeline {
             Ok(mut report) => {
                 let data = (
                     std::mem::take(&mut report.telemetry),
                     Some(report.graph.clone()),
+                    (*report.artifacts.cluster_metadata).clone(),
+                    (*report.artifacts.reached_orders).clone(),
                 );
                 self.previous = Some(report);
                 data
             }
-            Err(_) => (Vec::new(), None),
+            Err((_, Some(mut partial))) => (
+                std::mem::take(&mut partial.telemetry),
+                Some(partial.graph.clone()),
+                (*partial.artifacts.cluster_metadata).clone(),
+                (*partial.artifacts.reached_orders).clone(),
+            ),
+            Err((_, None)) => (Vec::new(), None, Default::default(), Default::default()),
         };
-        self.record(action, None, result, telemetry, graph, started)
+        self.record(
+            action,
+            None,
+            result,
+            telemetry,
+            graph,
+            cluster_metadata,
+            reached_orders,
+            started,
+        )
     }
 
     fn rewrite_rule(&self, candidate: &Value) -> Result<Option<weyl_egraph::SirRule>, String> {
@@ -809,6 +904,8 @@ impl McpSession {
             result,
             vec![telemetry],
             None,
+            Default::default(),
+            Default::default(),
             started,
         )
     }
@@ -853,7 +950,16 @@ impl McpSession {
             "tool": tool,
             "result": doc,
         });
-        self.record(action, None, recorded, Vec::new(), None, started)?;
+        self.record(
+            action,
+            None,
+            recorded,
+            Vec::new(),
+            None,
+            Default::default(),
+            Default::default(),
+            started,
+        )?;
         if let Some(next) = next {
             self.lean = next;
         }

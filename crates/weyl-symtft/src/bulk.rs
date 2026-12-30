@@ -646,9 +646,12 @@ fn duality(
     let boundary_moves: Vec<String> = ver
         .induced_boundary_map
         .iter()
-        .map(|(a, b)| format!("{a} -> {b}"))
+        .map(|(a, b)| format!("{a} -> {}", b.as_deref().unwrap_or("<unlisted>")))
         .collect();
-    let exchanged = ver.induced_boundary_map.iter().find(|(a, b)| a != b);
+    let exchanged = ver
+        .induced_boundary_map
+        .iter()
+        .find_map(|(a, b)| b.as_deref().filter(|&b| b != a).map(|b| (a.as_str(), b)));
     let boundary_category = match exchanged {
         Some((a, b)) if is_cyclic_double(bulk) => format!("{a} <-> {b} (Kramers-Wannier)"),
         _ => boundary_moves.join(", "),

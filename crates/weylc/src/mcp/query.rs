@@ -137,7 +137,43 @@ impl McpSession {
             )
         }
         match pass {
-            "pcut.double" | "oracle.double" | "series.dlog_pade" => Ok(merged),
+            "series.dlog_pade" => Ok(merged),
+            "pcut.double" => {
+                if let (Some(cylinder), Some(obj)) =
+                    (self.sir.cylinder(), merged.as_object_mut())
+                {
+                    let colours = cylinder.group.order as usize / cylinder.subgroup.len();
+                    let pure = obj["pure_order"].as_u64().unwrap_or(0);
+                    let total = obj["total_order"].as_u64().unwrap_or(0);
+                    obj.insert("group".into(), json!(cylinder.group.name));
+                    obj.insert("subgroup".into(), json!(cylinder.subgroup));
+                    obj.insert("bulk_gap".into(), json!(cylinder.bulk_gap));
+                    obj.insert("coset_dimension".into(), json!(colours));
+                    obj.insert(
+                        "pinned_dimension".into(),
+                        json!(cylinder.group.order as usize - colours),
+                    );
+                    obj.insert(
+                        "rings".into(),
+                        json!([[pure + 1, pure + 2], [total + 1, total + 2]]),
+                    );
+                }
+                Ok(merged)
+            }
+            "oracle.double" => {
+                if let (Some(cylinder), Some(obj)) =
+                    (self.sir.cylinder(), merged.as_object_mut())
+                {
+                    let pure = obj["pure_order"].as_u64().unwrap_or(0);
+                    let circumference = obj["circumference"].as_u64().unwrap_or(0) as u32;
+                    obj.insert(
+                        "hilbert_dimension".into(),
+                        json!(cylinder.group.order.pow(2 * circumference)),
+                    );
+                    obj.insert("potts_length".into(), json!(pure + 1));
+                }
+                Ok(merged)
+            }
             "sw.expand" | "pcut.operator" => {
                 let declared = selected.params["order"]
                     .as_u64()

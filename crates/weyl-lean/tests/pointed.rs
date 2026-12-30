@@ -147,7 +147,12 @@ fn klein_double_exchange_lifts_and_transports_all_subgroup_cocycles() {
     let category = ModularCategory::from_quantum_double(group).unwrap();
     assert_eq!(category.cyclic_order(), None);
     let exchange = category.verify_duality("exchange", None).unwrap();
-    assert!(exchange.induced_boundary_map.iter().any(|(a, b)| a != b));
+    assert!(
+        exchange
+            .induced_boundary_map
+            .iter()
+            .any(|(a, b)| b.as_deref() != Some(a.as_str()))
+    );
     assert!(category.lagrangians.iter().any(|lag| {
         lag.subgroup_witness
             .as_ref()
@@ -230,7 +235,12 @@ fn twisted_certificates() -> impl Iterator<Item = (Certificate, usize)> {
     .map(|(g, twist)| {
         let category = ModularCategory::from_twisted_double(g, &twist).unwrap();
         let exchange = category.verify_duality("exchange", None).unwrap();
-        assert!(exchange.induced_boundary_map.iter().any(|(s, t)| s != t));
+        assert!(
+            exchange
+                .induced_boundary_map
+                .iter()
+                .any(|(s, t)| t.as_deref() != Some(s.as_str()))
+        );
         let claim = ModularClaim::Symmetry(exchange.perm);
         let identity = ModularClaim::Symmetry((0..category.t.len()).collect());
         let boundaries = category

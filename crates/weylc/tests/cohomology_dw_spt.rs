@@ -26,7 +26,10 @@ fn double_semion_spt_and_czx_boundary_execute() {
     }
 
     let mut broken = checked.exact.clone();
-    let model = std::sync::Arc::make_mut(broken.cohomology.spts.values_mut().next().unwrap());
+    let Some(cohomology) = broken.cohomology.as_mut() else {
+        panic!("expected cohomology model");
+    };
+    let model = std::sync::Arc::make_mut(cohomology.spts.values_mut().next().unwrap());
     model.projectors[0] = weyl_topo::MatrixUnitOp::zero(model.omega.den, model.group.order);
     let rejected = weylc::exact::execute(&broken, false);
     assert!(
@@ -161,7 +164,7 @@ fn subgroup_cocycle_enters_the_microscopic_boundary_action() {
             .iter()
             .any(|d| d.code == DiagCode::E0372 && d.message.contains("phases"))
     );
-    let weyl_hir::ModelFamily::Cohomology(data) = checked.hir.family else {
+    let Some(data) = checked.hir.cohomology() else {
         panic!("expected cohomology")
     };
     let boundary = &data.boundary_terms["R"];

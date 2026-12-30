@@ -27,51 +27,66 @@ pub(crate) fn record(
     error: &weyl_types::Err,
 ) -> Result<(), String> {
     let source = eff.name();
-    let Some(model) = cx.sir.fermi.iter().find(|m| m.name() == source) else {
+    let Some(model) = cx
+        .original_sir()
+        .fermi
+        .iter()
+        .find(|m| m.name() == source)
+        .cloned()
+    else {
         return Ok(());
     };
+    let requests: Vec<_> = cx
+        .hir()
+        .items
+        .iter()
+        .filter_map(|(_, item)| {
+            let Item::Define(def) = item else { return None };
+            let Expr::Call { callee, args } = &cx.hir().exprs[def.body] else {
+                return None;
+            };
+            if callee != "spin_manifold"
+                || args.first().and_then(|&a| name(cx.hir(), a)) != Some(source.as_str())
+            {
+                return None;
+            }
+            Some((def.name.clone(), args.clone()))
+        })
+        .collect();
     let mut projected = Vec::new();
-    for (_, item) in cx.hir.items.iter() {
-        let Item::Define(def) = item else { continue };
-        let Expr::Call { callee, args } = &cx.hir.exprs[def.body] else {
-            continue;
-        };
-        if callee != "spin_manifold"
-            || args.first().and_then(|&a| name(&cx.hir, a)) != Some(source.as_str())
-        {
-            continue;
-        }
-        let (_, n, point) = request(&cx.hir, args)?;
-        let value = Manifold::build(model, eff, n, point, error.clone())
-            .map_err(|e| format!("{}: {e}", def.name))?;
-        match (model, eff) {
-            (SwModel::Numeric(m), weyl_hir::sir::SwEffective::Numeric(e)) => {
-                verify_projection(&value, &m.h0, &e.terms, |c| F::constant(c.clone()))?
-            }
-            (SwModel::Symbolic(m), weyl_hir::sir::SwEffective::Symbolic(e)) => {
-                verify_projection(&value, &m.data.h0, &e.data.terms, Clone::clone)?
-            }
-            _ => return Err("spin manifold and expansion use different fields".into()),
-        }
-        projected.push((def.name.clone(), value));
+    for (def_name, args) in requests {
+        let (_, n, point) = request(cx.hir(), &args)?;
+        let value = Manifold::build(&model, eff, n, point, error.clone())
+            .map_err(|e| format!("{def_name}: {e}"))?;
+        verify_and_record(&mut cx.artifacts, &model, eff, def_name.to_string(), &value)?;
+        projected.push((def_name, value));
     }
     if model.numeric().is_ok_and(crate::sw_exchange::candidate) {
         // Do not implicitly select half filling when the user selected a
         // different charge. Legacy triplet_* calls explicitly ask for N=4.
-        let asks_triplets = cx.hir.exprs.iter().any(|(_, e)| {
+        let asks_triplets = cx.hir().exprs.iter().any(|(_, e)| {
             let Expr::Call { callee, args } = e else {
                 return false;
             };
             weyl_hir::hir::is_triplet_coefficient(callee)
-                && args.first().and_then(|&a| name(&cx.hir, a)) == Some(source.as_str())
+                && args.first().and_then(|&a| name(cx.hir(), a)) == Some(source.as_str())
         });
         let view = if let Some((_, m)) = projected.iter().find(|(_, m)| m.particles == 4) {
             Some(crate::sw_exchange::triplets(m))
         } else if projected.is_empty() || asks_triplets {
-            Some(
-                Manifold::build(model, eff, 4, vec![], error.clone())
-                    .and_then(|m| crate::sw_exchange::triplets(&m)),
-            )
+            match Manifold::build(&model, eff, 4, vec![], error.clone()) {
+                Ok(m) => {
+                    verify_and_record(
+                        &mut cx.artifacts,
+                        &model,
+                        eff,
+                        format!("{source}.spin_exchange"),
+                        &m,
+                    )?;
+                    Some(crate::sw_exchange::triplets(&m))
+                }
+                Err(reason) => Some(Err(reason)),
+            }
         } else {
             None
         };
@@ -85,6 +100,47 @@ pub(crate) fn record(
     }
     cx.artifacts.extend_spin_manifolds(projected);
     Ok(())
+}
+
+fn verify_and_record(
+    artifacts: &mut crate::pass::Artifacts,
+    model: &SwModel,
+    eff: &weyl_hir::sir::SwEffective,
+    subject: String,
+    value: &Manifold,
+) -> Result<(), String> {
+    let res = match (model, eff) {
+        (SwModel::Numeric(m), weyl_hir::sir::SwEffective::Numeric(e)) => {
+            verify_projection(value, &m.h0, &e.terms, |c| F::constant(c.clone()))
+        }
+        (SwModel::Symbolic(m), weyl_hir::sir::SwEffective::Symbolic(e)) => {
+            verify_projection(value, &m.data.h0, &e.data.terms, Clone::clone)
+        }
+        _ => Err("spin manifold and expansion use different fields".into()),
+    };
+    let outcome = match &res {
+        Ok(()) => weyl_types::verdict::VerdictOutcome::Pass,
+        Err(message) => weyl_types::verdict::VerdictOutcome::Fail {
+            kind: weyl_types::verdict::FailureKind::DerivationRefuted,
+            message: message.clone(),
+            first_bad_order: None,
+            hints: Vec::new(),
+            counterexample: None,
+        },
+    };
+    artifacts.push_verification(weyl_types::verdict::VerificationRecord {
+        subject,
+        verifier: weyl_types::verdict::VerifierKind::SwSpinBlock,
+        oracle_name: "sw.spin_block".to_string(),
+        outcome,
+        coverage: Some(format!(
+            "exact spin-block projection at N={}, order {}",
+            value.particles, value.order
+        )),
+        certified_bound: None,
+        notes: Vec::new(),
+    });
+    res
 }
 
 fn verify_projection<T>(

@@ -556,7 +556,7 @@ fn apply_hadamard(model: &mut SirModel) {
 }
 
 fn supports_hadamard(model: &SirModel) -> bool {
-    model.fermi.is_empty() && model.cylinder.is_none() && !model.terms.is_empty()
+    model.fermi.is_empty() && !model.has_cylinder() && !model.terms.is_empty()
 }
 
 pub fn physical_model(mut model: SirModel) -> SirModel {
@@ -647,6 +647,7 @@ mod tests {
 
     fn model(terms: Vec<TermTemplate>) -> SirModel {
         SirModel {
+            systems: Vec::new(),
             duality: None,
             conserved_axes: vec![],
             name: "test".to_string(),
@@ -654,10 +655,10 @@ mod tests {
                 lattice_name: SmolStr::new("Λ"),
                 description: String::new(),
                 boundaries: Vec::new(),
+                lattice: None,
             },
             terms,
             topo: None,
-            cylinder: None,
             fermi: Vec::new(),
         }
     }

@@ -338,37 +338,89 @@ pub(crate) fn part_amplitude(coeff: &Rational, imaginary: bool) -> CRational {
     }
 }
 
-/// The surface model. Explicit Core declarations can accompany any family.
+/// Composable surface-model bundle attached to a [`HirModule`].
+///
+/// Any subset of orthogonal model payloads (quantum-double cylinder, lattice gauge,
+/// cohomology, tensor network, string-net) may coexist alongside Hamiltonian and
+/// explicit Core declarations without mutual exclusion.
 #[derive(Debug, Default, Clone)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "One family per module, with the cylinder spec kept inline as in HirModule"
-)]
-pub enum ModelFamily {
-    #[default]
-    Hamiltonian,
-    DoubleCylinder(crate::elaborate::double::DoubleBoundary),
+pub struct ModelBundle {
+    pub double_cylinder: Option<crate::elaborate::double::DoubleBoundary>,
     /// Includes inactive gauge probes with diagnostics after Hamiltonian elaboration.
-    Gauge(std::sync::Arc<weyl_models::gauge_model::GaugeProgram>),
-    Cohomology(Box<weyl_models::cohomology_model::CohomologyProgram>),
-    Tensor(std::sync::Arc<weyl_models::tensor_model::TensorModel>),
-    StringNet(std::sync::Arc<weyl_models::string_net_model::StringNetModel>),
+    pub gauge: Option<std::sync::Arc<weyl_models::gauge_model::GaugeProgram>>,
+    pub cohomology: Option<Box<weyl_models::cohomology_model::CohomologyProgram>>,
+    pub tensor: Option<std::sync::Arc<weyl_models::tensor_model::TensorModel>>,
+    pub string_net: Option<std::sync::Arc<weyl_models::string_net_model::StringNetModel>>,
+}
+
+impl ModelBundle {
+    pub fn is_empty(&self) -> bool {
+        self.double_cylinder.is_none()
+            && self.gauge.is_none()
+            && self.cohomology.is_none()
+            && self.tensor.is_none()
+            && self.string_net.is_none()
+    }
+
+    pub fn has_exact_models(&self) -> bool {
+        self.gauge.is_some()
+            || self.cohomology.is_some()
+            || self.tensor.is_some()
+            || self.string_net.is_some()
+    }
+
+    pub fn has_active_exact_models(&self) -> bool {
+        self.gauge.as_ref().is_some_and(|m| m.active)
+            || self.cohomology.as_ref().is_some_and(|m| m.active)
+            || self.tensor.as_ref().is_some_and(|m| m.active)
+            || self.string_net.as_ref().is_some_and(|m| m.active)
+    }
+
+    pub fn is_double_cylinder(&self) -> bool {
+        self.double_cylinder.is_some()
+    }
 }
 
 impl HirModule {
+    pub fn has_exact_models(&self) -> bool {
+        self.bundle.has_exact_models()
+    }
+
+    pub fn has_active_exact_models(&self) -> bool {
+        self.bundle.has_active_exact_models()
+    }
+
+    pub fn is_double_cylinder(&self) -> bool {
+        self.bundle.is_double_cylinder()
+    }
+
+    pub fn double_cylinder(&self) -> Option<&crate::elaborate::double::DoubleBoundary> {
+        self.bundle.double_cylinder.as_ref()
+    }
+
     pub fn gauge(&self) -> Option<&std::sync::Arc<weyl_models::gauge_model::GaugeProgram>> {
-        if let ModelFamily::Gauge(gauge) = &self.family {
-            Some(gauge)
-        } else {
-            None
-        }
+        self.bundle.gauge.as_ref()
+    }
+
+    pub fn cohomology(&self) -> Option<&weyl_models::cohomology_model::CohomologyProgram> {
+        self.bundle.cohomology.as_deref()
+    }
+
+    pub fn tensor(&self) -> Option<&std::sync::Arc<weyl_models::tensor_model::TensorModel>> {
+        self.bundle.tensor.as_ref()
+    }
+
+    pub fn string_net(
+        &self,
+    ) -> Option<&std::sync::Arc<weyl_models::string_net_model::StringNetModel>> {
+        self.bundle.string_net.as_ref()
     }
 }
 
 /// Complete typed HIR module.
 #[derive(Debug, Default, Clone)]
 pub struct HirModule {
-    pub family: ModelFamily,
+    pub bundle: ModelBundle,
     /// Unified Core Weyl module lowered from explicit `theory`/`rule`/`transform`/`derive`/`realize`
     /// items plus synthesized projections of declared surface models.
     pub core: weyl_core::CoreModule,

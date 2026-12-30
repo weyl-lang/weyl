@@ -114,39 +114,49 @@ pub fn lean(checked: &CheckOutput) -> Result<String, String> {
     }
     let mut data = Data::default();
     let hir = &checked.hir;
-    use weyl_hir::ModelFamily;
-    match &hir.family {
-        ModelFamily::Tensor(model) => {
-            crate::tensor_model::export(model, &mut data)?;
-        }
-        ModelFamily::StringNet(net) => {
-            if let Some(model) = &net.hamiltonian {
-                let net = crate::string_net_model::category(&model.category, &model.f_symbols)?;
-                data.fusion(&model.name, &net.category);
-                let dims = net
-                    .dimensions
-                    .iter()
-                    .map(coeff)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                data.emit(&model.name,&format!("def torus : Nat × Nat := ({},{})\ndef dimensions : List (List (Int × Nat)) := [{dims}]",model.circumference,model.height));
-            }
-        }
-        ModelFamily::Cohomology(model) => {
-            for (name, g) in &model.groups {
-                data.group(name, g);
-            }
-            for (name, (g, w)) in &model.cocycles {
-                data.emit(name,&format!("{}\ndef degree : Nat := {}\ndef denominator : Nat := {}\ndef exponents : List Nat := {:?}",group_source(g),w.degree,w.den,w.values));
-            }
-            for (name, net) in &model.gauged_models {
-                data.fusion(name, &net.category);
-            }
-        }
-        ModelFamily::Hamiltonian | ModelFamily::DoubleCylinder(_) | ModelFamily::Gauge(_) => {}
+    if let Some(model) = hir.tensor() {
+        crate::tensor_model::export(model, &mut data)?;
     }
-    let gauge = &checked.exact.gauge;
-    if gauge.active {
+    if let Some(net) = hir.string_net()
+        && let Some(model) = &net.hamiltonian
+    {
+        let net = crate::string_net_model::category(&model.category, &model.f_symbols)?;
+        data.fusion(&model.name, &net.category);
+        let dims = net
+            .dimensions
+            .iter()
+            .map(coeff)
+            .collect::<Vec<_>>()
+            .join(", ");
+        data.emit(
+            &model.name,
+            &format!(
+                "def torus : Nat × Nat := ({},{})\ndef dimensions : List (List (Int × Nat)) := [{dims}]",
+                model.circumference, model.height
+            ),
+        );
+    }
+    if let Some(model) = hir.cohomology() {
+        for (name, g) in &model.groups {
+            data.group(name, g);
+        }
+        for (name, (g, w)) in &model.cocycles {
+            data.emit(
+                name,
+                &format!(
+                    "{}\ndef degree : Nat := {}\ndef denominator : Nat := {}\ndef exponents : List Nat := {:?}",
+                    group_source(g),
+                    w.degree,
+                    w.den,
+                    w.values
+                ),
+            );
+        }
+        for (name, net) in &model.gauged_models {
+            data.fusion(name, &net.category);
+        }
+    }
+    if let Some(gauge) = checked.exact.gauge() {
         for name in &gauge.instances {
             data.group(
                 name,
@@ -176,21 +186,23 @@ pub fn lean(checked: &CheckOutput) -> Result<String, String> {
         }
         writeln!(proofs, "end {name}").unwrap();
     };
-    let (claims, names, _) = crate::exact::gauge::certificate(gauge);
-    if !names.is_empty() {
-        append("GaugeClaims", &claims);
+    if let Some(gauge) = checked.exact.gauge() {
+        let (claims, names, _) = crate::exact::gauge::certificate(gauge);
+        if !names.is_empty() {
+            append("GaugeClaims", &claims);
+        }
     }
-    let tensor = &checked.exact.tensor;
-    let coherence = tensor
-        .categories
-        .iter()
-        .map(|category| weyl_lean::fusion::contraction_source(category.coherence(), category.n));
-    for (i, proof) in coherence
-        .chain(tensor.contractions.files())
-        .chain(tensor.obligations.files())
-        .enumerate()
-    {
-        append(&format!("Tensor{i}"), &proof?.0);
+    if let Some(tensor) = checked.exact.tensor() {
+        let coherence = tensor.categories.iter().map(|category| {
+            weyl_lean::fusion::contraction_source(category.coherence(), category.n)
+        });
+        for (i, proof) in coherence
+            .chain(tensor.contractions.files())
+            .chain(tensor.obligations.files())
+            .enumerate()
+        {
+            append(&format!("Tensor{i}"), &proof?.0);
+        }
     }
     if hir.core.has_declared_items() {
         let findings = checked.checked_symtft()?;
@@ -257,14 +269,16 @@ pub fn lean(checked: &CheckOutput) -> Result<String, String> {
             "the model has no finite instance data, gauge statement or Core proof to export".into(),
         );
     }
-    let imports = if !gauge.theorems.is_empty() {
+    let imports = if checked
+        .exact
+        .gauge()
+        .is_some_and(|gauge| !gauge.theorems.is_empty())
+    {
         header(&data.source)
     } else {
         // Finite groups only need Fintype, Group and matrix notation. Inferring
         // imports from arbitrary labels or tensor leg names loads unrelated modules.
-        if data.uses_groups
-            || matches!(&hir.family, ModelFamily::Cohomology(m) if !m.cocycles.is_empty())
-        {
+        if data.uses_groups || hir.cohomology().is_some_and(|m| !m.cocycles.is_empty()) {
             proof_imports.insert("import WeylLib.Ribbon".into());
         }
         String::new()

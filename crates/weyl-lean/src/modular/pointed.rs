@@ -219,7 +219,7 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
                             i,
                             Fact::Modules,
                             format!("modules{i}"),
-                            crate::modular::Context::Cyclic,
+                            crate::modular::Context::Support(h),
                         );
                     }
                     facts.certify(
@@ -227,7 +227,7 @@ def dimensionRealized := WeylLib.Pointed.dimensions chart phi dims total
                         i,
                         Fact::Branching,
                         format!("branching{i}"),
-                        crate::modular::Context::Cyclic,
+                        crate::modular::Context::Support(h),
                     );
                 }
             }

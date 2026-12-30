@@ -412,6 +412,7 @@ mod tests {
 
     fn toric_model() -> SirModel {
         SirModel {
+            systems: vec![],
             duality: None,
             conserved_axes: vec![],
             name: "toric".into(),
@@ -419,10 +420,10 @@ mod tests {
                 lattice_name: "Λ".into(),
                 description: "cylinder".into(),
                 boundaries: vec![],
+                lattice: None,
             },
             terms: vec![],
             topo: None,
-            cylinder: None,
             fermi: Vec::new(),
         }
     }

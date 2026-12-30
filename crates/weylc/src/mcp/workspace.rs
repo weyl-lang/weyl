@@ -302,7 +302,7 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
             if checked.has_errors() {
                 return Ok(result_document(
                     "standalone",
-                    &Err(checked.diagnostics),
+                    &Err((checked.diagnostics, None)),
                     ResultFormat::V2,
                 ));
             }
@@ -317,50 +317,58 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
                     return Err(format!("unknown pass or target {name}"));
                 }
             }
-            let exact =
-                (!checked.exact.is_empty()).then(|| crate::exact::execute(&checked.exact, true));
-            let exact_verification = exact
-                .as_ref()
-                .map_or("not_requested", |report| checked.exact_verification(report));
-            let mut diagnostics = checked.diagnostics.clone();
-            if let Some(report) = &exact {
+            let verified = compiler.run_verified(
+                checked,
+                crate::driver::VerifiedRunOptions {
+                    run_id: "standalone",
+                    overrides: &overrides,
+                    budget,
+                    sir: None,
+                    targets: &targets,
+                    previous: None,
+                    verify_lean: true,
+                },
+            );
+            let mut diagnostics = verified.frontend_diagnostics;
+            if let Some(report) = &verified.exact {
                 diagnostics.extend(report.diagnostics.iter().cloned());
             }
-            let result = compiler
-                .run_checked_targets(
-                    checked,
-                    "standalone",
-                    &overrides,
-                    budget,
-                    None,
-                    (&targets, None),
-                )
-                .and_then(PipelineReport::checked_by_lean);
-            let mut doc = result_document("standalone", &result, ResultFormat::V2);
-            if let Err(errors) = &result {
+            let mut doc = result_document("standalone", &verified.pipeline, ResultFormat::V2);
+            if let Err((errors, _)) = &verified.pipeline {
                 diagnostics.extend(errors.iter().cloned());
             }
             doc["diagnostics"] = json!(diagnostics);
-            doc["verification"] = json!(crate::driver::combined_verification(
-                exact_verification,
-                result.as_ref().map_or("failed", |r| r.verification())
-            ));
-            if let Some(report) = exact {
-                doc["exact"] = json!({"ok":report.ok(),"output":report.output(),"lean":report.lean(),"verification":exact_verification});
-                if !report.ok() {
+            doc["verification"] = json!(verified.verification.as_str());
+            if !verified.verifications.is_empty() && doc.get("verifications").is_none() {
+                doc["verifications"] = json!(verified.verifications);
+            }
+            if let Some(report) = verified.exact {
+                doc["exact"] = json!({
+                    "ok": report.ok(),
+                    "output": report.output(),
+                    "lean": report.lean(),
+                    "verification": verified.exact_verification.as_str(),
+                });
+                if verified.exact_verification == weyl_types::verdict::VerificationStatus::Fail {
                     doc["status"] = json!("failed");
                 }
             }
-            if let Ok(report) = result {
-                let obligations: Vec<_> = report
-                    .telemetry
-                    .iter()
-                    .flat_map(|r| &r.obligations)
-                    .collect();
-                if !obligations.is_empty() {
-                    doc["obligations"] = json!(obligations);
+            match verified.pipeline {
+                Ok(report) => {
+                    let obligations: Vec<_> = report
+                        .telemetry
+                        .iter()
+                        .flat_map(|r| &r.obligations)
+                        .collect();
+                    if !obligations.is_empty() {
+                        doc["obligations"] = json!(obligations);
+                    }
+                    doc["telemetry"] = json!(report.telemetry);
                 }
-                doc["telemetry"] = json!(report.telemetry);
+                Err((_, Some(partial))) => {
+                    doc["telemetry"] = json!(partial.telemetry);
+                }
+                Err((_, None)) => {}
             }
             Ok(doc)
         }

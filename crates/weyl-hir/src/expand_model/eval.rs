@@ -10,12 +10,20 @@ impl Expander {
     }
 
     pub(super) fn fresh_name(&mut self, base: &str) -> String {
-        let mut name = base.to_string();
-        while self.used_names.contains(&name) {
-            name.push('g');
+        if !self.used_names.iter().any(|n| n == base) {
+            let name = base.to_string();
+            self.used_names.push(name.clone());
+            return name;
         }
-        self.used_names.push(name.clone());
-        name
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("{base}{suffix}");
+            if !self.used_names.iter().any(|n| n == &candidate) {
+                self.used_names.push(candidate.clone());
+                return candidate;
+            }
+            suffix += 1;
+        }
     }
 
     // ---- environment ----------------------------------------------------------------

@@ -29,7 +29,7 @@ fn fibonacci_source_expands_and_computes_its_ground_space() {
     let text = weylc::exact::render(&checked.exact, &report);
     assert!(text.contains("19-edge adjacent patch:"));
     assert!(text.contains("GSD = tr(∏_v Q_v ∏_p B_p) = 4"));
-    assert!(checked.exact.string_net.adjacent_configurations > 0);
+    assert!(checked.exact.string_net().unwrap().adjacent_configurations > 0);
     assert!(checked.exact.pure);
 }
 
@@ -43,7 +43,7 @@ fn incoherent_associator_is_rejected_before_expansion() {
             .iter()
             .any(|d| d.code == DiagCode::E0370 && d.message.contains("pentagon"))
     );
-    assert!(checked.exact.string_net.report.is_none());
+    assert!(checked.exact.string_net().unwrap().report.is_none());
 }
 
 #[test]
@@ -61,13 +61,15 @@ fn oriented_z3_string_net_has_nine_torus_sectors() {
     assert_eq!(
         checked
             .exact
-            .string_net
+            .string_net()
+            .unwrap()
             .report
+            .as_ref()
             .unwrap()
             .ground_state_degeneracy,
         weyl_num::Cyclotomic::from_i64(1, 9)
     );
-    assert!(checked.exact.string_net.adjacent_configurations > 0);
+    assert!(checked.exact.string_net().unwrap().adjacent_configurations > 0);
 }
 
 #[test]

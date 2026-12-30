@@ -43,12 +43,13 @@ use weyl_topo::{
     lift::{self as search, is_permutation},
     twisted_double::TwistedCharacters,
 };
+/// Which realization theorem the twisted-double Lean file emits for `X`.
 #[derive(Clone, Copy)]
-pub(super) enum Bulk {
+pub(super) enum RealizationForm {
     Pointed,
-    Intrinsic(u32),
-    Spectrum,
-    Full,
+    MonomialIntrinsic(u32),
+    MatrixSpectrum,
+    FullFusion,
 }
 fn valid(source: &mut String, n: u32, checks: &str) {
     writeln!(
@@ -189,7 +190,7 @@ def data : PointedData Label I where
             d,
             category,
             claims,
-            Bulk::Pointed,
+            RealizationForm::Pointed,
             "",
             Some(&chart),
         )?;
@@ -257,18 +258,18 @@ fn boundaries(
     d: &TwistedCharacters,
     category: &ModularCategory,
     claims: &[&ModularClaim],
-    bulk: Bulk,
+    realization: RealizationForm,
     extra: &str,
     chart: Option<&lift::Chart>,
 ) -> Result<(Vec<String>, super::Obligations), String> {
     let (size, n, rank) = (d.group.order, d.n, d.n_anyons());
-    let (fact, proof, channels) = match bulk {
-        Bulk::Spectrum => (Fact::Spectrum, "spectrum", ""),
-        Bulk::Pointed => (Fact::Traces, "realized", ""),
-        Bulk::Intrinsic(_) => (Fact::Traces, "intrinsic", ""),
-        Bulk::Full => (Fact::Traces, "realized", " fusion rankRows"),
+    let (fact, proof, channels) = match realization {
+        RealizationForm::MatrixSpectrum => (Fact::Spectrum, "spectrum", ""),
+        RealizationForm::Pointed => (Fact::Traces, "realized", ""),
+        RealizationForm::MonomialIntrinsic(_) => (Fact::Traces, "intrinsic", ""),
+        RealizationForm::FullFusion => (Fact::Traces, "realized", " fusion rankRows"),
     };
-    let context = crate::modular::Context::Twisted(bulk);
+    let context = crate::modular::Context::Twisted(realization);
     let statement = super::required_proposition(fact, context, 0);
     writeln!(
         source,

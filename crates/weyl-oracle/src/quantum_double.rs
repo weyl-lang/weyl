@@ -358,6 +358,7 @@ impl Cylinder<'_> {
 
 fn failure(name: &str, r: usize, message: String) -> Verdict {
     Verdict::Fail(OracleDiag {
+        kind: crate::FailureKind::DerivationRefuted,
         oracle: "quantum double ED".into(),
         observable: name.into(),
         message,

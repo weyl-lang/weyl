@@ -128,10 +128,7 @@ fn a_rejected_declaration_is_reported_in_a_tensor_model() {
     let source = format!("{MODEL}require uncertainty of x_c < 10^1.5\n");
     let session = CompileSession::from_source("peps.weyl", &source);
     let checked = session.check();
-    assert!(matches!(
-        checked.hir.family,
-        weyl_hir::ModelFamily::Tensor(_)
-    ));
+    assert!(checked.hir.tensor().is_some());
     assert!(
         checked
             .diagnostics

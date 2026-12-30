@@ -128,6 +128,7 @@ pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const WeylKernels, index: us
         Ok(TirKernel::SeriesTable { .. }) => 1,
         Ok(TirKernel::MultiSeriesTable { .. }) => 2,
         Ok(TirKernel::OperatorSeries { .. }) => 4,
+        Ok(TirKernel::SparseMatrix { .. }) => 5,
         Err(code) => code,
     }
 }
@@ -146,6 +147,7 @@ pub unsafe extern "C" fn weyl_kernel_input_size(
     {
         Some(TirKernel::AffineMap(map)) => map.inputs.len(),
         Some(TirKernel::MatVec { basis, .. }) => basis.dim(),
+        Some(TirKernel::SparseMatrix { dim, .. }) => *dim,
         Some(TirKernel::SeriesTable { .. }) => 1,
         Some(TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. }) => {
             vars.len()

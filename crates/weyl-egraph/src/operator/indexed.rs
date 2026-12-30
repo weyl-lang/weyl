@@ -38,6 +38,7 @@ pub(super) fn families(
     real: &CoreRealize,
     modes: &Modes,
     proofs: &[String],
+    physical: bool,
 ) -> Result<(String, Vec<String>), String> {
     let src = &module.theories[&real.source_theory];
     let dst = &module.theories[&real.target_theory];
@@ -230,6 +231,21 @@ theorem physicalRelations (xs : List Port) :
             "indexedRelations".into(),
             "physicalRelations".into(),
         ]);
+        if physical {
+            body.push_str(
+                r#"
+theorem physicalRelations_hilbert (N : Nat) (xs : List Port)
+    (hxs : ((RealizeCheck.equations (xs.map row)).all fun e =>
+      (bridgeExpr e.1).inRangeBool N && (bridgeExpr e.2).inRangeBool N) = true) :
+    ∀ e ∈ RealizeCheck.equations (xs.map row),
+      (WeylLib.RealizeBridge.hilbertModel N).eval (bridgeExpr e.1) =
+        (WeylLib.RealizeBridge.hilbertModel N).eval (bridgeExpr e.2) :=
+  hilbert_realizes_of_computationalBasis hxs (physicalRelations xs)
+#print axioms physicalRelations_hilbert
+"#,
+            );
+            names.push("physicalRelations_hilbert".into());
+        }
     }
     Ok((body, names))
 }

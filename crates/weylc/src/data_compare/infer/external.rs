@@ -14,7 +14,7 @@ pub(super) struct Fit {
 pub(super) fn fit(
     b: &Bound<'_>,
     prediction: &Prediction,
-    p: &Params,
+    p: &CompareParams,
     best: &[f64],
     errors: &[f64],
 ) -> Result<Fit, Undecided> {

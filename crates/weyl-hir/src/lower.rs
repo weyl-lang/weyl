@@ -20,9 +20,9 @@ use crate::elaborate::get_op_ty;
 use crate::hir::{DefinitionForm, DomainExpr, Expr, ExprId, GivenIdentity, HirModule, Item};
 use crate::query::{self, HamTerm};
 use crate::sir::{
-    BoundarySpec, DeriveGraph, Geometry, LocalFactor, LocalOp, NodeId, NodeState, OrbitSpec,
-    ParamPoly, PassNode, SirModel, TermTags, TermTemplate, TopoData, ValueKind, poly_scale,
-    poly_sub,
+    BoundarySpec, DeriveGraph, ExactSystemKind, Geometry, LocalFactor, LocalOp, NodeId, NodeState,
+    OrbitSpec, ParamPoly, PassNode, SirModel, SirSystem, SwModel, TermTags, TermTemplate, TopoData,
+    ValueKind, poly_scale, poly_sub,
 };
 
 /// Lower a specific `expand <expand_name> ≔ … of H around H₀` declaration to its own
@@ -105,7 +105,7 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
         }
     }
 
-    let (cylinder, mut terms) = if let crate::ModelFamily::DoubleCylinder(spec) = &hir.family {
+    let (cylinder, mut terms) = if let Some(spec) = hir.double_cylinder() {
         lattice_desc = format!(
             "D({}) cylinder, rough top, subgroup {:?}, J={}",
             spec.group.name, spec.subgroup, spec.j
@@ -127,9 +127,83 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
     if hir.sw_models().next().is_some() {
         terms.retain(|t| !t.local.factors.is_empty());
     }
+    let fermi: Vec<SwModel> = hir.operator_pass_models().cloned().collect();
+    let mut systems = Vec::new();
+    if !terms.is_empty() {
+        systems.push(SirSystem::PauliLattice);
+    }
+    for (index, m) in fermi.iter().enumerate() {
+        systems.push(SirSystem::MixedCluster {
+            index,
+            name: m.name().clone(),
+            method: *m.kind(),
+            order: *m.order(),
+        });
+    }
+    if let Some(cyl) = cylinder {
+        systems.push(SirSystem::QuantumDoubleCylinder(cyl));
+    }
+    if let Some(gauge) = hir.gauge()
+        && gauge.active
+    {
+        systems.push(SirSystem::Exact {
+            kind: ExactSystemKind::Gauge,
+            summary: format!(
+                "group={}, {} def(s), {} claim(s), {} theorem(s)",
+                gauge.names.group,
+                gauge.defs.len(),
+                gauge.claims.len(),
+                gauge.theorems.len()
+            ),
+        });
+    }
+    if let Some(tensor) = hir.tensor()
+        && tensor.active
+    {
+        systems.push(SirSystem::Exact {
+            kind: ExactSystemKind::Tensor,
+            summary: format!("{} tensor statement(s)", tensor.statements.len()),
+        });
+    }
+    if let Some(net) = hir.string_net()
+        && net.active
+    {
+        let summary = net.hamiltonian.as_ref().map_or_else(
+            || "string-net".to_string(),
+            |h| format!("{} ({}x{} torus)", h.name, h.circumference, h.height),
+        );
+        systems.push(SirSystem::Exact {
+            kind: ExactSystemKind::StringNet,
+            summary,
+        });
+    }
+    if let Some(coh) = hir.cohomology()
+        && coh.active
+    {
+        systems.push(SirSystem::Exact {
+            kind: ExactSystemKind::Cohomology,
+            summary: format!(
+                "{} cocycle(s), {} SPT(s), {} order(s)",
+                coh.cocycles.len(),
+                coh.spts.len(),
+                coh.orders.len()
+            ),
+        });
+    }
+    for (tname, theory) in &hir.core.theories {
+        if tname.as_str() == weyl_core::SURFACE_THEORY {
+            continue;
+        }
+        systems.push(SirSystem::CoreTheory {
+            name: tname.clone(),
+            generators: theory.generators.len(),
+            rules: theory.rules.len(),
+            derives: theory.derives.len(),
+        });
+    }
 
     SirModel {
-        cylinder,
+        systems,
         duality: None,
         conserved_axes: vec![],
         name: hir
@@ -140,10 +214,11 @@ fn lower_sir_model(hir: &HirModule, expand_name: Option<&str>) -> SirModel {
             lattice_name,
             description: lattice_desc,
             boundaries,
+            lattice: Some(hir.lattice.clone()),
         },
         terms,
         topo,
-        fermi: hir.operator_pass_models().cloned().collect(),
+        fermi,
     }
 }
 
@@ -205,26 +280,98 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
     let model_node = graph.add_node(PassNode {
         pass: SmolStr::new("hir.lower_sir"),
         label: SmolStr::new("model"),
-        params: json!({ "n_templates": model.terms.len() }),
+        params: json!({
+            "n_templates": model.terms.len(),
+            "n_systems": model.systems.len(),
+        }),
         out_err: Err::exact(),
         state: NodeState::Done,
     });
-    if let crate::ModelFamily::DoubleCylinder(spec) = &hir.family {
-        let colours = spec.group.order as usize / spec.subgroup.len();
+    for &(kind, active) in &[
+        ("gauge", hir.gauge().is_some_and(|m| m.active)),
+        ("tensor", hir.tensor().is_some_and(|m| m.active)),
+        ("string_net", hir.string_net().is_some_and(|m| m.active)),
+        ("cohomology", hir.cohomology().is_some_and(|m| m.active)),
+    ] {
+        if active {
+            let exact_node = graph.add_node(PassNode {
+                pass: SmolStr::new("exact.certify"),
+                label: SmolStr::new(format!("exact.{kind}")),
+                params: json!({ "kind": kind }),
+                out_err: Err::exact(),
+                state: NodeState::Pending,
+            });
+            graph.add_edge(model_node, exact_node, ValueKind::Model);
+        }
+    }
+    let mut seen_derives: BTreeSet<(SmolStr, SmolStr)> = BTreeSet::new();
+    for (tname, theory) in &hir.core.theories {
+        if tname.as_str() == weyl_core::SURFACE_THEORY {
+            continue;
+        }
+        for derive in &theory.derives {
+            let theory_key = if derive.theory.is_empty() {
+                tname.clone()
+            } else {
+                derive.theory.clone()
+            };
+            if !seen_derives.insert((theory_key.clone(), derive.name.clone())) {
+                continue;
+            }
+            let node = graph.add_node(PassNode {
+                pass: SmolStr::new("core.derive"),
+                label: SmolStr::new(format!("{theory_key}::{}", derive.name)),
+                params: json!({ "theory": theory_key, "derive": derive.name }),
+                out_err: Err::exact(),
+                state: NodeState::Pending,
+            });
+            graph.add_edge(model_node, node, ValueKind::Model);
+        }
+    }
+    for derive in &hir.core.global_derives {
+        if !seen_derives.insert((derive.theory.clone(), derive.name.clone())) {
+            continue;
+        }
+        let label = if derive.theory.is_empty() {
+            derive.name.clone()
+        } else {
+            SmolStr::new(format!("{}::{}", derive.theory, derive.name))
+        };
+        let node = graph.add_node(PassNode {
+            pass: SmolStr::new("core.derive"),
+            label,
+            params: json!({ "theory": derive.theory, "derive": derive.name }),
+            out_err: Err::exact(),
+            state: NodeState::Pending,
+        });
+        graph.add_edge(model_node, node, ValueKind::Model);
+    }
+    if seen_derives.is_empty() && hir.core.has_declared_items() {
+        let theories: Vec<&str> = hir
+            .core
+            .theories
+            .keys()
+            .filter(|n| n.as_str() != weyl_core::SURFACE_THEORY)
+            .map(SmolStr::as_str)
+            .collect();
+        let node = graph.add_node(PassNode {
+            pass: SmolStr::new("core.derive"),
+            label: SmolStr::new("core"),
+            params: json!({ "theories": theories }),
+            out_err: Err::exact(),
+            state: NodeState::Pending,
+        });
+        graph.add_edge(model_node, node, ValueKind::Model);
+    }
+    if let Some(spec) = hir.double_cylinder() {
         let eval = graph.add_node(PassNode {
             pass: "pcut.double".into(),
             label: spec.effective.clone(),
             params: json!({
                 "effective": spec.effective, "compare_through": spec.compare,
                 "density": spec.density, "dispersion": spec.dispersion, "gap": spec.gap,
-                "group": spec.group.name,
-                "subgroup": spec.subgroup,
-                "bulk_gap": spec.j,
                 "pure_order": spec.pure,
                 "total_order": spec.total,
-                "coset_dimension": colours,
-                "pinned_dimension": spec.group.order as usize-colours,
-                "rings": [[spec.pure+1,spec.pure+2],[spec.total+1,spec.total+2]],
             }),
             out_err: Err::perturbative(weyl_types::Trunc::total_trunc(
                 &[&spec.x, &spec.kappa],
@@ -233,20 +380,13 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
             state: NodeState::Pending,
         });
         graph.add_edge(model_node, eval, ValueKind::Model);
-        for (_, item) in hir.items.iter() {
-            if let Item::Estimate(est) = item {
-                let node = graph.add_node(PassNode {
-                    pass: "series.dlog_pade".into(),
-                    label: est.targets.join(",").into(),
-                    params: json!({
-                        "source": est.source, "method": est.method,
-                        "targets": est.targets, "var": est.var,
-                    }),
-                    out_err: Err::exact(),
-                    state: NodeState::Pending,
-                });
-                graph.add_edge(eval, node, ValueKind::Series);
-            }
+        for name in [
+            &spec.effective,
+            &spec.density,
+            &spec.dispersion,
+            &spec.gap,
+        ] {
+            produced_by.insert(name.clone(), BTreeSet::from([eval]));
         }
         if let Some(l) = spec.compare {
             let node = graph.add_node(PassNode {
@@ -254,18 +394,16 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 label: format!("ED({})", spec.effective).into(),
                 params: json!({
                     "density": spec.density, "dispersion": spec.dispersion, "gap": spec.gap,
-                    "pure_order":spec.pure, "total_order":spec.total,
-                    "target":spec.effective, "order":spec.total, "circumference":l,
-                    "hilbert_dimension":spec.group.order.pow(2*l),
-                    "potts_length":spec.pure+1, "directions":spec.total+1,
-                    "precision":"double-double",
+                    "pure_order": spec.pure, "total_order": spec.total,
+                    "target": spec.effective, "circumference": l,
+                    "directions": spec.total + 1,
+                    "precision": "double-double",
                 }),
                 out_err: Err::exact(),
                 state: NodeState::Pending,
             });
             graph.add_edge(eval, node, ValueKind::Series);
         }
-        return (model, graph);
     }
     let connect = |graph: &mut DeriveGraph, sources: Option<&BTreeSet<NodeId>>, to, kind| {
         if let Some(sources) = sources {
@@ -337,6 +475,12 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
         };
         match item {
             Item::Expand(exp) => {
+                if hir
+                    .double_cylinder()
+                    .is_some_and(|spec| exp.name == spec.effective)
+                {
+                    continue;
+                }
                 let mut read = BTreeSet::new();
                 for root in [exp.target, exp.around] {
                     query::collect_refs(hir, root, &mut read);
@@ -624,6 +768,12 @@ pub fn lower_to_sir(hir: &HirModule) -> (SirModel, DeriveGraph) {
                 }
             },
             Item::Compare(cmp) => {
+                if hir
+                    .double_cylinder()
+                    .is_some_and(|spec| cmp.target == spec.effective && spec.compare.is_some())
+                {
+                    continue;
+                }
                 use crate::hir::Reference;
                 let sw =
                     hir.sw_model(&cmp.target).is_some() || hir.operator_pcuts.contains(&cmp.target);

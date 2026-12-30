@@ -75,6 +75,7 @@ pub(crate) fn kind(kernel: &TirKernel) -> &'static str {
     match kernel {
         TirKernel::AffineMap(_) => "affine map",
         TirKernel::MatVec { .. } => "matvec kernel",
+        TirKernel::SparseMatrix { .. } => "sparse matrix",
         TirKernel::SeriesTable { .. } => "series",
         TirKernel::MultiSeriesTable { .. } => "multivariate series",
         TirKernel::OperatorSeries { .. } => "operator series",
@@ -88,12 +89,21 @@ impl Kernels {
 
     /// From the JSON of one kernel or of an array of kernels.
     pub fn from_json(text: &str) -> Result<Self, FfiError> {
-        match serde_json::from_str::<Vec<TirKernel>>(text) {
-            Ok(list) => Ok(Self(list)),
+        let kernels = match serde_json::from_str::<Vec<TirKernel>>(text) {
+            Ok(list) => list,
             Err(as_list) => serde_json::from_str::<TirKernel>(text)
-                .map(|one| Self(vec![one]))
-                .map_err(|_| FfiError::Json(as_list.to_string())),
+                .map(|one| vec![one])
+                .map_err(|_| FfiError::Json(as_list.to_string()))?,
+        };
+        for (index, kernel) in kernels.iter().enumerate() {
+            kernel
+                .validate_numerical_shape()
+                .map_err(|message| FfiError::Backend {
+                    backend: "TIR",
+                    message: format!("invalid kernel {index}: {message}"),
+                })?;
         }
+        Ok(Self(kernels))
     }
 
     pub fn to_json(&self) -> String {
@@ -115,12 +125,14 @@ impl Kernels {
         })
     }
 
-    /// The dimension of a matvec kernel, the number of coefficients of a series, the
-    /// number of variables of a multivariate series.
+    /// The dimension of a matvec or sparse matrix kernel, the number of coefficients of a
+    /// series, the number of variables of a multivariate series, or the outputs of an
+    /// affine map.
     pub fn size(&self, index: usize) -> Result<usize, FfiError> {
         Ok(match self.get(index)? {
             TirKernel::AffineMap(map) => map.outputs.len(),
             TirKernel::MatVec { basis, .. } => basis.dim(),
+            TirKernel::SparseMatrix { dim, .. } => *dim,
             TirKernel::SeriesTable { coeffs, .. } => coeffs.len(),
             TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
                 vars.len()
@@ -148,6 +160,19 @@ impl Kernels {
                     basis.label,
                     basis.dim(),
                     terms.len()
+                )
+            }
+            TirKernel::SparseMatrix {
+                label,
+                basis_kind,
+                dim,
+                entries,
+                precision,
+            } => {
+                format!(
+                    "sparse matrix {label} ({basis_kind:?}, {dim} states), {} {} entries, {precision:?}",
+                    entries.len(),
+                    entries.kind_label()
                 )
             }
             TirKernel::SeriesTable { var, coeffs, err } => format!(
@@ -217,18 +242,13 @@ impl Kernels {
     }
 
     fn coefficient(kernel: &TirKernel, point: &[f64]) -> Result<f64, FfiError> {
-        let expected = match kernel {
-            TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
-                vars.len()
-            }
-            TirKernel::SeriesTable { .. } => 1,
-            other => {
-                return Err(FfiError::Kind {
-                    expected: "multivariate series",
-                    found: kind(other),
-                });
-            }
+        let Some(view) = kernel.series_view() else {
+            return Err(FfiError::Kind {
+                expected: "multivariate series",
+                found: kind(kernel),
+            });
         };
+        let expected = view.arity();
         if point.len() != expected {
             return Err(FfiError::Length {
                 expected,
@@ -241,52 +261,68 @@ impl Kernels {
                 backend: "TIR",
                 message,
             })?;
-        match kernel {
-            TirKernel::SeriesTable { .. } => kernel.eval_series_f64(point[0]),
-            _ => kernel.eval_multi_series_f64(point),
-        }
-        .ok_or_else(|| FfiError::Backend {
-            backend: "TIR",
-            message: "non-finite series input or result".into(),
-        })
+        kernel
+            .eval_series_f64_at(point)
+            .ok_or_else(|| FfiError::Backend {
+                backend: "TIR",
+                message: "non-finite series input or result".into(),
+            })
     }
 
-    /// `H · input` for a matvec kernel.
+    /// `H · input` for a matvec, sparse matrix, or affine map kernel.
     pub fn apply(&self, index: usize, input: &[f64]) -> Result<Vec<f64>, FfiError> {
         let kernel = self.get(index)?;
-        if let TirKernel::AffineMap(map) = kernel {
-            if input.len() != map.inputs.len() {
-                return Err(FfiError::Length {
-                    expected: map.inputs.len(),
-                    found: input.len(),
-                });
+        match kernel {
+            TirKernel::AffineMap(map) => {
+                if input.len() != map.inputs.len() {
+                    return Err(FfiError::Length {
+                        expected: map.inputs.len(),
+                        found: input.len(),
+                    });
+                }
+                map.evaluate(input).map_err(|message| FfiError::Backend {
+                    backend: "TIR",
+                    message,
+                })
             }
-            return map.evaluate(input).map_err(|message| FfiError::Backend {
-                backend: "TIR",
-                message,
-            });
+            TirKernel::MatVec {
+                basis, precision, ..
+            } => {
+                if *precision != Precision::F64 {
+                    return Err(FfiError::Precision);
+                }
+                if input.len() != basis.dim() {
+                    return Err(FfiError::Length {
+                        expected: basis.dim(),
+                        found: input.len(),
+                    });
+                }
+                kernel.apply_matvec_f64(input).ok_or(FfiError::Kind {
+                    expected: "real matvec kernel",
+                    found: "kernel with a complex action",
+                })
+            }
+            TirKernel::SparseMatrix { dim, precision, .. } => {
+                if *precision != Precision::F64 {
+                    return Err(FfiError::Precision);
+                }
+                if input.len() != *dim {
+                    return Err(FfiError::Length {
+                        expected: *dim,
+                        found: input.len(),
+                    });
+                }
+                kernel
+                    .apply_f64_checked(input)
+                    .map_err(|message| FfiError::Backend {
+                        backend: "TIR",
+                        message,
+                    })
+            }
+            other => Err(FfiError::Kind {
+                expected: "matvec or sparse matrix kernel",
+                found: kind(other),
+            }),
         }
-        let TirKernel::MatVec {
-            basis, precision, ..
-        } = kernel
-        else {
-            return Err(FfiError::Kind {
-                expected: "matvec kernel",
-                found: kind(kernel),
-            });
-        };
-        if *precision != Precision::F64 {
-            return Err(FfiError::Precision);
-        }
-        if input.len() != basis.dim() {
-            return Err(FfiError::Length {
-                expected: basis.dim(),
-                found: input.len(),
-            });
-        }
-        kernel.apply_matvec_f64(input).ok_or(FfiError::Kind {
-            expected: "real matvec kernel",
-            found: "kernel with a complex action",
-        })
     }
 }

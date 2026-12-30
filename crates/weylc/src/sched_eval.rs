@@ -48,7 +48,11 @@ pub struct ExpansionOrders {
 }
 
 impl Orders {
-    fn of(graph: &weyl_hir::DeriveGraph) -> Self {
+    fn of(
+        graph: &weyl_hir::DeriveGraph,
+        cluster_metadata: &BTreeMap<smol_str::SmolStr, Value>,
+        reached_orders: &BTreeMap<smol_str::SmolStr, u32>,
+    ) -> Self {
         let order = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
         // Include every fixed-parameter run and both particle sectors.
         let table_order = |table: &Value| {
@@ -68,27 +72,37 @@ impl Orders {
         for (_, node) in graph.nodes.iter() {
             let p = &node.params;
             let orders = match node.pass.as_str() {
-                "cluster.eval" => ExpansionOrders {
-                    order: [
-                        order(&p["reached_order"]),
-                        order(&p["one_particle"]["reached_order"]),
-                        table_order(&p["primary_table"]),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .min(),
-                    alt_order: if p["alt_trunc"].is_null() {
-                        None
-                    } else {
-                        Some(table_order(&p["multi_parameter"]).unwrap_or(0))
-                    },
-                },
+                "cluster.eval" => {
+                    let meta = cluster_metadata.get(&node.label);
+                    ExpansionOrders {
+                        order: [
+                            meta.and_then(|m| order(&m["reached_order"])),
+                            meta.and_then(|m| order(&m["one_particle"]["reached_order"])),
+                            meta.and_then(|m| table_order(&m["primary_table"])),
+                            reached_orders.get(&node.label).copied(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min(),
+                        alt_order: if p["alt_trunc"].is_null() {
+                            None
+                        } else {
+                            Some(
+                                meta.and_then(|m| table_order(&m["multi_parameter"]))
+                                    .unwrap_or(0),
+                            )
+                        },
+                    }
+                }
                 "pcut.double" => ExpansionOrders {
                     order: order(&p["pure_order"]),
                     alt_order: order(&p["total_order"]),
                 },
                 "sw.expand" | "pcut.operator" => ExpansionOrders {
-                    order: order(&p["order"]),
+                    order: reached_orders
+                        .get(&node.label)
+                        .copied()
+                        .or_else(|| order(&p["order"])),
                     alt_order: None,
                 },
                 _ => continue,
@@ -400,7 +414,8 @@ pub fn run_policy(
             Ok(run) => {
                 attempt.accepted = true;
                 if let Some(graph) = &run.graph {
-                    attempt.orders = Orders::of(graph);
+                    attempt.orders =
+                        Orders::of(graph, &run.cluster_metadata, &run.reached_orders);
                 }
                 let orders = &attempt.orders;
                 match published_document(&run.result) {
@@ -584,7 +599,11 @@ mod tests {
         let report = crate::CompileSession::from_source("combined.weyl", source)
             .run_pipeline()
             .unwrap();
-        let orders = Orders::of(&report.graph);
+        let orders = Orders::of(
+            &report.graph,
+            &report.artifacts.cluster_metadata,
+            &report.artifacts.reached_orders,
+        );
         assert_eq!(orders.expansions["First"].order, Some(4));
         assert_eq!(orders.expansions["Other"].order, Some(5));
     }

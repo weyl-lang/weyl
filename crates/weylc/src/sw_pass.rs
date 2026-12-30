@@ -333,17 +333,17 @@ fn bose_of(term: &weyl_hir::FermiTerm) -> Vec<(u32, u16, u16)> {
 /// reduction, real and imaginary monomial components form the operator basis.
 fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_tir::TirKernel> {
     use std::collections::BTreeMap;
-    use weyl_tir::{FermionMonomial, FermionOperator, TirKernel};
+    use weyl_tir::{ClusterMonomial, ClusterOperator, TirKernel};
     let vars: Vec<String> = effective.vars.iter().map(ToString::to_string).collect();
     let make =
-        |label: String, operator: Vec<FermionMonomial>, coefficients: Vec<(Vec<u32>, Rational)>| {
+        |label: String, operator: Vec<ClusterMonomial>, coefficients: Vec<(Vec<u32>, Rational)>| {
             let TirKernel::MultiSeriesTable { vars, terms, err } =
                 TirKernel::multi_series(vars.clone(), coefficients, err.clone())
             else {
                 unreachable!()
             };
             TirKernel::OperatorSeries {
-                operator: FermionOperator {
+                operator: ClusterOperator {
                     source: effective.name.to_string(),
                     label,
                     modes: effective.modes.iter().map(ToString::to_string).collect(),
@@ -386,7 +386,7 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
                     .collect();
                 let operator = basis
                     .iter()
-                    .map(|term| FermionMonomial {
+                    .map(|term| ClusterMonomial {
                         create: term.create.clone(),
                         annihilate: term.annihilate.clone(),
                         bose: bose_of(term),
@@ -441,7 +441,7 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
                 };
                 make(
                     format!("monomial_{index}"),
-                    vec![FermionMonomial {
+                    vec![ClusterMonomial {
                         create,
                         annihilate,
                         bose,
@@ -458,6 +458,10 @@ fn coefficient_kernels(effective: &EffectiveHamiltonian, err: &Err) -> Vec<weyl_
 
 fn model_for<'a>(cx: &'a PassCx, label: &str) -> Option<&'a SwModel> {
     cx.sir.fermi.iter().find(|m| m.name() == label)
+}
+
+fn original_model_for<'a>(cx: &'a PassCx, label: &str) -> Option<&'a SwModel> {
+    cx.original_sir().fermi.iter().find(|m| m.name() == label)
 }
 
 /// The model kind selects the flow in both finite and linked-cluster solvers.
@@ -526,7 +530,7 @@ impl Pass for SwExpandPass {
                 requested: opts.order,
                 stopped: None,
             };
-            let mut outcome = record(node, cx, cached, progress, t0);
+            let mut outcome = record(node, cx, cached, None, progress, t0);
             if let PassOutcome::Done { telemetry } = &mut outcome {
                 telemetry.hints.push(format!(
                     "reused {} expansion from elaboration cache",
@@ -545,7 +549,9 @@ impl Pass for SwExpandPass {
             return run_lattice(node, cx, numeric, lattice, &opts, p, t0);
         }
         match expand_finite(&model, &opts) {
-            Ok((effective, progress)) => record(node, cx, effective, progress, t0),
+            Ok((effective, progress, generator)) => {
+                record(node, cx, effective, generator, progress, t0)
+            }
             Err(diagnostic) => {
                 node.state = NodeState::Failed;
                 PassOutcome::Failed(diagnostic)
@@ -601,11 +607,12 @@ fn expand_in<W: ClusterWord, C: Expand<W>>(
     model: &FermiSwModel<C>,
     h0_params: &[smol_str::SmolStr],
     opts: &SwOptions,
-) -> Result<(EffectiveHamiltonian<C>, Progress), SwError> {
+) -> Result<(EffectiveHamiltonian<C>, Progress, weyl_hir::sir::SwTermSeries<C>), SwError> {
     let problem = sw_model::problem::<W, C>(model)?;
     let result = C::expand(model.kind, &problem, opts)?;
+    let generator = sw_model::write_series(model, &result.generator);
     let effective = assemble(model, h0_params, &result, None, opts)?;
-    Ok((effective, Progress::of(&result, opts.order)))
+    Ok((effective, Progress::of(&result, opts.order), generator))
 }
 
 /// The expansion of a cluster of fermion modes in a basis of definite symmetry.
@@ -613,7 +620,7 @@ fn expand_reduced(
     model: &FermiSwModel,
     symmetry: &weyl_hir::ClusterSymmetry,
     opts: &SwOptions,
-) -> Result<(EffectiveHamiltonian, Progress), Diagnostic> {
+) -> Result<(EffectiveHamiltonian, Progress, weyl_hir::sir::SwTermSeries), Diagnostic> {
     let failed = |err: SwError| sw_diagnostic(&model.name, model.kind, &err);
     // Symmetry first: what the group allows on P₀ is fixed before expanding.
     let ground = ground_space_bound(model);
@@ -638,8 +645,9 @@ fn expand_reduced(
         .with_help("the expansion broke a symmetry of H₀ and V; please report this")
     })?;
     reduced.seed_peak = (result.frame_order > 1).then_some(result.peak_terms);
+    let generator = sw_model::write_series(model, &result.generator);
     let effective = assemble(model, &[], &result, Some(reduced), opts).map_err(failed)?;
-    Ok((effective, Progress::of(&result, opts.order)))
+    Ok((effective, Progress::of(&result, opts.order), generator))
 }
 
 /// The expansion of a model on a finite cluster by its method, through the order of
@@ -648,7 +656,10 @@ fn expand_reduced(
 /// With boson modes `H₀` must be quadratic in them (`ω a†a`) for `ad_{H₀}` to have a
 /// finite rational spectrum on each monomial; the expansion reports an irrational or
 /// unbounded spectrum otherwise.
-fn expand_finite(model: &SwModel, opts: &SwOptions) -> Result<(SwEffective, Progress), Diagnostic> {
+fn expand_finite(
+    model: &SwModel,
+    opts: &SwOptions,
+) -> Result<(SwEffective, Progress, Option<weyl_hir::sir::SwTermSeries>), Diagnostic> {
     if model.lattice().is_some() {
         return Err(Diagnostic::error(
             DiagCode::E0412,
@@ -668,7 +679,10 @@ fn expand_finite(model: &SwModel, opts: &SwOptions) -> Result<(SwEffective, Prog
                 }
                 None => expand_in::<MixedWord, _>(m, &[], opts).map_err(failed),
             };
-            solved.map(|(e, progress)| (SwEffective::Numeric(e), progress))
+            solved.map(|(e, progress, generator)| {
+                let sw_gen = (m.kind == SwExpansionKind::SchriefferWolff).then_some(generator);
+                (SwEffective::Numeric(e), progress, sw_gen)
+            })
         }
         SwModel::Symbolic(m) => {
             let solved = if sw_model::is_fermionic(&m.data) {
@@ -676,11 +690,12 @@ fn expand_finite(model: &SwModel, opts: &SwOptions) -> Result<(SwEffective, Prog
             } else {
                 expand_in::<MixedWord, _>(&m.data, &m.h0_params, opts)
             };
-            let (data, progress) = solved.map_err(failed)?;
+            let (data, progress, _) = solved.map_err(failed)?;
             let h0_params = m.h0_params.clone();
             Ok((
                 SwEffective::Symbolic(Symbolic { h0_params, data }),
                 progress,
+                None,
             ))
         }
     }
@@ -749,7 +764,9 @@ pub fn effective_hamiltonian(model: &SwModel) -> ExpandOutcome {
         }
         return ExpandOutcome::Ready(ElaboratedExpansion::Lattice(Arc::new(expansion.completed)));
     }
-    match expand_finite(model, &opts).and_then(|result| complete(*model.kind(), result)) {
+    match expand_finite(model, &opts)
+        .and_then(|(effective, progress, _)| complete(*model.kind(), (effective, progress)))
+    {
         Ok(effective) => ExpandOutcome::Ready(ElaboratedExpansion::Finite(effective)),
         Err(diagnostic) => elaboration_failure(diagnostic),
     }
@@ -881,12 +898,11 @@ fn run_lattice(
         stopped,
     };
     let count = clusters.len();
-    if let Some(obj) = node.params.as_object_mut() {
-        obj.insert("clusters".into(), plan);
-    }
-    let mut outcome = record(node, cx, effective, progress, t0);
+    let mut outcome = record(node, cx, effective, None, progress, t0);
     cx.artifacts
         .insert_sw_clusters(model.name.clone(), clusters);
+    cx.artifacts
+        .insert_sw_cluster_plan(model.name.clone(), plan);
     if let PassOutcome::Done { telemetry } = &mut outcome {
         if reused {
             telemetry
@@ -965,19 +981,19 @@ fn one_particle_series(
     use weyl_hir::query::{Momentum, dispersion_points, dispersions, vacuum_densities, weights};
     use weyl_tir::TirKernel;
 
-    let dispersions: Vec<_> = dispersions(&cx.hir)
+    let dispersions: Vec<_> = dispersions(cx.hir())
         .into_iter()
         .filter(|d| d.operator == model.name)
         .collect();
-    let densities: Vec<_> = vacuum_densities(&cx.hir)
+    let densities: Vec<_> = vacuum_densities(cx.hir())
         .into_iter()
         .filter(|d| d.operator == model.name)
         .collect();
-    let weights: Vec<_> = weights(&cx.hir)
+    let weights: Vec<_> = weights(cx.hir())
         .into_iter()
         .filter(|w| w.operator == model.name)
         .collect();
-    let struct_factors: Vec<_> = weyl_hir::query::structure_factors(&cx.hir)
+    let struct_factors: Vec<_> = weyl_hir::query::structure_factors(cx.hir())
         .into_iter()
         .filter(|s| s.operator == model.name)
         .collect();
@@ -1025,7 +1041,7 @@ fn one_particle_series(
             sector.vacuum.clone(),
         ));
     }
-    let points = dispersion_points(&cx.hir);
+    let points = dispersion_points(cx.hir());
     for d in &dispersions {
         for (&(x, y), coeffs) in sector.hops.iter().filter(|(d, _)| forward(&[d.0, d.1])) {
             for (imaginary, part) in complex_parts(coeffs) {
@@ -1108,7 +1124,7 @@ fn one_particle_series(
         .host
         .as_ref()
         .and_then(|host| {
-            cx.hir.items.iter().find_map(|(_, item)| {
+            cx.hir().items.iter().find_map(|(_, item)| {
                 if let weyl_hir::Item::Given(g) = item
                     && g.names.iter().any(|n| n == host)
                     && let weyl_hir::GivenIdentity::Lattice(spec) = &g.identity
@@ -1210,15 +1226,13 @@ fn one_particle_series(
             kernel,
         });
     }
-    if let Some(obj) = node.params.as_object_mut() {
-        obj.insert(
-            "one_particle".into(),
-            serde_json::json!({
-                "level_states": sector.multiplicity,
-                "max_displacement": sector.hops.keys().map(|d| d.0.abs().max(d.1.abs())).max().unwrap_or(0),
-            }),
-        );
-    }
+    cx.artifacts.insert_sw_one_particle(
+        model.name.clone(),
+        serde_json::json!({
+            "level_states": sector.multiplicity,
+            "max_displacement": sector.hops.keys().map(|d| d.0.abs().max(d.1.abs())).max().unwrap_or(0),
+        }),
+    );
     Ok(())
 }
 
@@ -1310,6 +1324,7 @@ fn record(
     node: &mut PassNode,
     cx: &mut PassCx,
     effective: SwEffective,
+    generator: Option<weyl_hir::sir::SwTermSeries>,
     progress: Progress,
     t0: Instant,
 ) -> PassOutcome {
@@ -1320,27 +1335,20 @@ fn record(
         stopped,
     } = progress;
     let reached = *effective.order();
+    let op_name = effective.name().clone();
     // A fallback can extend this run. Combine its actual remainder with the
     // source contract, not with the lower order left on the node by a prior run.
     node.out_err.trunc = cx
-        .hir
+        .hir()
         .types
         .named_types
         .get(&node.label)
         .map_or_else(|| trunc.clone(), |typed| typed.err.trunc.join(&trunc));
-    if let Some(obj) = node.params.as_object_mut() {
-        obj.insert("order".into(), serde_json::json!(effective.order()));
-        if stopped.is_some() {
-            obj.insert("requested_order".into(), serde_json::json!(requested));
-        } else {
-            obj.remove("requested_order");
-        }
-        obj.insert(
-            "energy_transfers".into(),
-            serde_json::json!(effective.transfers()),
-        );
+    cx.artifacts.remove_operator(&op_name);
+    cx.artifacts.insert_reached_order(op_name.clone(), reached);
+    if let Some(gen_series) = generator {
+        cx.artifacts.insert_sw_generator(op_name, gen_series);
     }
-    cx.artifacts.remove_operator(effective.name());
     // A kernel holds numbers; a series over symbolic energy scales has none.
     if let Ok(numeric) = effective.numeric() {
         cx.artifacts
@@ -1400,8 +1408,8 @@ impl Pass for SwSpectrumOraclePass {
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t0 = Instant::now();
         let (Some(model), Some(effective)) = (
-            model_for(cx, &p.target),
-            cx.effective.iter().find(|e| *e.name() == p.target),
+            original_model_for(cx, &p.target).cloned(),
+            cx.effective.iter().find(|e| *e.name() == p.target).cloned(),
         ) else {
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore {
@@ -1417,12 +1425,15 @@ impl Pass for SwSpectrumOraclePass {
                 effective.order(),
                 p.target
             );
-            cx.artifacts.push_verdict((
-                Self::NAME.into(),
-                Verdict::Inconclusive {
-                    cause: weyl_oracle::InconclusiveCause::ResourceLimit,
-                    reason: reason.clone(),
-                },
+            let v = Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::ResourceLimit,
+                reason: reason.clone(),
+            };
+            cx.artifacts.push_verdict((Self::NAME.into(), v.clone()));
+            cx.artifacts.push_verification(v.to_record(
+                p.target.clone(),
+                weyl_oracle::VerifierKind::SwSpectrum,
+                Self::NAME,
             ));
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore { hint: reason };
@@ -1433,19 +1444,30 @@ impl Pass for SwSpectrumOraclePass {
         let effective = if order < *effective.order() {
             Cow::Owned(effective.through_order(order))
         } else {
-            Cow::Borrowed(effective)
+            Cow::Borrowed(&effective)
         };
         let lattice_check = model.lattice().is_some();
         if lattice_check && p.diagonalize {
-            node.state = NodeState::Failed;
-            return PassOutcome::Failed(weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::Unsupported).diagnostic(
-                format!(
-                    "`{}` is an effective Hamiltonian per unit cell of a lattice; exact diagonalization compares on a finite cluster",
-                    p.target
+            let message = format!(
+                "`{}` is an effective Hamiltonian per unit cell of a lattice; exact diagonalization compares on a finite cluster",
+                p.target
+            );
+            cx.artifacts.push_verification(
+                weyl_types::verdict::VerificationRecord::fail(
+                    p.target.clone(),
+                    weyl_types::verdict::VerifierKind::SwDiagonalization,
+                    "oracle.sw_diagonalization",
+                    weyl_types::verdict::FailureKind::ContractViolated,
+                    message.clone(),
                 ),
-            ));
+            );
+            node.state = NodeState::Failed;
+            return PassOutcome::Failed(
+                weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::Unsupported)
+                    .diagnostic(message),
+            );
         }
-        let clusters = cx.sw_clusters.get(model.name().as_str());
+        let clusters = cx.sw_clusters.get(model.name().as_str()).cloned();
         if lattice_check && clusters.is_none() {
             node.state = NodeState::Pending;
             return PassOutcome::NeedsMore {
@@ -1455,7 +1477,7 @@ impl Pass for SwSpectrumOraclePass {
                 ),
             };
         }
-        let samples = match checked_points(model, &effective, p) {
+        let samples = match checked_points(&model, &effective, p) {
             Ok(samples) => samples,
             Err(diagnostic) => {
                 node.state = NodeState::Failed;
@@ -1471,49 +1493,50 @@ impl Pass for SwSpectrumOraclePass {
         let mut tested_h0_points: Vec<&[(String, Rational)]> = Vec::new();
         let mut failed_h0_point: Option<&[(String, Rational)]> = None;
         let mut assembly = None;
-        let (verdict, report, footprint, footprint_report) = match (clusters, *model.lattice()) {
-            (Some(clusters), Some(lattice)) => {
-                let checked = check_clusters(clusters, order);
-                assembly = Some(weyl_oracle::sw::check_lattice_assembly(
-                    check_model,
-                    lattice,
-                    check_eff,
-                    clusters,
-                    order,
-                ));
-                checked
-            }
-            _ => {
-                let mut worst = check_cluster(check_model, check_eff);
-                for (at, sample) in samples.iter().enumerate() {
-                    let checked = if at == 0 {
-                        None
-                    } else {
-                        Some(check_cluster(&sample.model, &sample.effective))
-                    };
-                    let (v, _, f, _) = checked.as_ref().unwrap_or(&worst);
-                    let failed = matches!(v, Verdict::Fail(_)) || matches!(f, Verdict::Fail(_));
-                    if !sample.h0_at.is_empty() {
-                        tested_h0_points.push(&sample.h0_at);
-                        if failed {
-                            failed_h0_point = Some(&sample.h0_at);
-                        }
-                    }
-                    if let Some((v, r, f, fr)) = checked {
-                        if severity(&v) > severity(&worst.0) {
-                            (worst.0, worst.1) = (v, r);
-                        }
-                        if severity(&f) > severity(&worst.2) {
-                            (worst.2, worst.3) = (f, fr);
-                        }
-                    }
-                    if failed {
-                        break;
-                    }
+        let (verdict, report, footprint, footprint_report) =
+            match (clusters.as_deref(), *model.lattice()) {
+                (Some(clusters), Some(lattice)) => {
+                    let checked = check_clusters(clusters, order, cx.deadline);
+                    assembly = Some(weyl_oracle::sw::check_lattice_assembly(
+                        check_model,
+                        lattice,
+                        check_eff,
+                        clusters,
+                        order,
+                    ));
+                    checked
                 }
-                worst
-            }
-        };
+                _ => {
+                    let mut worst = check_cluster(check_model, check_eff, cx.deadline);
+                    for (at, sample) in samples.iter().enumerate() {
+                        let checked = if at == 0 {
+                            None
+                        } else {
+                            Some(check_cluster(&sample.model, &sample.effective, cx.deadline))
+                        };
+                        let (v, _, f, _) = checked.as_ref().unwrap_or(&worst);
+                        let failed = matches!(v, Verdict::Fail(_)) || matches!(f, Verdict::Fail(_));
+                        if !sample.h0_at.is_empty() {
+                            tested_h0_points.push(&sample.h0_at);
+                            if failed {
+                                failed_h0_point = Some(&sample.h0_at);
+                            }
+                        }
+                        if let Some((v, r, f, fr)) = checked {
+                            if verdict_supersedes(&worst.0, &v) {
+                                (worst.0, worst.1) = (v, r);
+                            }
+                            if verdict_supersedes(&worst.2, &f) {
+                                (worst.2, worst.3) = (f, fr);
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                    }
+                    worst
+                }
+            };
         let label = |v: &Verdict| match v {
             Verdict::Pass => "pass",
             Verdict::Fail(_) => "fail",
@@ -1525,17 +1548,95 @@ impl Pass for SwSpectrumOraclePass {
             Verdict::Inconclusive { reason, .. } => Some(format!("footprint criterion: {reason}")),
             _ => None,
         };
-        let spectrum_status = label(&verdict);
-        let verdict = match assembly {
-            Some(v) if severity(&v) > severity(&verdict) => v,
-            _ => verdict,
+        let spectrum_verdict = crate::pass::comparison_verdict(verdict, p.order, order);
+        let spectrum_status = label(&spectrum_verdict);
+        let verdict = combine_sw_verdicts(spectrum_verdict.clone(), assembly.as_ref(), &footprint);
+        let status = label(&verdict);
+        let first_bad_order = match &verdict {
+            Verdict::Fail(d) => d.first_bad_order,
+            _ => None,
         };
-        let verdict = match (verdict, footprint) {
-            (Verdict::Fail(d), _) => Verdict::Fail(d),
-            (_, Verdict::Fail(d)) => Verdict::Fail(d),
-            (v, _) => v,
+        let format_h0_pt = |pts: &[(String, Rational)]| -> String {
+            pts.iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
-        let verdict = crate::pass::comparison_verdict(verdict, p.order, order);
+        let h0_scope_labels: Vec<String> = tested_h0_points
+            .iter()
+            .map(|pts| format_h0_pt(pts))
+            .collect();
+        let failed_h0_label = failed_h0_point.map(format_h0_pt);
+        let mut h0_hints = Vec::new();
+        if !h0_scope_labels.is_empty() {
+            if let Some(ref fail_pt) = failed_h0_label {
+                h0_hints.push(format!(
+                    "symbolic H₀ checked at specialization(s): {} (failed at {fail_pt})",
+                    h0_scope_labels.join("; ")
+                ));
+            } else if status == "pass" {
+                h0_hints.push(format!(
+                    "symbolic H₀ verified at specialization(s): {}",
+                    h0_scope_labels.join("; ")
+                ));
+            } else {
+                h0_hints.push(format!(
+                    "symbolic H₀ checked at specialization(s): {} ({status})",
+                    h0_scope_labels.join("; ")
+                ));
+            }
+        }
+        let oracle_scope = if h0_scope_labels.is_empty() {
+            "modular trace identities and H₀ manifold splitting moments".to_string()
+        } else {
+            format!(
+                "modular trace identities and H₀ manifold splitting moments at H₀ specialization(s): {}",
+                h0_scope_labels.join("; ")
+            )
+        };
+        let mut spectrum_notes = h0_hints.clone();
+        match &verdict {
+            Verdict::Fail(d) => spectrum_notes.push(d.message.clone()),
+            Verdict::Inconclusive { reason, .. } => spectrum_notes.push(reason.clone()),
+            Verdict::Pass => {}
+        }
+        if let Some(note) = &footprint_note {
+            spectrum_notes.push(note.clone());
+        }
+        // Publish completed SW subcheck evidence BEFORE running optional diagonalization
+        // so a diagonalization failure never discards SwSpectrum/SwFootprint/SwLattice records.
+        let mut spectrum_rec = spectrum_verdict.to_record(
+            p.target.clone(),
+            weyl_oracle::VerifierKind::SwSpectrum,
+            Self::NAME,
+        );
+        spectrum_rec.coverage = Some(oracle_scope.clone());
+        spectrum_rec.notes = spectrum_notes;
+        cx.artifacts.push_verification(spectrum_rec);
+
+        let mut footprint_rec = footprint.to_record(
+            p.target.clone(),
+            weyl_oracle::VerifierKind::SwFootprint,
+            "oracle.sw_footprint",
+        );
+        footprint_rec.coverage = Some(format!(
+            "connected support footprint check ({} monomials, {} footprints, max support {})",
+            footprint_report.monomials, footprint_report.footprints, footprint_report.largest
+        ));
+        cx.artifacts.push_verification(footprint_rec);
+
+        if let Some(ref assembly_verdict) = assembly {
+            let mut lattice_rec = assembly_verdict.to_record(
+                p.target.clone(),
+                weyl_oracle::VerifierKind::SwLattice,
+                "oracle.sw_lattice",
+            );
+            lattice_rec.coverage = Some(format!(
+                "linked-cluster lattice assembly through order {order}"
+            ));
+            cx.artifacts.push_verification(lattice_rec);
+        }
+
         let numerical = if p.diagonalize {
             let result = (|| -> Result<_, String> {
                 let ed_at: Vec<&(String, String)> =
@@ -1558,8 +1659,42 @@ impl Pass for SwSpectrumOraclePass {
                 weyl_oracle::sw::diagonalize_sw(check_model, check_eff, value)
             })();
             match result {
-                Ok(error) => Some(error),
+                Ok(error) => {
+                    cx.artifacts.push_verification(
+                        weyl_types::verdict::VerificationRecord::pass(
+                            p.target.clone(),
+                            weyl_types::verdict::VerifierKind::SwDiagonalization,
+                            "oracle.sw_diagonalization",
+                        )
+                        .with_coverage(format!(
+                            "SW ED at {} = {} (max spectral error {:.6e}, {} levels)",
+                            error.parameter, error.value, error.max_error, error.levels
+                        )),
+                    );
+                    Some(error)
+                }
                 Err(message) => {
+                    cx.artifacts.push_verification(
+                        weyl_types::verdict::VerificationRecord::fail(
+                            p.target.clone(),
+                            weyl_types::verdict::VerifierKind::SwDiagonalization,
+                            "oracle.sw_diagonalization",
+                            weyl_types::verdict::FailureKind::ContractViolated,
+                            message.clone(),
+                        ),
+                    );
+                    cx.artifacts
+                        .push_verdict((Self::NAME.to_string(), verdict.clone()));
+                    let mut rec = TelemetryRecord::done(
+                        &cx.run_id,
+                        Self::NAME,
+                        &node.out_err,
+                        t0.elapsed().as_millis() as u64,
+                    );
+                    rec.status = "fail".to_string();
+                    rec.hints.extend(h0_hints);
+                    rec.hints.push(message.clone());
+                    cx.telemetry.push(rec);
                     node.state = NodeState::Failed;
                     return PassOutcome::Failed(
                         weyl_syntax::ClaimFailure::Undecided(weyl_syntax::ClaimCause::NormalForm)
@@ -1569,11 +1704,6 @@ impl Pass for SwSpectrumOraclePass {
             }
         } else {
             None
-        };
-        let status = label(&verdict);
-        let first_bad_order = match &verdict {
-            Verdict::Fail(d) => d.first_bad_order,
-            _ => None,
         };
         let mut rec = TelemetryRecord::done(
             &cx.run_id,
@@ -1586,7 +1716,7 @@ impl Pass for SwSpectrumOraclePass {
         if let Some(mut error) = numerical {
             error.h0_at = specialized_h0_at.clone();
             if !verdict.is_pass() {
-                error.certified_bound = None;
+                error.remainder_estimate = None;
             }
             if let Some(previous) = cx.spectral_errors.iter().rev().find(|e| {
                 e.target == error.target && e.order == error.order && e.h0_at == error.h0_at
@@ -1609,9 +1739,9 @@ impl Pass for SwSpectrumOraclePass {
                 rec.hints
                     .push(format!("observed spectral remainder order: {order:.3}"));
             }
-            if let Some(b) = &error.certified_bound {
+            if let Some(b) = &error.remainder_estimate {
                 rec.hints.push(format!(
-                    "certified SW remainder bound [{}] at {} = {}: ≤ {:.6e} (Δ = {}, ‖V‖₁ ≤ {}, C = {})",
+                    "Rust exact-rational SW remainder estimate [{}] at {} = {}: ≤ {:.6e} (Δ = {}, ‖V‖₁ ≤ {}, C = {}; not Lean-verified)",
                     error.target,
                     error.parameter,
                     error.value,
@@ -1650,43 +1780,7 @@ impl Pass for SwSpectrumOraclePass {
                 "verdict":"inconclusive",
             }));
         }
-        let format_h0_pt = |pts: &[(String, Rational)]| -> String {
-            pts.iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let h0_scope_labels: Vec<String> = tested_h0_points
-            .iter()
-            .map(|pts| format_h0_pt(pts))
-            .collect();
-        let failed_h0_label = failed_h0_point.map(format_h0_pt);
-        if !h0_scope_labels.is_empty() {
-            if let Some(ref fail_pt) = failed_h0_label {
-                rec.hints.push(format!(
-                    "symbolic H₀ checked at specialization(s): {} (failed at {fail_pt})",
-                    h0_scope_labels.join("; ")
-                ));
-            } else if status == "pass" {
-                rec.hints.push(format!(
-                    "symbolic H₀ verified at specialization(s): {}",
-                    h0_scope_labels.join("; ")
-                ));
-            } else {
-                rec.hints.push(format!(
-                    "symbolic H₀ checked at specialization(s): {} ({status})",
-                    h0_scope_labels.join("; ")
-                ));
-            }
-        }
-        let oracle_scope = if h0_scope_labels.is_empty() {
-            "modular trace identities and H₀ manifold splitting moments".to_string()
-        } else {
-            format!(
-                "modular trace identities and H₀ manifold splitting moments at H₀ specialization(s): {}",
-                h0_scope_labels.join("; ")
-            )
-        };
+        rec.hints.extend(h0_hints);
         rec.oracle = Some(OracleTelemetry {
             kind: "sw_spectrum".to_string(),
             verdict: status.to_string(),
@@ -1738,6 +1832,7 @@ impl Pass for SwSpectrumOraclePass {
             .push_verdict((Self::NAME.to_string(), verdict.clone()));
         if let Verdict::Fail(diag) = verdict {
             node.state = NodeState::Failed;
+            cx.telemetry.push(rec);
             return PassOutcome::Failed(diag.to_compiler_diagnostic());
         }
         node.state = NodeState::Done;
@@ -1865,26 +1960,64 @@ type ClusterCheck = (
 );
 
 /// The spectrum and the footprint criterion on one finite cluster.
-fn check_cluster(model: &FermiSwModel, effective: &EffectiveHamiltonian) -> ClusterCheck {
-    let (verdict, report) = weyl_oracle::sw::check_sw_spectrum(model, effective);
-    let (footprint, footprint_report) = weyl_oracle::sw::check_sw_footprint(model, effective);
+fn check_cluster(
+    model: &FermiSwModel,
+    effective: &EffectiveHamiltonian,
+    deadline: Option<Instant>,
+) -> ClusterCheck {
+    let (verdict, report) =
+        weyl_oracle::sw::check_sw_spectrum_with_budget(model, effective, deadline);
+    let (footprint, footprint_report) =
+        weyl_oracle::sw::check_sw_footprint_with_budget(model, effective, deadline);
     (verdict, report, footprint, footprint_report)
 }
 
-fn severity(verdict: &Verdict) -> u8 {
+fn verdict_status(verdict: &Verdict) -> weyl_types::verdict::VerificationStatus {
+    use weyl_types::verdict::VerificationStatus;
     match verdict {
-        Verdict::Pass => 0,
-        Verdict::Inconclusive { .. } => 1,
-        Verdict::Fail(_) => 2,
+        Verdict::Pass => VerificationStatus::Pass,
+        Verdict::Fail(_) => VerificationStatus::Fail,
+        Verdict::Inconclusive { .. } => VerificationStatus::Inconclusive,
     }
+}
+
+/// Whether `candidate` strictly raises the monotonic [`VerificationStatus`] lattice above `current`.
+fn verdict_supersedes(current: &Verdict, candidate: &Verdict) -> bool {
+    let cur = verdict_status(current);
+    let next = verdict_status(candidate);
+    cur.combine(next) != cur
+}
+
+/// Monotonically combine SW sub-verdicts via [`VerificationStatus::combine`]
+/// (`Fail` > `Inconclusive` > `Pass`), never swallowing a `SwFootprint` or `SwLattice`
+/// inconclusive outcome as `Pass`.
+fn combine_sw_verdicts(
+    spectrum: Verdict,
+    assembly: Option<&Verdict>,
+    footprint: &Verdict,
+) -> Verdict {
+    let mut combined = spectrum;
+    if let Some(a) = assembly
+        && verdict_supersedes(&combined, a)
+    {
+        combined = a.clone();
+    }
+    if verdict_supersedes(&combined, footprint) {
+        combined = footprint.clone();
+    }
+    combined
 }
 
 /// The spectrum and footprint criteria on every finite cluster of a lattice expansion,
 /// through `order`: the first failure, else the first inconclusive verdict, else a pass;
 /// the reports add up.
-fn check_clusters(clusters: &[(FermiSwModel, EffectiveHamiltonian)], order: u32) -> ClusterCheck {
+fn check_clusters(
+    clusters: &[(FermiSwModel, EffectiveHamiltonian)],
+    order: u32,
+    deadline: Option<Instant>,
+) -> ClusterCheck {
     let merge = |total: &mut Verdict, one: Verdict| {
-        if severity(&one) > severity(total) {
+        if verdict_supersedes(total, &one) {
             *total = one;
         }
     };
@@ -1893,12 +2026,21 @@ fn check_clusters(clusters: &[(FermiSwModel, EffectiveHamiltonian)], order: u32)
     let mut report = weyl_oracle::sw::SwSpectrumReport::default();
     let mut footprint_report = weyl_oracle::sw::FootprintReport::default();
     for (model, effective) in clusters {
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            let timeout = Verdict::Inconclusive {
+                cause: weyl_oracle::InconclusiveCause::ResourceLimit,
+                reason: "session budget deadline reached during lattice SW cluster verification"
+                    .to_string(),
+            };
+            merge(&mut verdict, timeout);
+            break;
+        }
         let effective = if order < effective.order {
             Cow::Owned(effective.through_order(order))
         } else {
             Cow::Borrowed(effective)
         };
-        let (v, r, f, fr) = check_cluster(model, &effective);
+        let (v, r, f, fr) = check_cluster(model, &effective, deadline);
         merge(&mut verdict, v);
         report.blocks += r.blocks;
         report.largest_block = report.largest_block.max(r.largest_block);
@@ -1914,6 +2056,413 @@ fn check_clusters(clusters: &[(FermiSwModel, EffectiveHamiltonian)], order: u32)
         footprint_report.largest = footprint_report.largest.max(fr.largest);
     }
     (verdict, report, footprint, footprint_report)
+}
+
+/// Outcome of attempting Lean algebraic certification (`WeylLib.SchriefferWolff`) on
+/// one finite Schrieffer–Wolff expansion.
+pub(crate) enum SwLeanOutcome {
+    /// Outside the small-cluster (`dim <= 8`) finite numeric rational single-parameter domain.
+    OutsideDomain,
+    /// Lean kernel verified every distinct nontrivial invariant block with only standard axioms.
+    Verified { coverage: String, notes: Vec<String> },
+    /// Model is within the Lean SW domain, but the Lean project/toolchain is unavailable.
+    Unavailable(String),
+    /// Lean kernel (or invariant-subspace check) rejected the submitted SW witnesses.
+    Rejected(String),
+}
+
+type RatMatrix = Vec<Vec<Rational>>;
+
+fn sw_mat_zero(dim: usize) -> RatMatrix {
+    vec![vec![Rational::zero(); dim]; dim]
+}
+
+fn sw_mat_identity(dim: usize) -> RatMatrix {
+    let mut m = sw_mat_zero(dim);
+    for (i, row) in m.iter_mut().enumerate() {
+        row[i] = Rational::one();
+    }
+    m
+}
+
+fn sw_mat_add(a: &[Vec<Rational>], b: &[Vec<Rational>]) -> RatMatrix {
+    a.iter()
+        .zip(b)
+        .map(|(ra, rb)| ra.iter().zip(rb).map(|(x, y)| x + y).collect())
+        .collect()
+}
+
+fn sw_mat_div_u64(a: &[Vec<Rational>], denom: u64) -> RatMatrix {
+    let d = Rational::from_u64(denom);
+    a.iter()
+        .map(|row| row.iter().map(|x| x / &d).collect())
+        .collect()
+}
+
+fn sw_mat_mul(a: &[Vec<Rational>], b: &[Vec<Rational>]) -> RatMatrix {
+    let d = a.len();
+    let mut out = sw_mat_zero(d);
+    for i in 0..d {
+        for k in 0..d {
+            if a[i][k].is_zero() {
+                continue;
+            }
+            for j in 0..d {
+                if b[k][j].is_zero() {
+                    continue;
+                }
+                let prod = &a[i][k] * &b[k][j];
+                out[i][j] = &out[i][j] + &prod;
+            }
+        }
+    }
+    out
+}
+
+fn sw_series_mul(a: &[RatMatrix], b: &[RatMatrix], max_order: usize, dim: usize) -> Vec<RatMatrix> {
+    let mut out = vec![sw_mat_zero(dim); max_order + 1];
+    for (k, slot) in out.iter_mut().enumerate() {
+        for j in 0..=k {
+            if let (Some(aj), Some(bkj)) = (a.get(j), b.get(k - j)) {
+                let prod = sw_mat_mul(aj, bkj);
+                *slot = sw_mat_add(slot, &prod);
+            }
+        }
+    }
+    out
+}
+
+/// Truncated matrix exponential `U(ε) = ∑_{m=0}^{max_order} S(ε)^m / m!` for `S(0) = 0`.
+fn sw_series_exp(s: &[RatMatrix], max_order: usize, dim: usize) -> Vec<RatMatrix> {
+    let mut result = vec![sw_mat_zero(dim); max_order + 1];
+    result[0] = sw_mat_identity(dim);
+    let mut power = vec![sw_mat_zero(dim); max_order + 1];
+    power[0] = sw_mat_identity(dim);
+    for m in 1..=max_order {
+        let next_power = sw_series_mul(&power, s, max_order, dim);
+        power = next_power
+            .iter()
+            .map(|mat| sw_mat_div_u64(mat, m as u64))
+            .collect();
+        for (acc, term) in result.iter_mut().zip(&power).skip(m) {
+            *acc = sw_mat_add(acc, term);
+        }
+    }
+    result
+}
+
+/// Exact rational action of one normal-ordered term on a basis state of `nf` fermion modes
+/// (bits `0..nf`) and `ns` spin-1/2 sites (bits `nf..nf+ns`, `0 = ↑`, `1 = ↓`).
+fn act_fermi_spin_half(
+    term: &weyl_hir::FermiTerm,
+    state: u64,
+    nf: usize,
+    ns: usize,
+) -> Option<(u64, Rational)> {
+    if !term.bose.is_empty() || !term.coeff.im.is_zero() {
+        return None;
+    }
+    let mut s = state;
+    for f in term.spin.iter().rev() {
+        let spin_idx = f.spin as usize;
+        if spin_idx >= ns {
+            return None;
+        }
+        let bit = nf + spin_idx;
+        let j = ((s >> bit) & 1) as i16;
+        if 1 - 2 * j != f.m2 {
+            return None;
+        }
+        let new_j = j - f.shift;
+        if !(0..=1).contains(&new_j) {
+            return None;
+        }
+        s = (s & !(1u64 << bit)) | ((new_j as u64) << bit);
+    }
+    let mut negative = false;
+    for &m in term.annihilate.iter().rev() {
+        if m as usize >= nf || (s >> m) & 1 == 0 {
+            return None;
+        }
+        negative ^= (s & ((1u64 << m) - 1)).count_ones() & 1 == 1;
+        s &= !(1u64 << m);
+    }
+    for &m in term.create.iter().rev() {
+        if m as usize >= nf || (s >> m) & 1 == 1 {
+            return None;
+        }
+        negative ^= (s & ((1u64 << m) - 1)).count_ones() & 1 == 1;
+        s |= 1u64 << m;
+    }
+    let c = if negative {
+        -term.coeff.re.clone()
+    } else {
+        term.coeff.re.clone()
+    };
+    Some((s, c))
+}
+
+fn build_block_matrix(
+    terms: &[weyl_hir::FermiTerm],
+    basis: &[u64],
+    nf: usize,
+    ns: usize,
+) -> Result<RatMatrix, String> {
+    let dim = basis.len();
+    let mut mat = sw_mat_zero(dim);
+    for (col, &state) in basis.iter().enumerate() {
+        let mut images = std::collections::BTreeMap::<u64, Rational>::new();
+        for term in terms {
+            if let Some((img, c)) = act_fermi_spin_half(term, state, nf, ns) {
+                let slot = images.entry(img).or_insert_with(Rational::zero);
+                *slot = slot.clone() + c;
+            }
+        }
+        for (img, val) in images {
+            if val.is_zero() {
+                continue;
+            }
+            let Some(row) = basis.iter().position(|&b| b == img) else {
+                return Err(format!(
+                    "operator couples state {state:#b} outside invariant block to {img:#b}"
+                ));
+            };
+            mat[row][col] = val;
+        }
+    }
+    Ok(mat)
+}
+
+fn mat_is_zero(m: &[Vec<Rational>]) -> bool {
+    m.iter().all(|row| row.iter().all(Rational::is_zero))
+}
+
+/// Certify a finite numeric rational single-parameter SW expansion directly in Lean's kernel
+/// via [`weyl_lean::sw::SwAlgebraicCert::verify_submitted`], constructing `h0_diag` and `h_orders`
+/// from the immutable `original_sir` model and `u_orders = exp(S)` / `e_orders` from the submitted
+/// generator and effective Hamiltonian.
+pub(crate) fn certify_sw_in_lean(
+    project: &weyl_lean::lean::LeanProject,
+    model: &SwModel,
+    effective: &SwEffective,
+    generator: Option<&weyl_hir::sir::SwTermSeries>,
+) -> SwLeanOutcome {
+    let (SwModel::Numeric(model), SwEffective::Numeric(eff), Some(gen_series)) =
+        (model, effective, generator)
+    else {
+        return SwLeanOutcome::OutsideDomain;
+    };
+    if model.lattice.is_some()
+        || model.kind != SwExpansionKind::SchriefferWolff
+        || model.perturbations.len() != 1
+        || eff.vars.len() != 1
+        || eff.vars[0] != model.perturbations[0].0
+        || !model.bose_modes.is_empty()
+        || !model.physical.is_empty()
+        || !model.spins.iter().all(|s| s.two_s == 1)
+        || eff.order == 0
+    {
+        return SwLeanOutcome::OutsideDomain;
+    }
+    let nf = model.modes.len();
+    let ns = model.spins.len();
+    let n_bits = nf + ns;
+    if n_bits == 0 || n_bits > 6 {
+        return SwLeanOutcome::OutsideDomain;
+    }
+    let all_real = |terms: &[weyl_hir::FermiTerm]| terms.iter().all(|t| t.coeff.im.is_zero());
+    if !all_real(&model.h0)
+        || !all_real(&model.perturbations[0].1)
+        || !model.higher.iter().all(|(_, ts)| all_real(ts))
+        || !gen_series.iter().all(|(_, ts)| all_real(ts))
+        || !eff.terms.iter().all(|(_, ts)| all_real(ts))
+    {
+        return SwLeanOutcome::OutsideDomain;
+    }
+    let full_dim = 1usize << n_bits;
+    // Check that H₀ is strictly diagonal in the occupation / spin-z basis.
+    let mut full_h0 = vec![Rational::zero(); full_dim];
+    for col in 0..full_dim {
+        let state = col as u64;
+        let mut images = std::collections::BTreeMap::<u64, Rational>::new();
+        for term in &model.h0 {
+            if let Some((img, c)) = act_fermi_spin_half(term, state, nf, ns) {
+                let slot = images.entry(img).or_insert_with(Rational::zero);
+                *slot = slot.clone() + c;
+            }
+        }
+        for (img, val) in images {
+            if val.is_zero() {
+                continue;
+            }
+            if img != state {
+                return SwLeanOutcome::OutsideDomain;
+            }
+            full_h0[col] = val;
+        }
+    }
+
+    // Build invariant blocks of size ≤ 8 (the full space when full_dim ≤ 8, else
+    // perturbation-connected components of the occupation/spin-z basis).
+    let blocks: Vec<Vec<u64>> = if full_dim <= 8 {
+        vec![(0..full_dim as u64).collect()]
+    } else {
+        let mut adj = vec![Vec::<usize>::new(); full_dim];
+        let mut add_edges = |terms: &[weyl_hir::FermiTerm]| {
+            for col in 0..full_dim {
+                let state = col as u64;
+                let mut images = std::collections::BTreeMap::<u64, Rational>::new();
+                for term in terms {
+                    if let Some((img, c)) = act_fermi_spin_half(term, state, nf, ns) {
+                        let slot = images.entry(img).or_insert_with(Rational::zero);
+                        *slot = slot.clone() + c;
+                    }
+                }
+                for (img, val) in images {
+                    if !val.is_zero() && img != state {
+                        let row = img as usize;
+                        adj[col].push(row);
+                        adj[row].push(col);
+                    }
+                }
+            }
+        };
+        add_edges(&model.perturbations[0].1);
+        for (exp, terms) in &model.higher {
+            if exp.len() == 1 && exp[0] >= 1 {
+                add_edges(terms);
+            }
+        }
+        let mut visited = vec![false; full_dim];
+        let mut comps = Vec::new();
+        for start in 0..full_dim {
+            if visited[start] {
+                continue;
+            }
+            let mut comp = Vec::new();
+            let mut queue = std::collections::VecDeque::from([start]);
+            visited[start] = true;
+            while let Some(u) = queue.pop_front() {
+                comp.push(u as u64);
+                for &v in &adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        queue.push_back(v);
+                    }
+                }
+            }
+            comp.sort_unstable();
+            if comp.len() > 8 {
+                return SwLeanOutcome::OutsideDomain;
+            }
+            comps.push(comp);
+        }
+        comps
+    };
+
+    let max_block_dim = blocks.iter().map(Vec::len).max().unwrap_or(0);
+    let order_cap = if max_block_dim <= 2 { 4 } else { 2 };
+    let cert_order = (eff.order as usize).min(order_cap);
+    if cert_order == 0 {
+        return SwLeanOutcome::OutsideDomain;
+    }
+
+    let bare_terms_at = |k: usize| -> Vec<weyl_hir::FermiTerm> {
+        let mut out = Vec::new();
+        if k == 1 {
+            out.extend(model.perturbations[0].1.iter().cloned());
+        }
+        for (exp, terms) in &model.higher {
+            if exp.len() == 1 && usize::from(exp[0]) == k {
+                out.extend(terms.iter().cloned());
+            }
+        }
+        out
+    };
+    let series_terms_at = |series: &weyl_hir::sir::SwTermSeries, k: usize| -> Vec<weyl_hir::FermiTerm> {
+        let mut out = Vec::new();
+        for (exp, terms) in series {
+            if exp.len() == 1 && usize::from(exp[0]) == k {
+                out.extend(terms.iter().cloned());
+            }
+        }
+        out
+    };
+
+    type CertTuple = (usize, Vec<Rational>, Vec<RatMatrix>, Vec<RatMatrix>, Vec<RatMatrix>);
+    let mut distinct_certs: Vec<CertTuple> = Vec::new();
+    let mut nontrivial_blocks = 0usize;
+    let mut max_certified_dim = 0usize;
+
+    for basis in &blocks {
+        let dim = basis.len();
+        let h0_diag: Vec<Rational> = basis.iter().map(|&s| full_h0[s as usize].clone()).collect();
+        let mut h_orders = Vec::with_capacity(cert_order);
+        let mut s_series = vec![sw_mat_zero(dim); cert_order + 1];
+        let mut e_orders = Vec::with_capacity(cert_order);
+        for k in 1..=cert_order {
+            let hk = match build_block_matrix(&bare_terms_at(k), basis, nf, ns) {
+                Ok(m) => m,
+                Err(err) => return SwLeanOutcome::Rejected(err),
+            };
+            let sk = match build_block_matrix(&series_terms_at(gen_series, k), basis, nf, ns) {
+                Ok(m) => m,
+                Err(err) => return SwLeanOutcome::Rejected(err),
+            };
+            let ek = match build_block_matrix(&series_terms_at(&eff.terms, k), basis, nf, ns) {
+                Ok(m) => m,
+                Err(err) => return SwLeanOutcome::Rejected(err),
+            };
+            h_orders.push(hk);
+            s_series[k] = sk;
+            e_orders.push(ek);
+        }
+        while h_orders.last().is_some_and(|m| mat_is_zero(m)) {
+            h_orders.pop();
+        }
+        let trivial = h_orders.is_empty()
+            && s_series[1..].iter().all(|m| mat_is_zero(m))
+            && e_orders.iter().all(|m| mat_is_zero(m));
+        if trivial {
+            continue;
+        }
+        nontrivial_blocks += 1;
+        max_certified_dim = max_certified_dim.max(dim);
+        let u_series = sw_series_exp(&s_series, cert_order, dim);
+        let u_orders = u_series[1..].to_vec();
+        let tuple = (dim, h0_diag, h_orders, u_orders, e_orders);
+        if !distinct_certs.contains(&tuple) {
+            distinct_certs.push(tuple);
+        }
+    }
+
+    if distinct_certs.is_empty() {
+        return SwLeanOutcome::OutsideDomain;
+    }
+    if let Some(reason) = project.unavailable() {
+        return SwLeanOutcome::Unavailable(reason);
+    }
+    let distinct_count = distinct_certs.len();
+    for (dim, h0_diag, h_orders, u_orders, e_orders) in distinct_certs {
+        if let Err(reason) =
+            weyl_lean::sw::SwAlgebraicCert::verify_submitted(dim, h0_diag, h_orders, u_orders, e_orders)
+        {
+            return SwLeanOutcome::Rejected(reason);
+        }
+    }
+    let order_note = if cert_order == eff.order as usize {
+        format!("through order {cert_order}")
+    } else {
+        format!("through order {cert_order} of {}", eff.order)
+    };
+    SwLeanOutcome::Verified {
+        coverage: format!(
+            "Lean kernel SW algebraic certificate {order_note} ({distinct_count} distinct block(s) across {nontrivial_blocks} nontrivial sector(s), max dim {max_certified_dim})"
+        ),
+        notes: vec![format!(
+            "verified block-diagonality, Hermiticity, intertwining, and unitarity of U = exp(S) in WeylLib.SchriefferWolff"
+        )],
+    }
 }
 
 /// Render an effective Hamiltonian for `weylc run`, one line per parameter monomial, then
@@ -2075,10 +2624,170 @@ pub fn export_cluster(
     };
     let bare = SwModel::Numeric(bare);
     let effective = expand_finite(&bare, &opts)
-        .and_then(|result| complete(*bare.kind(), result))
+        .and_then(|(effective, progress, _)| complete(*bare.kind(), (effective, progress)))
         .map_err(|d| d.message)?;
     match (bare, effective) {
         (SwModel::Numeric(bare), SwEffective::Numeric(effective)) => Ok((bare, effective)),
         _ => Err("internal: a numeric model has a symbolic expansion".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{CompileSession, HeuristicScheduler, PassCx};
+
+    #[test]
+    fn sw_spectrum_oracle_reads_original_sir_independently_of_cx_sir_mutation() {
+        let source = include_str!("../../../examples/hubbard_dimer_sw.weyl").replace("O(t⁵)", "O(t³)");
+        let checked = CompileSession::from_source("hubbard_iso.weyl", source).check();
+        assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+        let (sir, mut graph) = weyl_hir::lower_to_sir(&checked.hir);
+        let mut cx = PassCx::new(checked.hir, sir, Default::default());
+        let scheduler = HeuristicScheduler::new();
+        scheduler
+            .run_selected(&mut graph, &mut cx, &["sw.expand".into()])
+            .unwrap();
+        // Mutating `cx.sir` after expansion must not affect `oracle.sw_spectrum`,
+        // which reads its reference model strictly from `cx.original_sir`.
+        cx.sir.fermi.clear();
+        assert!(cx.sir.fermi.is_empty());
+        assert!(!cx.original_sir().fermi.is_empty());
+        scheduler
+            .run_selected(&mut graph, &mut cx, &["oracle.sw_spectrum".into()])
+            .unwrap();
+        assert!(
+            !cx.verdicts.is_empty() && cx.verdicts.iter().all(|(_, v)| v.is_pass()),
+            "{:?}",
+            cx.verdicts
+        );
+        assert!(
+            cx.verifications
+                .iter()
+                .any(|r| r.verifier == weyl_oracle::VerifierKind::SwSpectrum && r.outcome.is_pass())
+        );
+        assert!(
+            cx.verifications
+                .iter()
+                .any(|r| r.verifier == weyl_oracle::VerifierKind::SwFootprint && r.outcome.is_pass())
+        );
+    }
+
+    #[test]
+    fn sw_footprint_inconclusive_is_never_swallowed_as_pass() {
+        use weyl_oracle::{InconclusiveCause, Verdict};
+        let footprint_inc = Verdict::Inconclusive {
+            cause: InconclusiveCause::FootprintLimit,
+            reason: "footprint limit reached".into(),
+        };
+        let combined = super::combine_sw_verdicts(Verdict::Pass, None, &footprint_inc);
+        assert_eq!(combined, footprint_inc);
+
+        let lattice_inc = Verdict::Inconclusive {
+            cause: InconclusiveCause::ResourceLimit,
+            reason: "assembly limit".into(),
+        };
+        assert_eq!(
+            super::combine_sw_verdicts(Verdict::Pass, Some(&lattice_inc), &Verdict::Pass),
+            lattice_inc
+        );
+    }
+
+    #[test]
+    fn sw_diagonalization_failure_preserves_spectrum_and_footprint_verifications() {
+        use crate::pass::{Pass, PassOutcome};
+        use crate::sw_pass::{SwOracleParams, SwSpectrumOraclePass};
+        use weyl_types::verdict::VerifierKind;
+
+        let source = include_str!("../../../examples/hubbard_dimer_sw.weyl").replace("O(t⁵)", "O(t³)");
+        let checked = CompileSession::from_source("hubbard_diag_fail.weyl", source).check();
+        assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+        let (sir, mut graph) = weyl_hir::lower_to_sir(&checked.hir);
+        let mut cx = PassCx::new(checked.hir, sir, Default::default());
+        let scheduler = HeuristicScheduler::new();
+        scheduler
+            .run_selected(&mut graph, &mut cx, &["sw.expand".into()])
+            .unwrap();
+        let mut oracle_node = graph
+            .nodes
+            .iter()
+            .find(|(_, n)| n.pass == SwSpectrumOraclePass::NAME)
+            .expect("sw oracle node")
+            .1
+            .clone();
+        let params = SwOracleParams {
+            order: Some(2),
+            target: "H_eff".to_string(),
+            reference: "exact diagonalization".to_string(),
+            diagonalize: true,
+            at: Vec::new(), // missing ED parameter triggers diagonalization failure
+        };
+        assert!(matches!(
+            SwSpectrumOraclePass.run(&mut oracle_node, &mut cx, &params),
+            PassOutcome::Failed(_)
+        ));
+        assert!(
+            cx.verifications
+                .iter()
+                .any(|r| r.verifier == VerifierKind::SwSpectrum && r.outcome.is_pass()),
+            "expected SwSpectrum(Pass) preserved: {:?}",
+            cx.verifications
+        );
+        assert!(
+            cx.verifications
+                .iter()
+                .any(|r| r.verifier == VerifierKind::SwFootprint && r.outcome.is_pass()),
+            "expected SwFootprint(Pass) preserved: {:?}",
+            cx.verifications
+        );
+        assert!(
+            cx.verifications
+                .iter()
+                .any(|r| r.verifier == VerifierKind::SwDiagonalization && r.outcome.is_fail()),
+            "expected SwDiagonalization(Fail) recorded: {:?}",
+            cx.verifications
+        );
+    }
+
+    #[test]
+    fn production_check_by_lean_verifies_hubbard_dimer_sw_in_lean() {
+        use weyl_types::verdict::{InconclusiveCause, VerdictOutcome, VerifierKind};
+
+        let source = include_str!("../../../examples/hubbard_dimer_sw.weyl").replace("O(t⁵)", "O(t³)");
+        let session = CompileSession::from_source("hubbard_lean.weyl", source);
+        let checked = session.check();
+        assert!(!checked.has_errors(), "{:?}", checked.diagnostics);
+        let verified = session.run_verified(
+            checked,
+            crate::driver::VerifiedRunOptions {
+                run_id: "test-sw-lean",
+                overrides: &Default::default(),
+                budget: Default::default(),
+                sir: None,
+                targets: &[],
+                previous: None,
+                verify_lean: true,
+            },
+        );
+        let report = verified.pipeline.expect("hubbard dimer SW should verify");
+        let sw_cert = report
+            .verifications
+            .iter()
+            .find(|r| r.oracle_name == "lean.sw_cert")
+            .expect("expected lean.sw_cert VerificationRecord");
+        assert_eq!(sw_cert.verifier, VerifierKind::LeanExactCert);
+        if weyl_lean::lean::LeanProject::discover().unavailable().is_none() {
+            assert!(sw_cert.outcome.is_pass(), "{sw_cert:?}");
+        } else {
+            assert!(
+                matches!(
+                    sw_cert.outcome,
+                    VerdictOutcome::Inconclusive {
+                        cause: InconclusiveCause::LeanUnavailable,
+                        ..
+                    }
+                ),
+                "{sw_cert:?}"
+            );
+        }
     }
 }

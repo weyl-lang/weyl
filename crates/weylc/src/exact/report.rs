@@ -9,7 +9,10 @@ pub(super) fn render(program: &ExactProgram, report: &ExactResults) -> String {
     if report.diagnostics.iter().any(Diagnostic::is_error) {
         return String::new();
     }
-    let mut out = crate::gauge_model::render(&program.gauge);
+    let mut out = program
+        .gauge()
+        .map(|gauge| crate::gauge_model::render(gauge))
+        .unwrap_or_default();
     if let Some(checked) = &report.checked_gauge {
         for claim in &checked.proved {
             let _ = writeln!(out, "  Lean checked {claim}");
@@ -27,80 +30,88 @@ pub(super) fn render(program: &ExactProgram, report: &ExactResults) -> String {
             "  Lean checked vacuum multiplicity, dimension, SK = K and TK = K for subgroup boundaries of {name}, including character orthogonality and the fixed-coset formula for each subgroup"
         );
     }
-    out.push_str(&crate::tensor_model::render(&program.tensor));
-    out.push_str(&crate::string_net_model::render(&program.string_net));
-    out.push_str(&weyl_models::cohomology_model::render(&program.cohomology));
-    if report.checked_symmetry {
-        for name in program.cohomology.spts.keys() {
-            let _ = writeln!(
-                out,
-                "  {name}: Lean checked commuting Hermitian projectors, GSD = 1, unitary bulk symmetry and [U_g, H] = 0"
-            );
-        }
-        for name in program.cohomology.edge_actions.keys() {
-            let _ = writeln!(out, "  {name}: Lean checked a unitary edge representation");
-        }
+    if let Some(tensor) = &program.tensor {
+        out.push_str(&crate::tensor_model::render(tensor));
     }
-    for ((name, found), theorem) in report.operator_theorems.iter().zip(&program.gauge.theorems) {
-        let instances = if theorem.falsify.is_empty() {
-            "any instance (none named)".to_string()
-        } else {
-            theorem.falsify.join(", ")
-        };
-        let group = &program.gauge.names.group;
-        let _ = writeln!(out, "theorem {name}: `{}`", theorem.text);
-        let _ = match found {
-            OperatorStatus::Refuted(counterexample) => {
-                writeln!(out, "  REFUTED on {counterexample}")
-            }
-            OperatorStatus::Failed(reason) => writeln!(out, "  not checked: {reason}"),
-            OperatorStatus::NotSent => {
-                writeln!(
-                    out,
-                    "  no counterexample on {instances}; not sent to Lean; NOT proved for every {group}"
-                )
-            }
-            OperatorStatus::NotTranslated(reason) => writeln!(
-                out,
-                "  no counterexample on {instances}; NOT proved for every {group}: no Lean translation ({reason})"
-            ),
-            OperatorStatus::TranslationMismatch(reason) => {
-                writeln!(
-                    out,
-                    "  the Lean translation disagrees with the kernel {reason}; nothing was proved"
-                )
-            }
-            OperatorStatus::Checked { compared, proof } => {
-                let _ = writeln!(out, "  no counterexample on {instances}");
+    if let Some(net) = &program.string_net {
+        out.push_str(&crate::string_net_model::render(net));
+    }
+    if let Some(cohomology) = &program.cohomology {
+        out.push_str(&weyl_models::cohomology_model::render(cohomology));
+        if report.checked_symmetry {
+            for name in cohomology.spts.keys() {
                 let _ = writeln!(
                     out,
-                    "  Lean agrees with the kernel on: {}",
-                    if compared.is_empty() {
-                        "(nothing)".to_string()
-                    } else {
-                        compared.join(", ")
-                    }
+                    "  {name}: Lean checked commuting Hermitian projectors, GSD = 1, unitary bulk symmetry and [U_g, H] = 0"
                 );
-                match &proof.outcome {
-                    weyl_lean::prove::Outcome::Proved { axioms, .. } => writeln!(
+            }
+            for name in cohomology.edge_actions.keys() {
+                let _ = writeln!(out, "  {name}: Lean checked a unitary edge representation");
+            }
+        }
+    }
+    if let Some(gauge) = program.gauge() {
+        for ((name, found), theorem) in report.operator_theorems.iter().zip(&gauge.theorems) {
+            let instances = if theorem.falsify.is_empty() {
+                "any instance (none named)".to_string()
+            } else {
+                theorem.falsify.join(", ")
+            };
+            let group = &gauge.names.group;
+            let _ = writeln!(out, "theorem {name}: `{}`", theorem.text);
+            let _ = match found {
+                OperatorStatus::Refuted(counterexample) => {
+                    writeln!(out, "  REFUTED on {counterexample}")
+                }
+                OperatorStatus::Failed(reason) => writeln!(out, "  not checked: {reason}"),
+                OperatorStatus::NotSent => {
+                    writeln!(
                         out,
-                        "  proved for every {group} by Lean's kernel ({} tactics, policy {}; axioms: {})",
-                        proof.tactics.len(),
-                        proof.policy,
-                        axioms.join(", ")
-                    ),
-                    weyl_lean::prove::Outcome::Open { goals } => {
-                        writeln!(
+                        "  no counterexample on {instances}; not sent to Lean; NOT proved for every {group}"
+                    )
+                }
+                OperatorStatus::NotTranslated(reason) => writeln!(
+                    out,
+                    "  no counterexample on {instances}; NOT proved for every {group}: no Lean translation ({reason})"
+                ),
+                OperatorStatus::TranslationMismatch(reason) => {
+                    writeln!(
+                        out,
+                        "  the Lean translation disagrees with the kernel {reason}; nothing was proved"
+                    )
+                }
+                OperatorStatus::Checked { compared, proof } => {
+                    let _ = writeln!(out, "  no counterexample on {instances}");
+                    let _ = writeln!(
+                        out,
+                        "  Lean agrees with the kernel on: {}",
+                        if compared.is_empty() {
+                            "(nothing)".to_string()
+                        } else {
+                            compared.join(", ")
+                        }
+                    );
+                    match &proof.outcome {
+                        weyl_lean::prove::Outcome::Proved { axioms, .. } => writeln!(
                             out,
-                            "  NOT proved for every {group}; remaining goals:\n{goals}"
-                        )
-                    }
-                    weyl_lean::prove::Outcome::Rejected { reason } => {
-                        writeln!(out, "  NOT proved for every {group}; rejected: {reason}")
+                            "  proved for every {group} by Lean's kernel ({} tactics, policy {}; axioms: {})",
+                            proof.tactics.len(),
+                            proof.policy,
+                            axioms.join(", ")
+                        ),
+                        weyl_lean::prove::Outcome::Open { goals } => {
+                            writeln!(
+                                out,
+                                "  NOT proved for every {group}; remaining goals:\n{goals}"
+                            )
+                        }
+                        weyl_lean::prove::Outcome::Rejected { reason } => {
+                            writeln!(out, "  NOT proved for every {group}; rejected: {reason}")
+                        }
                     }
                 }
-            }
-        };
+            };
+        }
     }
     for (index, outcomes) in &report.solved {
         let stmt = &program.solves[*index];
@@ -317,8 +328,20 @@ pub(super) fn evidence(program: &ExactProgram, results: &ExactResults) -> weyl_c
         }
     }
     for name in &results.checked_modular {
-        lean.proved
-            .push(format!("modular and fusion relations of {name}"));
+        let is_product = program.cohomology.as_ref().is_some_and(|c| {
+            matches!(
+                c.orders.get(name),
+                Some(weyl_models::modular_order::ModularOrder::Product { .. })
+            )
+        });
+        if is_product {
+            lean.proved.push(format!(
+                "factor modular/fusion data and Deligne product rank of {name}"
+            ));
+        } else {
+            lean.proved
+                .push(format!("modular and fusion relations of {name}"));
+        }
     }
     for name in &results.checked_boundaries {
         lean.proved.push(format!(
@@ -328,40 +351,40 @@ pub(super) fn evidence(program: &ExactProgram, results: &ExactResults) -> weyl_c
     if let Some(gauge) = &results.checked_gauge {
         lean.proved.extend_from_slice(&gauge.proved);
         lean.open.extend_from_slice(&gauge.open);
-    } else {
+    } else if let Some(gauge) = program.gauge() {
         lean.open
-            .extend(program.gauge.claims.iter().map(|(_, c)| c.text.clone()));
+            .extend(gauge.claims.iter().map(|(_, c)| c.text.clone()));
     }
     if !results.diagnostics.iter().any(Diagnostic::is_error) {
-        let c = &program.cohomology;
-        if !c.cocycles.is_empty() || !c.witnesses.is_empty() {
-            lean.proved
-                .push("cocycle equations and supplied cohomology witnesses".into());
-        }
-        if !c.torus_equations.is_empty() {
-            lean.proved.push("twisted string-net contractions".into());
-        }
-        if results.checked_symmetry {
-            for name in c.spts.keys() {
-                lean.proved.push(format!(
-                    "projectors, ground-state dimension and unitary symmetry of {name}"
-                ));
-            }
-            for name in c.edge_actions.keys() {
+        if let Some(c) = &program.cohomology {
+            if !c.cocycles.is_empty() || !c.witnesses.is_empty() {
                 lean.proved
-                    .push(format!("unitary edge representation {name}"));
+                    .push("cocycle equations and supplied cohomology witnesses".into());
+            }
+            if !c.torus_equations.is_empty() {
+                lean.proved.push("twisted string-net contractions".into());
+            }
+            if results.checked_symmetry {
+                for name in c.spts.keys() {
+                    lean.proved.push(format!(
+                        "projectors, ground-state dimension and unitary symmetry of {name}"
+                    ));
+                }
+                for name in c.edge_actions.keys() {
+                    lean.proved
+                        .push(format!("unitary edge representation {name}"));
+                }
             }
         }
-        if program.string_net.report.is_some() {
-            lean.proved.push(format!(
-                "string-net contractions of {}",
-                program.string_net.model_name
-            ));
+        if let Some(net) = &program.string_net
+            && net.report.is_some()
+        {
+            lean.proved
+                .push(format!("string-net contractions of {}", net.model_name));
         }
-        if program.tensor.active {
-            lean.open
-                .extend_from_slice(&program.tensor.obligations.open);
-            let target = "tensor model contractions and declared identities".to_owned();
+        if let Some(tensor) = &program.tensor {
+            lean.open.extend_from_slice(&tensor.obligations.open);
+            let target = "tensor model contractions and finite invariants".to_owned();
             if results.checked_tensor {
                 lean.proved.push(target);
             } else {

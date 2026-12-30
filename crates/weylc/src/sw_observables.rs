@@ -1291,7 +1291,7 @@ struct Evaluator<'a> {
 impl Evaluator<'_> {
     fn mapping(&self, name: &str, id: ExprId) -> Result<Option<ObservableMapping>, String> {
         use weyl_types::{EpiKind, EpiMethod, EpiSource, Err, Trunc};
-        let hir = &self.cx.hir;
+        let hir = self.cx.hir();
         let Expr::Call { callee, args } = &hir.exprs[id] else {
             return Ok(None);
         };
@@ -1326,7 +1326,7 @@ impl Evaluator<'_> {
         if depth > 96 {
             return Err("cyclic or deeply nested coefficient definition".into());
         }
-        let hir = &self.cx.hir;
+        let hir = self.cx.hir();
         let expr = hir.exprs[id].clone();
         let d = depth + 1;
         match expr {
@@ -1504,14 +1504,14 @@ impl Evaluator<'_> {
 }
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
-pub struct Params {}
+pub struct SwObservablesParams {}
 #[derive(Default)]
-pub struct SpinExchangePass;
+pub struct SwObservablesPass;
 
-impl Pass for SpinExchangePass {
+impl Pass for SwObservablesPass {
     const NAME: &'static str = "sw.observables";
-    type Params = Params;
-    fn run(&self, node: &mut PassNode, cx: &mut PassCx, _: &Params) -> PassOutcome {
+    type Params = SwObservablesParams;
+    fn run(&self, node: &mut PassNode, cx: &mut PassCx, _: &SwObservablesParams) -> PassOutcome {
         let start = std::time::Instant::now();
         let result = (|| -> Result<_, Diagnostic> {
             let mut eval = Evaluator {
@@ -1531,11 +1531,11 @@ impl Pass for SpinExchangePass {
             let mut mapped = Vec::new();
             let mut waves = BTreeMap::new();
             let mut claims = 0;
-            for (_, item) in cx.hir.items.iter() {
+            for (_, item) in cx.hir().items.iter() {
                 match item {
                     Item::Define(def) if cx.spin_manifolds.contains_key(&def.name) => {}
-                    Item::Define(def) if cx.hir.depends_on_spin_coefficient(def.body) => {
-                        if let Expr::Call { callee, args } = &cx.hir.exprs[def.body]
+                    Item::Define(def) if cx.hir().depends_on_spin_coefficient(def.body) => {
+                        if let Expr::Call { callee, args } = &cx.hir().exprs[def.body]
                             && callee == "spin_wave_dispersion"
                         {
                             let wave = wave::extract(cx, args).map_err(diagnostic)?;
@@ -1572,8 +1572,8 @@ impl Pass for SpinExchangePass {
                                 exprs: Some((lhs, rhs)),
                                 ..
                             } = clause
-                                && (cx.hir.depends_on_spin_coefficient(*lhs)
-                                    || cx.hir.depends_on_spin_coefficient(*rhs))
+                                && (cx.hir().depends_on_spin_coefficient(*lhs)
+                                    || cx.hir().depends_on_spin_coefficient(*rhs))
                             {
                                 if *approx {
                                     return Err(ClaimFailure::Undecided(ClaimCause::Unsupported)

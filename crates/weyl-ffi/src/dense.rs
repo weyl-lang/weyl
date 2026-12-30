@@ -1,7 +1,7 @@
 //! Dense symmetric eigensolvers: independent implementations to check one another and
 //! the matrix-free path.
 
-use weyl_tir::TirKernel;
+use weyl_tir::{Precision, TirKernel};
 
 use crate::{FfiError, Kernels};
 
@@ -13,40 +13,110 @@ pub trait SymmetricEigen: Send + Sync {
     fn eigenvalues(&self, n: usize, a: &[f64]) -> Result<Vec<f64>, FfiError>;
 }
 
-/// The matrix of a matvec kernel, row-major, obtained by applying it to the basis; the
-/// kernel must be real and symmetric.
-pub fn dense_matrix(kernels: &Kernels, index: usize) -> Result<(usize, Vec<f64>), FfiError> {
-    let n = match kernels.get(index)? {
-        TirKernel::MatVec { basis, .. } => basis.dim(),
-        other => {
-            return Err(FfiError::Kind {
-                expected: "matvec",
-                found: match other {
-                    TirKernel::SeriesTable { .. } => "series",
-                    TirKernel::MultiSeriesTable { .. } => "multi_series",
-                    TirKernel::OperatorSeries { .. } => "operator_series",
-                    TirKernel::AffineMap { .. } => "affine_map",
-                    TirKernel::MatVec { .. } => unreachable!(),
-                },
-            });
-        }
-    };
+/// Default maximum byte budget for materializing a dense `n × n` `f64` matrix (256 MiB).
+pub const DEFAULT_MAX_DENSE_BYTES: usize = 256 * 1024 * 1024;
+
+fn allocate_dense_buffer(n: usize, max_bytes: usize) -> Result<Vec<f64>, FfiError> {
     let total = n.checked_mul(n).ok_or_else(|| FfiError::Backend {
         backend: "dense",
         message: format!("dense matrix dimension {n}x{n} overflows usize"),
     })?;
-    let mut a = vec![0.0; total];
-    let mut unit = vec![0.0; n];
-    for j in 0..n {
-        unit[j] = 1.0;
-        let column = kernels.apply(index, &unit)?;
-        unit[j] = 0.0;
-        for (i, x) in column.iter().enumerate() {
-            a[i * n + j] = *x;
-        }
+    let bytes = total
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or_else(|| FfiError::Backend {
+            backend: "dense",
+            message: format!("dense matrix byte size for {n}x{n} overflows usize"),
+        })?;
+    if bytes > max_bytes {
+        return Err(FfiError::Backend {
+            backend: "dense",
+            message: format!(
+                "dense matrix {n}x{n} requires {bytes} bytes, exceeding limit of {max_bytes} bytes"
+            ),
+        });
     }
-    check_symmetric(n, &a)?;
-    Ok((n, a))
+    let mut a = Vec::new();
+    a.try_reserve_exact(total).map_err(|e| FfiError::Backend {
+        backend: "dense",
+        message: format!("failed to allocate {bytes} bytes for {n}x{n} dense matrix: {e}"),
+    })?;
+    a.resize(total, 0.0);
+    Ok(a)
+}
+
+/// The matrix of a matvec or sparse matrix kernel, row-major; the kernel must be real
+/// and symmetric and fit within [`DEFAULT_MAX_DENSE_BYTES`].
+pub fn dense_matrix(kernels: &Kernels, index: usize) -> Result<(usize, Vec<f64>), FfiError> {
+    dense_matrix_with_limit(kernels, index, DEFAULT_MAX_DENSE_BYTES)
+}
+
+/// The matrix of a matvec or sparse matrix kernel, row-major, bounded by `max_bytes`;
+/// the kernel must be real and symmetric.
+pub fn dense_matrix_with_limit(
+    kernels: &Kernels,
+    index: usize,
+    max_bytes: usize,
+) -> Result<(usize, Vec<f64>), FfiError> {
+    match kernels.get(index)? {
+        TirKernel::MatVec {
+            basis, precision, ..
+        } => {
+            if *precision != Precision::F64 {
+                return Err(FfiError::Precision);
+            }
+            let n = basis.dim();
+            let mut a = allocate_dense_buffer(n, max_bytes)?;
+            let mut unit = Vec::new();
+            unit.try_reserve_exact(n).map_err(|e| FfiError::Backend {
+                backend: "dense",
+                message: format!("failed to allocate {n}-element basis vector: {e}"),
+            })?;
+            unit.resize(n, 0.0);
+            for j in 0..n {
+                unit[j] = 1.0;
+                let column = kernels.apply(index, &unit)?;
+                unit[j] = 0.0;
+                for (i, x) in column.iter().enumerate() {
+                    a[i * n + j] = *x;
+                }
+            }
+            check_symmetric(n, &a)?;
+            Ok((n, a))
+        }
+        kernel @ TirKernel::SparseMatrix {
+            dim,
+            entries,
+            precision,
+            ..
+        } => {
+            if *precision != Precision::F64 {
+                return Err(FfiError::Precision);
+            }
+            kernel
+                .validate_numerical_shape()
+                .map_err(|message| FfiError::Backend {
+                    backend: "TIR",
+                    message,
+                })?;
+            let n = *dim;
+            let mut a = allocate_dense_buffer(n, max_bytes)?;
+            for (row, col, val) in entries.iter_f64() {
+                a[row * n + col] += val;
+            }
+            check_symmetric(n, &a)?;
+            Ok((n, a))
+        }
+        other => Err(FfiError::Kind {
+            expected: "matvec or sparse_matrix",
+            found: match other {
+                TirKernel::SeriesTable { .. } => "series",
+                TirKernel::MultiSeriesTable { .. } => "multi_series",
+                TirKernel::OperatorSeries { .. } => "operator_series",
+                TirKernel::AffineMap { .. } => "affine_map",
+                TirKernel::MatVec { .. } | TirKernel::SparseMatrix { .. } => unreachable!(),
+            },
+        }),
+    }
 }
 
 pub(crate) fn check_symmetric(n: usize, a: &[f64]) -> Result<(), FfiError> {
@@ -85,8 +155,8 @@ pub(crate) fn check_symmetric(n: usize, a: &[f64]) -> Result<(), FfiError> {
     Ok(())
 }
 
-/// Cyclic Jacobi rotations: slow, short, and written here, as the reference the
-/// foreign solvers are compared with.
+/// Cyclic Jacobi rotations via [`weyl_num::jacobi`], serving as the built-in reference
+/// against which foreign eigensolvers are compared.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Jacobi;
 
@@ -103,59 +173,19 @@ impl SymmetricEigen for Jacobi {
             values.sort_by(f64::total_cmp);
             return Ok(values);
         }
-        let max_abs = a.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
-        if max_abs == 0.0 {
-            return Ok(vec![0.0; n]);
-        }
-        // Rescale entries into [-1, 1] so squared Frobenius norms cannot overflow to infinity.
-        let mut a: Vec<f64> = a.iter().map(|x| x / max_abs).collect();
-        let off = |a: &[f64]| -> f64 {
-            (0..n)
-                .flat_map(|i| (0..n).filter(move |j| *j != i).map(move |j| (i, j)))
-                .map(|(i, j)| a[i * n + j] * a[i * n + j])
-                .sum()
-        };
-        let scale: f64 = a.iter().map(|x| x * x).sum::<f64>().max(f64::MIN_POSITIVE);
-        for _sweep in 0..100 {
-            if off(&a) <= 1e-30 * scale {
-                let mut values: Vec<f64> = (0..n).map(|i| a[i * n + i] * max_abs).collect();
-                if values.iter().any(|v| !v.is_finite()) {
-                    return Err(FfiError::Backend {
-                        backend: "jacobi",
-                        message: "eigenvalue overflowed finite f64 range".to_string(),
-                    });
-                }
-                values.sort_by(f64::total_cmp);
-                return Ok(values);
-            }
-            for p in 0..n {
-                for q in p + 1..n {
-                    let apq = a[p * n + q];
-                    if apq == 0.0 {
-                        continue;
-                    }
-                    let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
-                    let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-                    let t = if theta == 0.0 { 1.0 } else { t };
-                    let c = 1.0 / (t * t + 1.0).sqrt();
-                    let s = t * c;
-                    for k in 0..n {
-                        let (akp, akq) = (a[k * n + p], a[k * n + q]);
-                        a[k * n + p] = c * akp - s * akq;
-                        a[k * n + q] = s * akp + c * akq;
-                    }
-                    for k in 0..n {
-                        let (apk, aqk) = (a[p * n + k], a[q * n + k]);
-                        a[p * n + k] = c * apk - s * aqk;
-                        a[q * n + k] = s * apk + c * aqk;
-                    }
-                }
-            }
-        }
-        Err(FfiError::Backend {
+        let rows: Vec<Vec<f64>> = (0..n).map(|i| a[i * n..(i + 1) * n].to_vec()).collect();
+        let (mut values, _, _) = weyl_num::jacobi(rows).map_err(|message| FfiError::Backend {
             backend: "jacobi",
-            message: "no convergence in 100 sweeps".to_string(),
-        })
+            message,
+        })?;
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(FfiError::Backend {
+                backend: "jacobi",
+                message: "eigenvalue overflowed finite f64 range".to_string(),
+            });
+        }
+        values.sort_by(f64::total_cmp);
+        Ok(values)
     }
 }
 
@@ -187,8 +217,8 @@ pub fn solver(name: &str) -> Result<Box<dyn SymmetricEigen>, FfiError> {
         })
 }
 
-/// The spectrum of a matvec kernel by every compiled solver, and the largest
-/// disagreement between any two of them. This is a consistency check between
+/// The spectrum of a matvec or sparse matrix kernel by every compiled solver, and the
+/// largest disagreement between any two of them. This is a consistency check between
 /// independent implementations; the numbers are not exact results.
 pub fn cross_check(kernels: &Kernels, index: usize) -> Result<(Vec<Spectrum>, f64), FfiError> {
     let (n, a) = dense_matrix(kernels, index)?;

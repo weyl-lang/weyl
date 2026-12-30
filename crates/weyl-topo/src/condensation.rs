@@ -112,7 +112,7 @@ pub struct VerifiedDuality {
     /// Permutation `perm[a] = Φ(a)` of bulk simple anyons.
     pub perm: Vec<usize>,
     /// Induced mapping of Lagrangian algebra labels `A_i -> Φ(A_i)`.
-    pub induced_boundary_map: Vec<(String, String)>,
+    pub induced_boundary_map: Vec<(String, Option<String>)>,
 }
 
 /// The largest rank on which autoequivalences are enumerated.
@@ -1355,11 +1355,11 @@ impl ModularCategory {
             .iter()
             .zip(self.boundary_action(&perm))
             .map(|(lag, target)| {
-                let name = self
+                let target_name = self
                     .lagrangians
                     .get(target)
-                    .map_or("UNKNOWN", |l| l.boundary.name.as_str());
-                (lag.boundary.name.clone(), name.to_owned())
+                    .map(|l| l.boundary.name.clone());
+                (lag.boundary.name.clone(), target_name)
             })
             .collect();
 
@@ -1651,7 +1651,7 @@ mod tests {
         let em = dz2.verify_duality("EM", None).unwrap();
         assert!(
             em.induced_boundary_map
-                .contains(&("Vec(Z2)".into(), "Rep(Z2)".into()))
+                .contains(&("Vec(Z2)".into(), Some("Rep(Z2)".into())))
         );
 
         // 2. D^omega(Z_2) (Double Semion): unique Lagrangian algebra A_b = 1 + b, s obstructed, no EM swap.
@@ -1766,7 +1766,7 @@ mod tests {
         let em5 = dz5.verify_duality("EM", None).unwrap();
         assert!(
             em5.induced_boundary_map
-                .contains(&("Vec(Z5)".into(), "Rep(Z5)".into()))
+                .contains(&("Vec(Z5)".into(), Some("Rep(Z5)".into())))
         );
 
         // D(Z_12) has 144 anyons (> 64); must construct without dense m^3 OOM/slowdown.

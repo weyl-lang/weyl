@@ -473,6 +473,7 @@ pub fn check_lattice_assembly(
     match compare(m, l, published, clusters, order) {
         Ok(None) => Verdict::Pass,
         Ok(Some((n, message))) => Verdict::Fail(OracleDiag {
+            kind: crate::FailureKind::DerivationRefuted,
             oracle: "sw_lattice_assembly".into(),
             observable: published.name.to_string(),
             message,

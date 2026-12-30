@@ -20,6 +20,17 @@ pub enum Precision {
     DoubleDouble,
 }
 
+/// Physical basis family of a finite Hilbert space or symmetry sector.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BasisKind {
+    #[default]
+    Qubit,
+    Fock,
+    Spin,
+    Qudit,
+}
+
 /// Basis of a symmetry/stabilizer sector for matrix-free `MatVec`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectorBasis {
@@ -27,6 +38,8 @@ pub struct SectorBasis {
     pub label: String,
     /// Explicitly enumerated computational-basis bitstrings spanning the sector.
     pub states: Vec<u64>,
+    #[serde(default)]
+    pub kind: BasisKind,
 }
 
 impl SectorBasis {
@@ -40,6 +53,7 @@ impl SectorBasis {
             n_qubits,
             label: format!("full({n_qubits}q)"),
             states: (0..dim).collect(),
+            kind: BasisKind::Qubit,
         }
     }
 
@@ -56,9 +70,9 @@ pub struct PauliTerm {
     pub word: PauliWord,
 }
 
-/// Verified numerical kernel IR.
+/// Verified numerical kernel IR for a cluster operator (fermions, bosons, and spins).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FermionOperator {
+pub struct ClusterOperator {
     /// The source effective Hamiltonian and this coefficient's basis label.
     pub source: String,
     pub label: String,
@@ -70,7 +84,7 @@ pub struct FermionOperator {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spins: Vec<(String, u16)>,
     /// Normal-ordered monomials. Lists follow written operator order.
-    pub terms: Vec<FermionMonomial>,
+    pub terms: Vec<ClusterMonomial>,
 }
 
 /// `(re + i·im) c†_{create…} c_{annihilate…} Π (a†_mode)^cre (a_mode)^ann Π E_{shift,m}`,
@@ -78,7 +92,7 @@ pub struct FermionOperator {
 /// factors `(spin, shift, 2m)` standing for `(S⁺)^shift Π_m` (`(S⁻)^{−shift} Π_m` when
 /// `shift < 0`) by ascending spin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FermionMonomial {
+pub struct ClusterMonomial {
     pub create: Vec<u32>,
     pub annihilate: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -89,6 +103,137 @@ pub struct FermionMonomial {
     pub im: Rational,
 }
 
+/// A finite `f64` matrix entry explicitly marked as a floating-point approximation
+/// (never an exact compiler rational).
+///
+/// Equality and hashing are canonicalized on IEEE-754 bits with `-0.0` normalized to `+0.0`.
+#[derive(Debug, Copy, Clone, Serialize)]
+#[serde(transparent)]
+pub struct ApproxF64(f64);
+
+impl ApproxF64 {
+    /// Construct a finite floating-point entry; returns `None` for `NaN` or `±inf`.
+    pub fn new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        Some(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+
+    #[inline]
+    fn canonical_bits(self) -> u64 {
+        if self.0 == 0.0 {
+            0.0f64.to_bits()
+        } else {
+            self.0.to_bits()
+        }
+    }
+}
+
+impl PartialEq for ApproxF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_bits() == other.canonical_bits()
+    }
+}
+
+impl Eq for ApproxF64 {}
+
+impl std::hash::Hash for ApproxF64 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical_bits().hash(state);
+    }
+}
+
+impl std::fmt::Display for ApproxF64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApproxF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f64::deserialize(deserializer)?;
+        Self::new(value).ok_or_else(|| {
+            serde::de::Error::custom("ApproxF64 entry must be finite (not NaN or infinity)")
+        })
+    }
+}
+
+/// Entries of a [`TirKernel::SparseMatrix`], strictly distinguishing exact rational
+/// matrix elements from explicitly approximate `f64` matrix elements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "triples", rename_all = "snake_case")]
+pub enum SparseEntries {
+    /// Exact arbitrary-precision rational `(row, col, value)` triples.
+    Exact(Vec<(usize, usize, Rational)>),
+    /// Explicitly approximate finite `f64` `(row, col, value)` triples (for example,
+    /// orthonormal boson/spin ladder factors containing irrational square roots).
+    ApproxF64(Vec<(usize, usize, ApproxF64)>),
+}
+
+impl SparseEntries {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Exact(entries) => entries.len(),
+            Self::ApproxF64(entries) => entries.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_exact(&self) -> bool {
+        matches!(self, Self::Exact(_))
+    }
+
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Exact(_) => "exact",
+            Self::ApproxF64(_) => "approx_f64",
+        }
+    }
+
+    /// Iterate over `(row, col, f64_value)` triples for numerical execution.
+    pub fn iter_f64(&self) -> SparseEntriesF64Iter<'_> {
+        match self {
+            Self::Exact(entries) => SparseEntriesF64Iter::Exact(entries.iter()),
+            Self::ApproxF64(entries) => SparseEntriesF64Iter::ApproxF64(entries.iter()),
+        }
+    }
+}
+
+/// Iterator over `(row, col, f64)` triples produced by [`SparseEntries::iter_f64`].
+#[derive(Debug, Clone)]
+pub enum SparseEntriesF64Iter<'a> {
+    Exact(std::slice::Iter<'a, (usize, usize, Rational)>),
+    ApproxF64(std::slice::Iter<'a, (usize, usize, ApproxF64)>),
+}
+
+impl Iterator for SparseEntriesF64Iter<'_> {
+    type Item = (usize, usize, f64);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Exact(it) => it.next().map(|(r, c, v)| (*r, *c, v.to_f64())),
+            Self::ApproxF64(it) => it.next().map(|(r, c, v)| (*r, *c, v.get())),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Exact(it) => it.size_hint(),
+            Self::ApproxF64(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for SparseEntriesF64Iter<'_> {}
+
 /// Verified numerical kernel IR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TirKernel {
@@ -98,6 +243,17 @@ pub enum TirKernel {
     MatVec {
         basis: SectorBasis,
         terms: Vec<PauliTerm>,
+        precision: Precision,
+    },
+    /// Real-symmetric or general sparse matrix kernel on an arbitrary finite basis
+    /// (fermions, bosons, spin-S, qudits, or symmetry-reduced sectors), with entries
+    /// explicitly typed as either exact rationals or finite `f64` approximations.
+    SparseMatrix {
+        label: String,
+        basis_kind: BasisKind,
+        dim: usize,
+        /// Sparse `(row, col, value)` triples (0-based, `< dim`).
+        entries: SparseEntries,
         precision: Precision,
     },
     /// Univariate exact rational power series table carrying its static error grade.
@@ -113,17 +269,290 @@ pub enum TirKernel {
         terms: Vec<(Vec<u32>, Rational)>,
         err: Err,
     },
-    /// A scalar coefficient multiplying the recorded fermionic operator.
+    /// A scalar coefficient multiplying the recorded cluster operator.
     /// Together these kernels reconstruct the perturbative correction to H₀.
     OperatorSeries {
-        operator: FermionOperator,
+        operator: ClusterOperator,
         vars: Vec<String>,
         terms: Vec<(Vec<u32>, Rational)>,
         err: Err,
     },
 }
 
+/// Unified read-only view over any series-bearing [`TirKernel`] variant
+/// (`SeriesTable`, `MultiSeriesTable`, or `OperatorSeries`).
+#[derive(Debug, Clone, Copy)]
+pub struct SeriesView<'a> {
+    kind: SeriesViewKind<'a>,
+    err: &'a Err,
+    operator: Option<&'a ClusterOperator>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SeriesViewKind<'a> {
+    Univariate {
+        var: &'a str,
+        coeffs: &'a [Rational],
+    },
+    Multivariate {
+        vars: &'a [String],
+        terms: &'a [(Vec<u32>, Rational)],
+    },
+}
+
+/// Iterator over `(exponents, &coeff)` pairs yielded by [`SeriesView::terms_iter`].
+#[derive(Debug, Clone)]
+pub enum SeriesTermsIter<'a> {
+    Univariate {
+        coeffs: std::iter::Enumerate<std::slice::Iter<'a, Rational>>,
+    },
+    Multivariate {
+        terms: std::slice::Iter<'a, (Vec<u32>, Rational)>,
+    },
+}
+
+impl<'a> Iterator for SeriesTermsIter<'a> {
+    type Item = (Vec<u32>, &'a Rational);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Univariate { coeffs } => coeffs
+                .next()
+                .map(|(order, coeff)| (vec![order as u32], coeff)),
+            Self::Multivariate { terms } => terms.next().map(|(exps, coeff)| (exps.clone(), coeff)),
+        }
+    }
+}
+
+impl<'a> SeriesView<'a> {
+    /// Variable names in coordinate order.
+    pub fn vars(&self) -> Vec<&'a str> {
+        match self.kind {
+            SeriesViewKind::Univariate { var, .. } => vec![var],
+            SeriesViewKind::Multivariate { vars, .. } => vars.iter().map(String::as_str).collect(),
+        }
+    }
+
+    /// Number of expansion variables.
+    pub fn arity(&self) -> usize {
+        match self.kind {
+            SeriesViewKind::Univariate { .. } => 1,
+            SeriesViewKind::Multivariate { vars, .. } => vars.len(),
+        }
+    }
+
+    /// Static error grade attached to the series.
+    pub fn err(&self) -> &'a Err {
+        self.err
+    }
+
+    /// Cluster operator multiplied by this series when it came from `OperatorSeries`.
+    pub fn operator(&self) -> Option<&'a ClusterOperator> {
+        self.operator
+    }
+
+    /// Whether this view represents an `OperatorSeries` coefficient.
+    pub fn is_operator(&self) -> bool {
+        self.operator.is_some()
+    }
+
+    /// Iterate over every `(exponents, coefficient)` term in canonical representation.
+    pub fn terms_iter(&self) -> SeriesTermsIter<'a> {
+        match self.kind {
+            SeriesViewKind::Univariate { coeffs, .. } => SeriesTermsIter::Univariate {
+                coeffs: coeffs.iter().enumerate(),
+            },
+            SeriesViewKind::Multivariate { terms, .. } => SeriesTermsIter::Multivariate {
+                terms: terms.iter(),
+            },
+        }
+    }
+
+    /// Shape and finite-coefficient invariants for numerical evaluation.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.kind {
+            SeriesViewKind::Univariate { coeffs, .. } => {
+                if coeffs.iter().any(|c| !c.to_f64().is_finite()) {
+                    return Err("a coefficient is not finite in f64".into());
+                }
+            }
+            SeriesViewKind::Multivariate { vars, terms } => {
+                if terms
+                    .iter()
+                    .any(|(exponents, _)| exponents.len() != vars.len())
+                {
+                    return Err("each monomial must have one exponent per variable".into());
+                }
+                if terms.iter().any(|(_, c)| !c.to_f64().is_finite()) {
+                    return Err("a coefficient is not finite in f64".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate the series at a floating-point coordinate `point` (`point.len() == self.arity()`).
+    pub fn eval_f64_at(&self, point: &[f64]) -> Option<f64> {
+        if point.len() != self.arity()
+            || point.iter().any(|x| !x.is_finite())
+            || self.validate().is_err()
+        {
+            return None;
+        }
+        let sum = match self.kind {
+            SeriesViewKind::Univariate { coeffs, .. } => {
+                let x = point[0];
+                let mut acc = 0.0f64;
+                for c in coeffs.iter().rev() {
+                    acc = acc * x + c.to_f64();
+                }
+                acc
+            }
+            SeriesViewKind::Multivariate { terms, .. } => {
+                let mut acc = 0.0f64;
+                for (exponents, coefficient) in terms {
+                    let mut product = 1.0f64;
+                    for (exponent, x) in exponents.iter().zip(point) {
+                        for _ in 0..*exponent {
+                            product *= x;
+                        }
+                    }
+                    acc += coefficient.to_f64() * product;
+                }
+                acc
+            }
+        };
+        sum.is_finite().then_some(sum)
+    }
+
+    /// Univariate power series along the ray `vars = t · direction`, through `max_degree`.
+    pub fn along_ray(&self, direction: &[Rational], max_degree: u32) -> Option<Vec<Rational>> {
+        if direction.len() != self.arity() {
+            return None;
+        }
+        let mut out = vec![Rational::zero(); max_degree as usize + 1];
+        match self.kind {
+            SeriesViewKind::Univariate { coeffs, .. } => {
+                let d = &direction[0];
+                let mut pow_d = Rational::one();
+                for (degree, c) in coeffs.iter().enumerate() {
+                    if degree > max_degree as usize {
+                        break;
+                    }
+                    if !c.is_zero() {
+                        out[degree] = &out[degree] + &(c * &pow_d);
+                    }
+                    pow_d = &pow_d * d;
+                }
+            }
+            SeriesViewKind::Multivariate { vars, terms } => {
+                for (exps, c) in terms {
+                    if exps.len() != vars.len() {
+                        return None;
+                    }
+                    let degree: u64 = exps.iter().map(|&e| u64::from(e)).sum();
+                    if degree > u64::from(max_degree) {
+                        continue;
+                    }
+                    let mut value = c.clone();
+                    for (d, &e) in direction.iter().zip(exps) {
+                        for _ in 0..e {
+                            value = &value * d;
+                        }
+                    }
+                    out[degree as usize] = &out[degree as usize] + &value;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Format the series in human-readable polynomial + remainder form.
+    pub fn format(&self) -> String {
+        let vars = self.vars();
+        let parts: Vec<String> = self
+            .terms_iter()
+            .filter(|(_, c)| !c.is_zero())
+            .map(|(exps, c)| {
+                let mono: Vec<String> = vars
+                    .iter()
+                    .zip(&exps)
+                    .filter(|(_, e)| **e > 0)
+                    .map(|(v, &e)| {
+                        if e == 1 {
+                            (*v).to_string()
+                        } else {
+                            format!("{v}^{e}")
+                        }
+                    })
+                    .collect();
+                if mono.is_empty() {
+                    c.to_string()
+                } else {
+                    format!("({c})·{}", mono.join("·"))
+                }
+            })
+            .collect();
+        let poly = if parts.is_empty() {
+            "0".to_string()
+        } else {
+            parts.join(" + ")
+        };
+        if self.err.is_exact() {
+            poly
+        } else {
+            format!("{poly} + {}", self.err)
+        }
+    }
+}
+
 impl TirKernel {
+    /// Unified read-only view for any series-bearing kernel (`SeriesTable`,
+    /// `MultiSeriesTable`, or `OperatorSeries`).
+    pub fn series_view(&self) -> Option<SeriesView<'_>> {
+        match self {
+            Self::SeriesTable { var, coeffs, err } => Some(SeriesView {
+                kind: SeriesViewKind::Univariate { var, coeffs },
+                err,
+                operator: None,
+            }),
+            Self::MultiSeriesTable { vars, terms, err } => Some(SeriesView {
+                kind: SeriesViewKind::Multivariate { vars, terms },
+                err,
+                operator: None,
+            }),
+            Self::OperatorSeries {
+                operator,
+                vars,
+                terms,
+                err,
+            } => Some(SeriesView {
+                kind: SeriesViewKind::Multivariate { vars, terms },
+                err,
+                operator: Some(operator),
+            }),
+            Self::AffineMap(_) | Self::MatVec { .. } | Self::SparseMatrix { .. } => None,
+        }
+    }
+
+    /// Expansion variable names if this kernel is a series variant.
+    pub fn series_vars(&self) -> Option<Vec<&str>> {
+        self.series_view().map(|view| view.vars())
+    }
+
+    /// Static error grade attached to this kernel, when present.
+    pub fn err(&self) -> Option<&Err> {
+        match self {
+            Self::AffineMap(map) => Some(&map.err),
+            _ => self.series_view().map(|view| view.err()),
+        }
+    }
+
+    /// Iterate over `(exponents, &coeff)` pairs for any series variant.
+    pub fn terms_iter(&self) -> Option<SeriesTermsIter<'_>> {
+        self.series_view().map(|view| view.terms_iter())
+    }
+
     /// Shape invariants required by numerical execution.
     pub fn validate_numerical_shape(&self) -> Result<(), String> {
         if let Self::OperatorSeries { operator, .. } = self {
@@ -183,66 +612,64 @@ impl TirKernel {
                     return Err("a coefficient is not finite in f64".into());
                 }
             }
-            Self::SeriesTable { coeffs, .. } => {
-                if coeffs.iter().any(|c| !c.to_f64().is_finite()) {
-                    return Err("a coefficient is not finite in f64".into());
+            Self::SparseMatrix {
+                dim,
+                entries,
+                precision,
+                ..
+            } => {
+                if !entries.is_exact() && *precision == Precision::DoubleDouble {
+                    return Err(
+                        "approximate f64 sparse matrix entries cannot claim DoubleDouble precision"
+                            .into(),
+                    );
+                }
+                for (row, col, val) in entries.iter_f64() {
+                    if row >= *dim || col >= *dim {
+                        return Err(format!(
+                            "sparse matrix entry ({row}, {col}) is out of bounds for dim {dim}"
+                        ));
+                    }
+                    if !val.is_finite() {
+                        return Err("a coefficient is not finite in f64".into());
+                    }
                 }
             }
-            Self::MultiSeriesTable { vars, terms, .. }
-            | Self::OperatorSeries { vars, terms, .. } => {
-                if terms
-                    .iter()
-                    .any(|(exponents, _)| exponents.len() != vars.len())
-                {
-                    return Err("each monomial must have one exponent per variable".into());
-                }
-                if terms.iter().any(|(_, c)| !c.to_f64().is_finite()) {
-                    return Err("a coefficient is not finite in f64".into());
-                }
+            Self::SeriesTable { .. }
+            | Self::MultiSeriesTable { .. }
+            | Self::OperatorSeries { .. } => {
+                self.series_view()
+                    .expect("series variant")
+                    .validate()?;
             }
         }
         Ok(())
     }
 
+    /// Evaluate any series variant (`SeriesTable`, `MultiSeriesTable`, or `OperatorSeries`)
+    /// at a floating-point coordinate `point`.
+    pub fn eval_series_f64_at(&self, point: &[f64]) -> Option<f64> {
+        let view = self.series_view()?;
+        self.validate_numerical_shape().ok()?;
+        view.eval_f64_at(point)
+    }
+
     /// Multivariate evaluation.
     pub fn eval_multi_series_f64(&self, point: &[f64]) -> Option<f64> {
-        let (Self::MultiSeriesTable { vars, terms, .. } | Self::OperatorSeries { vars, terms, .. }) =
-            self
-        else {
-            return None;
-        };
-        if point.len() != vars.len()
-            || point.iter().any(|x| !x.is_finite())
-            || self.validate_numerical_shape().is_err()
-        {
-            return None;
-        }
-        let mut sum = 0.0;
-        for (exponents, coefficient) in terms {
-            let mut product = 1.0;
-            for (exponent, x) in exponents.iter().zip(point) {
-                for _ in 0..*exponent {
-                    product *= x;
-                }
+        match self {
+            Self::MultiSeriesTable { .. } | Self::OperatorSeries { .. } => {
+                self.eval_series_f64_at(point)
             }
-            sum += coefficient.to_f64() * product;
+            _ => None,
         }
-        sum.is_finite().then_some(sum)
     }
 
     /// Evaluate a `SeriesTable` at floating-point point `x` via Horner's method.
     pub fn eval_series_f64(&self, x: f64) -> Option<f64> {
-        let Self::SeriesTable { coeffs, .. } = self else {
-            return None;
-        };
-        if !x.is_finite() {
-            return None;
+        match self {
+            Self::SeriesTable { .. } => self.eval_series_f64_at(&[x]),
+            _ => None,
         }
-        let mut acc = 0.0f64;
-        for c in coeffs.iter().rev() {
-            acc = acc * x + c.to_f64();
-        }
-        acc.is_finite().then_some(acc)
     }
 
     /// A `MultiSeriesTable` from coefficients in any order; zeros are dropped.
@@ -261,104 +688,16 @@ impl TirKernel {
         Self::MultiSeriesTable { vars, terms, err }
     }
 
-    /// The univariate series of a `MultiSeriesTable` along the ray `vars = t · direction`,
-    /// through total degree `max_degree`: the coefficient of `t^n` is the sum of the
-    /// degree-`n` terms evaluated at `direction`.
+    /// The univariate series along the ray `vars = t · direction`, through total degree
+    /// `max_degree`: the coefficient of `t^n` is the sum of the degree-`n` terms
+    /// evaluated at `direction`.
     pub fn along_ray(&self, direction: &[Rational], max_degree: u32) -> Option<Vec<Rational>> {
-        let (Self::MultiSeriesTable { vars, terms, .. } | Self::OperatorSeries { vars, terms, .. }) =
-            self
-        else {
-            return None;
-        };
-        if direction.len() != vars.len() {
-            return None;
-        }
-        let mut out = vec![Rational::zero(); max_degree as usize + 1];
-        for (exps, c) in terms {
-            if exps.len() != vars.len() {
-                return None;
-            }
-            let degree: u64 = exps.iter().map(|&e| u64::from(e)).sum();
-            if degree > u64::from(max_degree) {
-                continue;
-            }
-            let mut value = c.clone();
-            for (d, &e) in direction.iter().zip(exps) {
-                for _ in 0..e {
-                    value = &value * d;
-                }
-            }
-            out[degree as usize] = &out[degree as usize] + &value;
-        }
-        Some(out)
+        self.series_view()?.along_ray(direction, max_degree)
     }
 
     /// Format a series table in human-readable polynomial + remainder form.
     pub fn format_series(&self) -> Option<String> {
-        if let Self::MultiSeriesTable { vars, terms, err }
-        | Self::OperatorSeries {
-            vars, terms, err, ..
-        } = self
-        {
-            let parts: Vec<String> = terms
-                .iter()
-                .map(|(exps, c)| {
-                    let mono: Vec<String> = vars
-                        .iter()
-                        .zip(exps)
-                        .filter(|(_, e)| **e > 0)
-                        .map(|(v, &e)| {
-                            if e == 1 {
-                                v.clone()
-                            } else {
-                                format!("{v}^{e}")
-                            }
-                        })
-                        .collect();
-                    if mono.is_empty() {
-                        c.to_string()
-                    } else {
-                        format!("({c})·{}", mono.join("·"))
-                    }
-                })
-                .collect();
-            let poly = if parts.is_empty() {
-                "0".to_string()
-            } else {
-                parts.join(" + ")
-            };
-            return Some(if err.is_exact() {
-                poly
-            } else {
-                format!("{poly} + {err}")
-            });
-        }
-        let Self::SeriesTable { var, coeffs, err } = self else {
-            return None;
-        };
-        let mut parts = Vec::new();
-        for (order, c) in coeffs.iter().enumerate() {
-            if c.is_zero() {
-                continue;
-            }
-            if order == 0 {
-                parts.push(c.to_string());
-            } else if order == 1 {
-                parts.push(format!("({c})·{var}"));
-            } else {
-                parts.push(format!("({c})·{var}^{order}"));
-            }
-        }
-        let poly = if parts.is_empty() {
-            "0".to_string()
-        } else {
-            parts.join(" + ")
-        };
-        if err.is_exact() {
-            Some(poly)
-        } else {
-            Some(format!("{poly} + {err}"))
-        }
+        self.series_view().map(|view| view.format())
     }
 
     /// Whether a `MatVec` kernel has a term with an imaginary matrix element, after
@@ -392,6 +731,63 @@ impl TirKernel {
         })
     }
 
+    /// Reference `f64` matrix-vector product $y = H \cdot v$ for real `MatVec` and
+    /// `SparseMatrix` kernels, assuming [`Self::validate_numerical_shape`] has already
+    /// succeeded.
+    fn apply_f64_validated(&self, input: &[f64]) -> Option<Vec<f64>> {
+        match self {
+            Self::MatVec { .. } => {
+                if self.matvec_is_complex()? {
+                    return None;
+                }
+                let zero = vec![0.0f64; input.len()];
+                self.apply_matvec_complex_f64_validated(input, &zero)
+                    .map(|(re, _)| re)
+            }
+            Self::SparseMatrix { dim, entries, .. } => {
+                if input.len() != *dim || input.iter().any(|x| !x.is_finite()) {
+                    return None;
+                }
+                let mut out = vec![0.0f64; *dim];
+                for (row, col, val) in entries.iter_f64() {
+                    let &x = input.get(col)?;
+                    let slot = out.get_mut(row)?;
+                    if x != 0.0 {
+                        *slot += val * x;
+                    }
+                }
+                out.iter().all(|y| y.is_finite()).then_some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Validate numerical shape invariants once and compute $y = H \cdot v$ for real
+    /// `MatVec` and `SparseMatrix` kernels, returning a descriptive error on shape,
+    /// complexity, or non-finite failures.
+    pub fn apply_f64_checked(&self, input: &[f64]) -> Result<Vec<f64>, String> {
+        self.validate_numerical_shape()?;
+        match self {
+            Self::MatVec { .. } => {
+                if self.matvec_is_complex().unwrap_or(true) {
+                    return Err("real matvec kernel cannot have a complex action".into());
+                }
+                self.apply_f64_validated(input)
+                    .ok_or_else(|| "invalid matvec input length or basis state".into())
+            }
+            Self::SparseMatrix { .. } => self
+                .apply_f64_validated(input)
+                .ok_or_else(|| "non-finite sparse matrix input or result".into()),
+            _ => Err("kernel does not support matrix-vector application".into()),
+        }
+    }
+
+    /// Reference `f64` matrix-vector product $y = H \cdot v$ for real `MatVec` and
+    /// `SparseMatrix` kernels.
+    pub fn apply_f64(&self, input: &[f64]) -> Option<Vec<f64>> {
+        self.apply_f64_checked(input).ok()
+    }
+
     /// Reference f64 matrix-free application $y = H \cdot v$ for real symmetric `MatVec` kernels.
     pub fn apply_matvec_f64(&self, input: &[f64]) -> Option<Vec<f64>> {
         // A real numerical interface must not silently discard imaginary terms.
@@ -408,6 +804,14 @@ impl TirKernel {
     /// maps outside the sector are dropped.
     pub fn apply_matvec_complex_f64(&self, re: &[f64], im: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
         self.validate_numerical_shape().ok()?;
+        self.apply_matvec_complex_f64_validated(re, im)
+    }
+
+    fn apply_matvec_complex_f64_validated(
+        &self,
+        re: &[f64],
+        im: &[f64],
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         let Self::MatVec { basis, terms, .. } = self else {
             return None;
         };
@@ -432,6 +836,9 @@ impl TirKernel {
                 let mut target = ket;
                 let mut phase = term.phase;
                 for (site, axis) in term.word.entries() {
+                    if site >= 64 {
+                        return None;
+                    }
                     let bit = (ket >> site) & 1;
                     match axis {
                         PauliAxis::X => {
@@ -483,13 +890,40 @@ impl TirKernel {
             } => {
                 let _ = writeln!(
                     out,
-                    "TirKernel::MatVec (basis={}, dim={}, terms={}, precision={precision:?})",
+                    "TirKernel::MatVec (basis={}, kind={:?}, dim={}, terms={}, precision={precision:?})",
                     basis.label,
+                    basis.kind,
                     basis.dim(),
                     terms.len()
                 );
                 for t in terms {
                     let _ = writeln!(out, "  ({}) * ({}) {}", t.coeff, t.phase, t.word);
+                }
+            }
+            Self::SparseMatrix {
+                label,
+                basis_kind,
+                dim,
+                entries,
+                precision,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "TirKernel::SparseMatrix (label={label}, basis={basis_kind:?}, dim={dim}, nnz={}, entries={}, precision={precision:?})",
+                    entries.len(),
+                    entries.kind_label()
+                );
+                match entries {
+                    SparseEntries::Exact(triples) => {
+                        for (row, col, val) in triples {
+                            let _ = writeln!(out, "  ({row}, {col}) -> {val}");
+                        }
+                    }
+                    SparseEntries::ApproxF64(triples) => {
+                        for (row, col, val) in triples {
+                            let _ = writeln!(out, "  ({row}, {col}) -> {val}");
+                        }
+                    }
                 }
             }
             Self::AffineMap(map) => {
@@ -581,5 +1015,142 @@ mod tests {
         let out = k.apply_matvec_f64(&[1.0, 0.0]).unwrap();
         assert!((out[0] - (-1.0)).abs() < 1e-12);
         assert!((out[1] - (-1.0)).abs() < 1e-12);
+        assert_eq!(k.apply_f64(&[1.0, 0.0]).unwrap(), out);
+    }
+
+    #[test]
+    fn series_view_unifies_all_series_variants() {
+        let err = Err::perturbative(Trunc::box_trunc(&[("x", 4)]));
+        let uni = TirKernel::SeriesTable {
+            var: "x".into(),
+            coeffs: vec![
+                Rational::from_i64(1),
+                Rational::zero(),
+                Rational::new_i64(-1, 2).unwrap(),
+            ],
+            err: err.clone(),
+        };
+        let multi = TirKernel::multi_series(
+            vec!["x".into(), "y".into()],
+            vec![
+                (vec![0, 0], Rational::from_i64(1)),
+                (vec![1, 1], Rational::from_i64(2)),
+            ],
+            err.clone(),
+        );
+        let op = TirKernel::OperatorSeries {
+            operator: ClusterOperator {
+                source: "H_eff".into(),
+                label: "n_0".into(),
+                modes: vec!["c0".into()],
+                bose_modes: vec![],
+                spins: vec![],
+                terms: vec![ClusterMonomial {
+                    create: vec![0],
+                    annihilate: vec![0],
+                    bose: vec![],
+                    spin: vec![],
+                    re: Rational::one(),
+                    im: Rational::zero(),
+                }],
+            },
+            vars: vec!["x".into()],
+            terms: vec![(vec![2], Rational::new_i64(3, 4).unwrap())],
+            err: err.clone(),
+        };
+
+        assert_eq!(uni.series_vars(), Some(vec!["x"]));
+        assert_eq!(multi.series_vars(), Some(vec!["x", "y"]));
+        assert_eq!(op.series_vars(), Some(vec!["x"]));
+        assert_eq!(uni.err(), Some(&err));
+        assert_eq!(multi.err(), Some(&err));
+        assert_eq!(op.err(), Some(&err));
+
+        assert!((uni.eval_series_f64_at(&[2.0]).unwrap() - (-1.0)).abs() < 1e-12);
+        assert!((multi.eval_series_f64_at(&[2.0, 3.0]).unwrap() - 13.0).abs() < 1e-12);
+        assert!((op.eval_series_f64_at(&[2.0]).unwrap() - 3.0).abs() < 1e-12);
+
+        let ray = uni.along_ray(&[Rational::from_i64(2)], 2).unwrap();
+        assert_eq!(
+            ray,
+            vec![Rational::from_i64(1), Rational::zero(), Rational::from_i64(-2)]
+        );
+        assert_eq!(
+            uni.format_series().as_deref(),
+            Some("1 + (-1/2)·x^2 + O(x^4)")
+        );
+        assert_eq!(uni.terms_iter().unwrap().count(), 3);
+        assert_eq!(multi.terms_iter().unwrap().count(), 2);
+        assert_eq!(op.terms_iter().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn sparse_matrix_validation_apply_and_dump() {
+        let q = |n, d| Rational::new_i64(n, d).unwrap();
+        // 2x2 symmetric matrix [[1, -1/2], [-1/2, 2]] with split diagonal entries to test summing.
+        let k = TirKernel::SparseMatrix {
+            label: "dimer".into(),
+            basis_kind: BasisKind::Fock,
+            dim: 2,
+            entries: SparseEntries::Exact(vec![
+                (0, 0, q(1, 2)),
+                (0, 0, q(1, 2)),
+                (0, 1, q(-1, 2)),
+                (1, 0, q(-1, 2)),
+                (1, 1, q(2, 1)),
+            ]),
+            precision: Precision::F64,
+        };
+        assert!(k.validate_numerical_shape().is_ok());
+        let y = k.apply_f64(&[2.0, 4.0]).unwrap();
+        assert!((y[0] - 0.0).abs() < 1e-12);
+        assert!((y[1] - 7.0).abs() < 1e-12);
+        assert_eq!(k.apply_f64_checked(&[2.0, 4.0]).unwrap(), y);
+        assert!(k.apply_f64(&[1.0]).is_none());
+        let dumped = k.dump();
+        assert!(dumped.contains("TirKernel::SparseMatrix"));
+        assert!(dumped.contains("Fock"));
+        assert!(dumped.contains("entries=exact"));
+
+        let bad = TirKernel::SparseMatrix {
+            label: "oob".into(),
+            basis_kind: BasisKind::Spin,
+            dim: 2,
+            entries: SparseEntries::Exact(vec![(0, 2, Rational::one())]),
+            precision: Precision::F64,
+        };
+        assert!(bad.validate_numerical_shape().is_err());
+        assert!(bad.apply_f64(&[1.0, 0.0]).is_none());
+
+        // ApproxF64 canonicalizes -0.0 and rejects non-finite values.
+        assert_eq!(ApproxF64::new(-0.0), ApproxF64::new(0.0));
+        assert!(ApproxF64::new(f64::NAN).is_none());
+        assert!(ApproxF64::new(f64::INFINITY).is_none());
+        assert!(ApproxF64::new(f64::NEG_INFINITY).is_none());
+
+        let approx = TirKernel::SparseMatrix {
+            label: "rabi_approx".into(),
+            basis_kind: BasisKind::Fock,
+            dim: 2,
+            entries: SparseEntries::ApproxF64(vec![
+                (0, 1, ApproxF64::new(2.0f64.sqrt()).unwrap()),
+                (1, 0, ApproxF64::new(2.0f64.sqrt()).unwrap()),
+            ]),
+            precision: Precision::F64,
+        };
+        assert!(approx.validate_numerical_shape().is_ok());
+        assert!(approx.dump().contains("entries=approx_f64"));
+        let ay = approx.apply_f64(&[1.0, 2.0]).unwrap();
+        assert!((ay[0] - 2.0 * 2.0f64.sqrt()).abs() < 1e-12);
+        assert!((ay[1] - 2.0f64.sqrt()).abs() < 1e-12);
+
+        let bad_dd_approx = TirKernel::SparseMatrix {
+            label: "rabi_dd".into(),
+            basis_kind: BasisKind::Fock,
+            dim: 2,
+            entries: SparseEntries::ApproxF64(vec![(0, 0, ApproxF64::new(1.0).unwrap())]),
+            precision: Precision::DoubleDouble,
+        };
+        assert!(bad_dd_approx.validate_numerical_shape().is_err());
     }
 }

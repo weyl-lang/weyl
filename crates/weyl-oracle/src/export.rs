@@ -489,13 +489,25 @@ pub fn export_sw(
     {
         return Err("invalid SW level count or particle sector".into());
     }
-    if model.bose_modes.is_empty() != sector.boson_cutoff.is_none()
-        || sector.boson_cutoff == Some(0)
-    {
-        return Err(
-            "specify a positive --boson-cutoff exactly for clusters with boson modes".into(),
-        );
-    }
+    let resolved_boson_cutoff = if model.bose_modes.is_empty() {
+        if sector.boson_cutoff.is_some() {
+            return Err("do not specify --boson-cutoff for clusters without boson modes".into());
+        }
+        None
+    } else {
+        if sector.boson_cutoff == Some(0) {
+            return Err("specify a positive --boson-cutoff for clusters with boson modes".into());
+        }
+        let caps = crate::resolve_boson_cutoffs(model, sector.boson_cutoff.unwrap_or(0))
+            .map_err(|e| e.to_string())?;
+        let first = caps[0];
+        if caps.iter().any(|&c| c != first) {
+            return Err(format!(
+                "external QuSpin SW export requires a uniform effective boson cutoff across modes, got {caps:?}"
+            ));
+        }
+        Some(u32::from(first))
+    };
     if !at.is_empty() && (at.len() != vars.len() || vars.iter().any(|v| !at.contains_key(v))) {
         return Err(format!(
             "--at must assign every SW parameter: {}",
@@ -527,7 +539,7 @@ pub fn export_sw(
     Ok(json!({
         "schema":"weyl.sw-ed-model","name":model.name,"order":effective.order,
         "geometry":model.geometry,"modes":model.modes,"spins":model.spins,"physical":model.physical,
-        "bosons":model.bose_modes,"boson_cutoff":sector.boson_cutoff,
+        "bosons":model.bose_modes,"boson_cutoff":resolved_boson_cutoff,
         "particles":sector.particles,"levels":sector.levels,
         "variables":vars,"ray":ray.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "points":ts.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -618,4 +630,125 @@ pub fn check_sw_energies(
             outcome
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn boson_sw_fixture(bose_max_occ: Vec<u16>) -> (weyl_sir::FermiSwModel, weyl_sir::EffectiveHamiltonian) {
+        let model = weyl_sir::FermiSwModel {
+            physical: BTreeMap::new(),
+            kind: weyl_sir::SwExpansionKind::SchriefferWolff,
+            name: SmolStr::new("boson_test"),
+            modes: vec![SmolStr::new("c_0")],
+            h0: Vec::new(),
+            perturbations: vec![(SmolStr::new("g"), Vec::new())],
+            higher: Vec::new(),
+            order: 2,
+            symmetry: None,
+            spin: None,
+            bose_modes: vec![SmolStr::new("a_0"), SmolStr::new("a_1")],
+            bose_max_occ,
+            host: None,
+            spins: Vec::new(),
+            geometry: Default::default(),
+            lattice: None,
+            probes: Vec::new(),
+            dressed_probes: Vec::new(),
+        };
+        let effective = weyl_sir::EffectiveHamiltonian {
+            name: SmolStr::new("boson_test"),
+            vars: vec![SmolStr::new("g")],
+            order: 2,
+            modes: model.modes.clone(),
+            bose_modes: model.bose_modes.clone(),
+            spins: Vec::new(),
+            terms: Vec::new(),
+            transfers: Vec::new(),
+            reduced: None,
+            dressed: BTreeMap::new(),
+            generator_poles: Vec::new(),
+            cell: None,
+        };
+        (model, effective)
+    }
+
+    #[test]
+    fn export_sw_resolves_boson_cutoffs_consistently_with_sparse_tir() {
+        let at = BTreeMap::new();
+
+        // 1. Model cap [2, 2] clamps larger requested cutoff Some(5) to 2.
+        let (m_uniform, e_uniform) = boson_sw_fixture(vec![2, 2]);
+        let doc = export_sw(
+            &m_uniform,
+            &e_uniform,
+            &at,
+            SwSector {
+                particles: None,
+                levels: 1,
+                boson_cutoff: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(doc["boson_cutoff"], json!(2));
+
+        // 2. Model cap [2, 2] with boson_cutoff: None resolves to 2.
+        let doc_model_only = export_sw(
+            &m_uniform,
+            &e_uniform,
+            &at,
+            SwSector {
+                particles: None,
+                levels: 1,
+                boson_cutoff: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(doc_model_only["boson_cutoff"], json!(2));
+
+        // 3. Heterogeneous effective caps [2, 3] with Some(5) are rejected cleanly.
+        let (m_het, e_het) = boson_sw_fixture(vec![2, 3]);
+        let err = export_sw(
+            &m_het,
+            &e_het,
+            &at,
+            SwSector {
+                particles: None,
+                levels: 1,
+                boson_cutoff: Some(5),
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("uniform effective boson cutoff"), "{err}");
+
+        // 4. Heterogeneous model caps [2, 3] clamped by Some(2) become uniform [2, 2] and succeed.
+        let doc_clamped = export_sw(
+            &m_het,
+            &e_het,
+            &at,
+            SwSector {
+                particles: None,
+                levels: 1,
+                boson_cutoff: Some(2),
+            },
+        )
+        .unwrap();
+        assert_eq!(doc_clamped["boson_cutoff"], json!(2));
+
+        // 5. Untruncated model with None is rejected consistently with sparse TIR.
+        let (m_untrunc, e_untrunc) = boson_sw_fixture(Vec::new());
+        let untrunc_err = export_sw(
+            &m_untrunc,
+            &e_untrunc,
+            &at,
+            SwSector {
+                particles: None,
+                levels: 1,
+                boson_cutoff: None,
+            },
+        )
+        .unwrap_err();
+        assert!(untrunc_err.contains("untruncated"), "{untrunc_err}");
+    }
 }

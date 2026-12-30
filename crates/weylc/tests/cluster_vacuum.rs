@@ -410,15 +410,27 @@ fn assert_stage_a(report: &weylc::PipelineReport, order: u32) {
             .unwrap()
             .1
     };
-    let eval = node("cluster.eval");
-    assert_eq!(eval.params["reached_order"], order);
-    assert_eq!(eval.params["epsilon_0"], 2);
-    assert_eq!(eval.params["one_particle"]["reached_order"], order);
-    assert_eq!(eval.params["one_particle"]["band"], "P");
+    let meta = report
+        .cluster_metadata
+        .values()
+        .next()
+        .expect("cluster.eval records metadata in artifacts");
+    assert_eq!(meta["reached_order"], order);
+    assert_eq!(meta["epsilon_0"], 2);
+    assert_eq!(meta["one_particle"]["reached_order"], order);
+    assert_eq!(meta["one_particle"]["band"], "P");
     // The oracle compared the density and every hopping amplitude, not just one series.
+    let ff_oracle = report
+        .telemetry
+        .iter()
+        .find(|r| r.node == "oracle.free_fermion")
+        .and_then(|r| r.oracle.as_ref())
+        .expect("free-fermion oracle telemetry");
     assert_eq!(
-        node("oracle.free_fermion").params["compared"]
-            .as_array()
+        ff_oracle
+            .comparisons
+            .as_ref()
+            .and_then(|v| v.as_array())
             .unwrap()
             .len(),
         n + 2

@@ -15,12 +15,6 @@ pub(super) struct DoubleExpandParams {
     pure_order: u32,
     total_order: u32,
     compare_through: Option<u32>,
-    group: String,
-    subgroup: Vec<u32>,
-    bulk_gap: u32,
-    coset_dimension: usize,
-    pinned_dimension: usize,
-    rings: [[u32; 2]; 2],
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -32,16 +26,13 @@ pub(super) struct DoubleOracleParams {
     pure_order: u32,
     total_order: u32,
     circumference: u32,
-    order: u32,
-    hilbert_dimension: u32,
-    potts_length: u32,
     directions: u32,
     precision: String,
 }
 #[derive(Default)]
-pub(super) struct Expand;
+pub(super) struct DoubleExpandPass;
 #[derive(Default)]
-pub(super) struct Compare;
+pub(super) struct DoubleOraclePass;
 fn publish(
     artifacts: &mut Artifacts,
     m: &CylinderModel,
@@ -126,12 +117,12 @@ fn other(b: &BoundarySeries) -> Polynomial {
         .map(|(&key, v)| (key, v.clone() - b.hopping[1][&key].clone()))
         .collect()
 }
-impl Pass for Expand {
+impl Pass for DoubleExpandPass {
     const NAME: &'static str = "pcut.double";
     type Params = DoubleExpandParams;
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t = Instant::now();
-        let Some(m) = cx.sir.cylinder.as_ref() else {
+        let Some(m) = cx.sir.cylinder() else {
             return cluster::pcut_failure(node, DiagCode::E0412, "missing cylinder".into());
         };
         let compute = || -> Result<_, String> {
@@ -216,7 +207,7 @@ fn poly(artifacts: &Artifacts, name: &str, pure: bool) -> Option<Poly> {
             _ => None,
         })
 }
-impl Pass for Compare {
+impl Pass for DoubleOraclePass {
     const NAME: &'static str = "oracle.double";
     type Params = DoubleOracleParams;
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
@@ -234,7 +225,7 @@ impl Pass for Compare {
             results,
             coverage,
         } = quantum_double::check(
-            cx.sir.cylinder.as_ref(),
+            cx.original_sir().cylinder(),
             request,
             |name, pure| poly(&cx.artifacts, name, pure),
             cx.artifacts
@@ -243,6 +234,23 @@ impl Pass for Compare {
                 .map_or(&[], Vec::as_slice),
         );
         cx.artifacts.extend_verdicts(results.clone());
+        let mut overall = verdict.to_record(
+            p.target.clone(),
+            weyl_oracle::VerifierKind::QuantumDouble,
+            Self::NAME,
+        );
+        overall.coverage = Some(format!(
+            "quantum double cylinder L={}, pure≤{}, total≤{}",
+            p.circumference, p.pure_order, p.total_order
+        ));
+        cx.artifacts.push_verification(overall);
+        for (sub_name, sub_verdict) in &results {
+            cx.artifacts.push_verification(sub_verdict.to_record(
+                format!("{}:{sub_name}", p.target),
+                weyl_oracle::VerifierKind::QuantumDouble,
+                Self::NAME,
+            ));
+        }
         let through = p.circumference - 1;
         let mut comparisons = vec![];
         for s in &mut cx.artifacts.series {
@@ -337,7 +345,7 @@ mod tests {
         };
         let mut initial = run(None);
         assert!(initial.sir.terms.is_empty());
-        assert_eq!(initial.sir.cylinder.as_ref().unwrap().bulk_gap, 2);
+        assert_eq!(initial.sir.cylinder().unwrap().bulk_gap, 2);
         assert_eq!(initial.artifacts.double_rings["H_eff"].len(), 1);
         assert!(
             initial.verdicts.iter().all(|(_, v)| v.is_pass()),
@@ -393,5 +401,33 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn oracle_double_reads_original_sir_independently_of_cx_sir_mutation() {
+        let source = include_str!("../../../../examples/ds3_z3_boundary_pcut.weyl")
+            .replace("x¹¹", "x³")
+            .replace("total order 6", "total order 2")
+            .replace("L = 3", "L = 2");
+        let checked = CompileSession::from_source("iso.weyl", source).check();
+        let (sir, mut graph) = weyl_hir::lower_to_sir(&checked.hir);
+        let mut cx = PassCx::new(checked.hir, sir, Default::default());
+        let scheduler = HeuristicScheduler::new();
+        scheduler
+            .run_selected(&mut graph, &mut cx, &["pcut.double".into()])
+            .unwrap();
+        // Mutating `cx.sir` after expansion must not affect `oracle.double`, which
+        // reads its reference cylinder strictly from `cx.original_sir`.
+        cx.sir.systems.clear();
+        assert!(cx.sir.cylinder().is_none());
+        assert!(cx.original_sir().cylinder().is_some());
+        scheduler
+            .run_selected(&mut graph, &mut cx, &["oracle.double".into()])
+            .unwrap();
+        assert!(
+            !cx.verdicts.is_empty() && cx.verdicts.iter().all(|(_, v)| v.is_pass()),
+            "{:?}",
+            cx.verdicts
+        );
     }
 }

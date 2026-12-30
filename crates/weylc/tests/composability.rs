@@ -438,7 +438,27 @@ compare K with exact spectrum
 "
     );
     let report = run(&hybrid);
-    assert_eq!(report["status"], "completed", "{report}");
+    // Exact modular spectrum verification passes for the graded+fermion hybrid model,
+    // while the auxiliary footprint criterion is unsupported for fermion-odd terms and
+    // is preserved explicitly as inconclusive rather than silently collapsed to pass.
+    let verifications = report["verifications"]
+        .as_array()
+        .expect("typed verifications");
+    assert!(
+        verifications.iter().any(|v| {
+            v["oracle_name"] == "oracle.sw_spectrum" && v["outcome"]["verdict"] == "pass"
+        }),
+        "expected sw_spectrum pass: {report}"
+    );
+    assert!(
+        verifications.iter().any(|v| {
+            v["oracle_name"] == "oracle.sw_footprint"
+                && v["outcome"]["verdict"] == "inconclusive"
+                && v["outcome"]["cause"] == "unsupported"
+        }),
+        "expected sw_footprint unsupported inconclusive: {report}"
+    );
+    assert_eq!(report["status"], "inconclusive", "{report}");
     for rhs in ["bʸ_2", "bʸ_1", "c_2"] {
         for anti in [true, false] {
             let src = format!(
@@ -563,7 +583,7 @@ compare H_eff with exact diagonalization at t = 1/20
         referenced.observables["J2"],
         weyl_num::Rational::from_i64(4)
     );
-    assert!(referenced.spectral_errors[0].certified_bound.is_some());
+    assert!(referenced.spectral_errors[0].remainder_estimate.is_some());
 
     // Chained SW -> dressed perturbation -> nested SW -> symmetry/Hermitian claims -> spectrum oracle.
     let nested_src = "
@@ -1397,14 +1417,10 @@ expand H_eff ≔ SW of H around H₀ to O(J³)
         baseline.sw_clusters["H_eff"]
     );
     let plan = |r: &weylc::PipelineReport| {
-        r.graph
-            .nodes
-            .iter()
-            .find(|(_, n)| n.label == "H_eff" && n.pass == "sw.expand")
-            .unwrap()
-            .1
-            .params["clusters"]
-            .clone()
+        r.sw_cluster_plans
+            .get("H_eff")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
     };
     assert!(!plan(&baseline).is_null());
     assert_eq!(plan(&referenced), plan(&baseline));

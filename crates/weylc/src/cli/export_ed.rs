@@ -18,6 +18,14 @@ pub struct ExportEdArgs {
     pub out: PathBuf,
 }
 
+fn remove_stale_tir_kernel(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn execute(args: ExportEdArgs) -> anyhow::Result<ExitCode> {
     let session = CompileSession::from_file(&args.file)?;
     let checked = session.check();
@@ -75,6 +83,50 @@ pub fn execute(args: ExportEdArgs) -> anyhow::Result<ExitCode> {
     std::fs::write(&script_path, weyl_oracle::export::SOLVER_SCRIPT)?;
     let quspin_path = args.out.join("solve_ed_quspin.py");
     std::fs::write(&quspin_path, weyl_oracle::export::QUSPIN_SCRIPT)?;
+    let tir_path = args.out.join("tir_kernel.json");
+    remove_stale_tir_kernel(&tir_path)?;
+    if model["qubits"].as_u64().is_some_and(|n| n <= 20) {
+        let mut matvec_point = point.clone();
+        for (extent, value) in [
+            (&checked.hir.lattice.circumference, size_l),
+            (&checked.hir.lattice.height, height_w),
+        ] {
+            if let Some(weyl_hir::Extent::Symbol(s)) = extent {
+                matvec_point.insert(
+                    s.clone(),
+                    weyl_num::Rational::from_i64(i64::from(value)),
+                );
+            }
+        }
+        match weyl_oracle::EdOracle::build_microscopic_matvec(
+            &sir,
+            &checked.hir.lattice,
+            size_l,
+            height_w,
+            &matvec_point,
+            weyl_tir::Precision::F64,
+        ) {
+            Ok(mut kernel) => {
+                if let weyl_tir::TirKernel::MatVec { basis, .. } = &mut kernel {
+                    let params: Vec<String> = matvec_point
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    basis.label = format!(
+                        "{} ({size_l}x{height_w}; at: {}; {})",
+                        sir.name,
+                        params.join(", "),
+                        basis.label
+                    );
+                }
+                std::fs::write(&tir_path, serde_json::to_string_pretty(&kernel)? + "\n")?;
+                println!("wrote {} (exact matvec)", tir_path.display());
+            }
+            Err(err) => {
+                eprintln!("warning: skipped tir_kernel.json export: {err}");
+            }
+        }
+    }
     println!(
         "{} effective qubits ({} microscopic); wrote {}, {} and {}",
         model["n_eff"],
@@ -130,6 +182,55 @@ fn export_sw_cluster(
     let script = args.out.join("solve_ed_quspin.py");
     std::fs::write(&path, serde_json::to_string_pretty(&doc)?)?;
     std::fs::write(&script, QUSPIN_SCRIPT)?;
+    let tir_point: BTreeMap<smol_str::SmolStr, weyl_num::Rational> = if point.is_empty() {
+        effective
+            .vars
+            .iter()
+            .map(|v| {
+                (
+                    v.clone(),
+                    weyl_num::Rational::new_i64(1, 10).expect("nonzero"),
+                )
+            })
+            .collect()
+    } else {
+        point.clone()
+    };
+    let tir_path = args.out.join("tir_kernel.json");
+    remove_stale_tir_kernel(&tir_path)?;
+    let max_boson_occ = args.boson_cutoff.unwrap_or(0);
+    let kernel_result = match weyl_oracle::EdOracle::build_cluster_sparse_kernel_in_sector(
+        &bare,
+        &tir_point,
+        max_boson_occ,
+        args.particles,
+        weyl_tir::Precision::F64,
+    ) {
+        Ok(kernel) => Ok((kernel, "exact")),
+        Err(exact_err @ weyl_oracle::SparseKernelError::IrrationalLadderFactor { .. }) => {
+            weyl_oracle::EdOracle::build_cluster_sparse_kernel_approx_in_sector(
+                &bare,
+                &tir_point,
+                max_boson_occ,
+                args.particles,
+                weyl_tir::Precision::F64,
+            )
+            .map(|kernel| (kernel, "approx_f64"))
+            .map_err(|approx_err| {
+                format!("{exact_err}; approx_f64 fallback also failed: {approx_err}")
+            })
+        }
+        Err(err) => Err(err.to_string()),
+    };
+    match kernel_result {
+        Ok((kernel, mode)) => {
+            std::fs::write(&tir_path, serde_json::to_string_pretty(&kernel)? + "\n")?;
+            println!("wrote {} ({mode} sparse matrix)", tir_path.display());
+        }
+        Err(err) => {
+            eprintln!("warning: skipped tir_kernel.json export: {err}");
+        }
+    }
     println!(
         "SW {} at order {}, wrote {} and {}",
         bare.name,

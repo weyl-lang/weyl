@@ -393,8 +393,11 @@ pub struct PassCx {
     ed_energies: weyl_oracle::protocol::EdEnergyCache,
     ed_controls: Vec<CachedControl>,
     pub run_id: String,
-    pub hir: HirModule,
+    hir: HirModule,
     pub elaboration: weyl_hir::ElaborationArtifacts,
+    /// Fresh SIR lowered directly from `hir` before any e-graph or MCP rewrite.
+    /// Runtime oracle passes read reference models from here to enforce oracle isolation.
+    original_sir: SirModel,
     pub sir: SirModel,
     expansion_models: BTreeMap<SmolStr, SirModel>,
     pub rewrites: BTreeMap<SmolStr, EquivalenceProof>,
@@ -406,6 +409,11 @@ pub struct PassCx {
     /// Workspace-bundled data files keyed by normalized relative path, used when data
     /// sets are supplied inline with a session without reading the filesystem.
     pub data_files: BTreeMap<String, Vec<u8>>,
+    pub(crate) exact_program: Option<crate::exact::ExactProgram>,
+    pub(crate) exact_report: Option<crate::exact::ExactReport>,
+    pub(crate) exact_with_lean: bool,
+    pub(crate) symtft: Option<weyl_symtft::SymTftFindings>,
+    pub(crate) core_derivations: Option<Vec<weyl_core::DerivationTrace>>,
 }
 
 impl std::ops::Deref for PassCx {
@@ -415,7 +423,40 @@ impl std::ops::Deref for PassCx {
     }
 }
 
+/// Consumed outputs moved out of [`PassCx`] when assembling a [`crate::driver::PipelineReport`].
+pub(crate) struct PassCxOutputs {
+    pub hir: HirModule,
+    pub original_sir: SirModel,
+    pub elaboration: weyl_hir::ElaborationArtifacts,
+    pub sir: SirModel,
+    pub rewrites: BTreeMap<SmolStr, EquivalenceProof>,
+    pub artifacts: Artifacts,
+    pub telemetry: Vec<TelemetryRecord>,
+}
+
 impl PassCx {
+    /// Read-only access to the elaborated HIR source module.
+    pub fn hir(&self) -> &HirModule {
+        &self.hir
+    }
+
+    /// Read-only access to the immutable pre-rewrite SIR model lowered directly from `hir`.
+    pub fn original_sir(&self) -> &SirModel {
+        &self.original_sir
+    }
+
+    pub(crate) fn into_outputs(self) -> PassCxOutputs {
+        PassCxOutputs {
+            hir: self.hir,
+            original_sir: self.original_sir,
+            elaboration: self.elaboration,
+            sir: self.sir,
+            rewrites: self.rewrites,
+            artifacts: self.artifacts,
+            telemetry: self.telemetry,
+        }
+    }
+
     pub fn new(hir: HirModule, sir: SirModel, budget: SessionBudget) -> Self {
         Self::with_priority(hir, sir, budget, &[])
     }
@@ -427,6 +468,7 @@ impl PassCx {
     ) -> Self {
         let deadline =
             Instant::now().checked_add(std::time::Duration::from_millis(budget.wall_ms()));
+        let original_sir = weyl_hir::lower_to_sir(&hir).0;
         let mut rewrites = BTreeMap::new();
         let mut remarks = Vec::new();
         let mut optimize = |name: &str, model: SirModel| {
@@ -465,6 +507,7 @@ impl PassCx {
             run_id: "r-000001".to_string(),
             hir,
             elaboration: Default::default(),
+            original_sir,
             sir,
             rewrites,
             expansion_models,
@@ -473,6 +516,11 @@ impl PassCx {
             budget,
             data_root: None,
             data_files: BTreeMap::new(),
+            exact_program: None,
+            exact_report: None,
+            exact_with_lean: false,
+            symtft: None,
+            core_derivations: None,
         }
     }
 }
@@ -503,6 +551,6 @@ pub use oracle::{EdOracleParams, EdOraclePass, FreeFermionOraclePass, OraclePara
 pub use pade::{DlogPadeParams, DlogPadePass};
 pub use pcut::{PcutCoeffsParams, PcutCoeffsPass, sir_delta_q};
 pub use scheduler::{
-    DeclaredParams, FallbackParams, GATE_FALLBACK, GATE_UNCERTAINTY, HeuristicScheduler,
-    ORACLE_CHECK, PassDescriptor, UncertaintyGateParams,
+    CORE_DERIVE, DeclaredParams, EXACT_CERTIFY, FallbackParams, GATE_FALLBACK, GATE_UNCERTAINTY,
+    HeuristicScheduler, ORACLE_CHECK, PassDescriptor, UncertaintyGateParams,
 };

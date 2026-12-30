@@ -245,6 +245,237 @@ theorem complex_scale_breaks_t_invariance (p : Option Parity) :
     tInvariant (scaleComplexParity p) = false := by
   rfl
 
+section AntiunitaryTimeReversal
+
+open scoped Matrix
+
+/-- Action of an antiunitary time-reversal operator `𝒯 = U ∘ K` (unitary `U` composed with
+complex conjugation `K`) on a linear operator `A`:
+`𝒯 A 𝒯⁻¹ = U · Ā · Uᴴ`, where `Ā = A.map star` is entrywise complex conjugation. -/
+def antiunitaryAction {n : Type*} [Fintype n] [DecidableEq n]
+    (U A : Matrix n n ℂ) : Matrix n n ℂ :=
+  U * A.map star * Uᴴ
+
+theorem antiunitaryAction_smul {n : Type*} [Fintype n] [DecidableEq n]
+    (U A : Matrix n n ℂ) (c : ℂ) :
+    antiunitaryAction U (c • A) = star c • antiunitaryAction U A := by
+  have hmap : (c • A).map star = star c • A.map star := by
+    ext i j
+    simp [star_mul, mul_comm]
+  rw [antiunitaryAction, antiunitaryAction, hmap, Matrix.mul_smul, Matrix.smul_mul]
+
+theorem antiunitaryAction_add {n : Type*} [Fintype n] [DecidableEq n]
+    (U A B : Matrix n n ℂ) :
+    antiunitaryAction U (A + B) = antiunitaryAction U A + antiunitaryAction U B := by
+  have hmap : (A + B).map star = A.map star + B.map star := by
+    ext i j
+    simp
+  rw [antiunitaryAction, antiunitaryAction, antiunitaryAction, hmap, Matrix.mul_add, Matrix.add_mul]
+
+theorem antiunitaryAction_mul {n : Type*} [Fintype n] [DecidableEq n]
+    {U : Matrix n n ℂ} (hU : Uᴴ * U = 1) (A B : Matrix n n ℂ) :
+    antiunitaryAction U (A * B) = antiunitaryAction U A * antiunitaryAction U B := by
+  have hmap : (A * B).map star = A.map star * B.map star := by
+    ext i j
+    simp [Matrix.mul_apply, star_sum, star_mul, mul_comm]
+  unfold antiunitaryAction
+  rw [hmap]
+  calc
+    U * (A.map star * B.map star) * Uᴴ
+      = (U * A.map star) * (1 * B.map star) * Uᴴ := by
+        rw [Matrix.one_mul, Matrix.mul_assoc U (A.map star) (B.map star)]
+    _ = (U * A.map star) * ((Uᴴ * U) * B.map star) * Uᴴ := by rw [hU]
+    _ = (U * A.map star * Uᴴ) * (U * B.map star * Uᴴ) := by simp only [Matrix.mul_assoc]
+
+theorem antiunitaryAction_conjTranspose {n : Type*} [Fintype n] [DecidableEq n]
+    (U A : Matrix n n ℂ) :
+    antiunitaryAction U Aᴴ = (antiunitaryAction U A)ᴴ := by
+  have hmap : Aᴴ.map star = (A.map star)ᴴ := by
+    ext i j
+    simp
+  unfold antiunitaryAction
+  rw [Matrix.conjTranspose_mul, Matrix.conjTranspose_mul, Matrix.conjTranspose_conjTranspose,
+    hmap, Matrix.mul_assoc]
+
+/-- Hilbert-space semantics of `Parity` under antiunitary time reversal `𝒯 = U K`. -/
+def HasTParity {n : Type*} [Fintype n] [DecidableEq n]
+    (U A : Matrix n n ℂ) : Parity → Prop
+  | .even => antiunitaryAction U A = A
+  | .odd => antiunitaryAction U A = -A
+  | .mixed => True
+
+private theorem matrix_smul_eq_zero_left {n : Type*} {c : ℂ} {A : Matrix n n ℂ}
+    (h : c • A = 0) (hA : A ≠ 0) : c = 0 := by
+  by_contra hc
+  apply hA
+  ext i j
+  have hij : c * A i j = 0 := congrFun (congrFun h i) j
+  exact (mul_eq_zero.mp hij).resolve_left hc
+
+/-- Scaling by a real scalar preserves definite `𝒯`-parity (`even`, `odd`, `mixed`). -/
+theorem hasTParity_real_smul {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} {p : Parity} (hA : HasTParity U A p) (r : ℝ) :
+    HasTParity U ((r : ℂ) • A) p := by
+  have hr : star (r : ℂ) = (r : ℂ) := by
+    simp [Complex.star_def, Complex.conj_ofReal]
+  cases p with
+  | even =>
+    simp only [HasTParity] at hA ⊢
+    rw [antiunitaryAction_smul, hr, hA]
+  | odd =>
+    simp only [HasTParity] at hA ⊢
+    rw [antiunitaryAction_smul, hr, hA, smul_neg]
+  | mixed => trivial
+
+/-- Matching `𝒯`-parity is preserved under operator addition. -/
+theorem hasTParity_add {n : Type*} [Fintype n] [DecidableEq n]
+    {U A B : Matrix n n ℂ} {p : Parity}
+    (hA : HasTParity U A p) (hB : HasTParity U B p) :
+    HasTParity U (A + B) p := by
+  cases p with
+  | even =>
+    simp only [HasTParity] at hA hB ⊢
+    rw [antiunitaryAction_add, hA, hB]
+  | odd =>
+    simp only [HasTParity] at hA hB ⊢
+    rw [antiunitaryAction_add, hA, hB, neg_add]
+  | mixed => trivial
+
+/-- Soundness of `addParity` with respect to antiunitary `𝒯`-parity semantics. -/
+theorem addParity_sound {n : Type*} [Fintype n] [DecidableEq n]
+    {U A B : Matrix n n ℂ} {p₁ p₂ q : Parity}
+    (hA : HasTParity U A p₁) (hB : HasTParity U B p₂)
+    (hcomb : addParity (some p₁) (some p₂) = some (some q)) :
+    HasTParity U (A + B) q := by
+  cases p₁ <;> cases p₂ <;> simp only [addParity, reduceCtorEq, Option.some.injEq] at hcomb
+  all_goals subst hcomb; exact hasTParity_add hA hB
+
+/-- Soundness of `tInvariant`: whenever `HasTParity U A p` and `tInvariant (some p) = true`,
+`A` is genuinely `𝒯`-invariant (`antiunitaryAction U A = A`). -/
+theorem tInvariant_sound {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} {p : Parity}
+    (hA : HasTParity U A p) (hinv : tInvariant (some p) = true) :
+    antiunitaryAction U A = A := by
+  cases p with
+  | even => exact hA
+  | odd => simp [tInvariant] at hinv
+  | mixed => simp [tInvariant] at hinv
+
+/-- Exact characterization of when `c • A` is `𝒯`-even for a nonzero `𝒯`-even operator `A`:
+precisely when `c` is real (`c.im = 0`). -/
+theorem hasTParity_smul_even_iff_of_even {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} (hA : HasTParity U A .even) (hAne : A ≠ 0) (c : ℂ) :
+    HasTParity U (c • A) .even ↔ c.im = 0 := by
+  simp only [HasTParity] at hA ⊢
+  rw [antiunitaryAction_smul, hA]
+  constructor
+  · intro h
+    have hsub : (star c - c) • A = 0 := by
+      rw [sub_smul, h, sub_self]
+    have hst : star c = c := sub_eq_zero.mp (matrix_smul_eq_zero_left hsub hAne)
+    have him : -c.im = c.im := by
+      simpa [Complex.star_def, Complex.conj_im] using congrArg Complex.im hst
+    have h2 : (2 : ℝ) * c.im = 0 := by
+      rw [two_mul]
+      exact add_eq_zero_iff_eq_neg.mpr him.symm
+    exact (mul_eq_zero.mp h2).resolve_left two_ne_zero
+  · intro him
+    have hst : star c = c := by
+      apply Complex.ext
+      · simp [Complex.star_def]
+      · simp [Complex.star_def, him]
+    rw [hst]
+
+/-- Exact characterization of when `c • A` is `𝒯`-odd for a nonzero `𝒯`-even operator `A`:
+precisely when `c` is purely imaginary (`c.re = 0`). -/
+theorem hasTParity_smul_odd_iff_of_even {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} (hA : HasTParity U A .even) (hAne : A ≠ 0) (c : ℂ) :
+    HasTParity U (c • A) .odd ↔ c.re = 0 := by
+  simp only [HasTParity] at hA ⊢
+  rw [antiunitaryAction_smul, hA]
+  constructor
+  · intro h
+    have hadd : (star c + c) • A = 0 := by
+      rw [add_smul, h, neg_add_cancel]
+    have hst : star c = -c := eq_neg_of_add_eq_zero_left (matrix_smul_eq_zero_left hadd hAne)
+    have hre : c.re = -c.re := by
+      simpa [Complex.star_def, Complex.conj_re, Complex.neg_re] using congrArg Complex.re hst
+    have h2 : (2 : ℝ) * c.re = 0 := by
+      rw [two_mul]
+      exact add_eq_zero_iff_eq_neg.mpr hre
+    exact (mul_eq_zero.mp h2).resolve_left two_ne_zero
+  · intro hre
+    have hst : star c = -c := by
+      apply Complex.ext
+      · simp [Complex.star_def, hre]
+      · simp [Complex.star_def]
+    rw [hst, neg_smul]
+
+/-- Exact characterization of when `c • A` is `𝒯`-odd for a nonzero `𝒯`-odd operator `A`:
+precisely when `c` is real (`c.im = 0`). -/
+theorem hasTParity_smul_odd_iff_of_odd {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} (hA : HasTParity U A .odd) (hAne : A ≠ 0) (c : ℂ) :
+    HasTParity U (c • A) .odd ↔ c.im = 0 := by
+  simp only [HasTParity] at hA ⊢
+  rw [antiunitaryAction_smul, hA, smul_neg]
+  constructor
+  · intro h
+    have hsub : (star c - c) • A = 0 := by
+      rw [sub_smul, neg_injective h, sub_self]
+    have hst : star c = c := sub_eq_zero.mp (matrix_smul_eq_zero_left hsub hAne)
+    have him : -c.im = c.im := by
+      simpa [Complex.star_def, Complex.conj_im] using congrArg Complex.im hst
+    have h2 : (2 : ℝ) * c.im = 0 := by
+      rw [two_mul]
+      exact add_eq_zero_iff_eq_neg.mpr him.symm
+    exact (mul_eq_zero.mp h2).resolve_left two_ne_zero
+  · intro him
+    have hst : star c = c := by
+      apply Complex.ext
+      · simp [Complex.star_def]
+      · simp [Complex.star_def, him]
+    rw [hst]
+
+/-- Exact characterization of when `c • A` is `𝒯`-even for a nonzero `𝒯`-odd operator `A`:
+precisely when `c` is purely imaginary (`c.re = 0`). -/
+theorem hasTParity_smul_even_iff_of_odd {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} (hA : HasTParity U A .odd) (hAne : A ≠ 0) (c : ℂ) :
+    HasTParity U (c • A) .even ↔ c.re = 0 := by
+  simp only [HasTParity] at hA ⊢
+  rw [antiunitaryAction_smul, hA, smul_neg]
+  constructor
+  · intro h
+    have hadd : (star c + c) • A = 0 := by
+      rw [add_smul, ← h, add_neg_cancel]
+    have hst : star c = -c := eq_neg_of_add_eq_zero_left (matrix_smul_eq_zero_left hadd hAne)
+    have hre : c.re = -c.re := by
+      simpa [Complex.star_def, Complex.conj_re, Complex.neg_re] using congrArg Complex.re hst
+    have h2 : (2 : ℝ) * c.re = 0 := by
+      rw [two_mul]
+      exact add_eq_zero_iff_eq_neg.mpr hre
+    exact (mul_eq_zero.mp h2).resolve_left two_ne_zero
+  · intro hre
+    have hst : star c = -c := by
+      apply Complex.ext
+      · simp [Complex.star_def, hre]
+      · simp [Complex.star_def]
+    rw [hst, neg_smul, neg_neg]
+
+/-- Physical soundness of `scaleComplexParity`: scaling a nonzero definite-parity operator
+(`even` or `odd`) by a genuinely complex scalar (`c.re ≠ 0` and `c.im ≠ 0`) destroys BOTH
+`𝒯`-even and `𝒯`-odd parity, forcing the static type system to widen `t_parity` to `mixed`. -/
+theorem hasTParity_complex_smul_breaks {n : Type*} [Fintype n] [DecidableEq n]
+    {U A : Matrix n n ℂ} {p : Parity} (hp : p = .even ∨ p = .odd)
+    (hA : HasTParity U A p) (hAne : A ≠ 0) {c : ℂ} (hre : c.re ≠ 0) (him : c.im ≠ 0) :
+    ¬ HasTParity U (c • A) .even ∧ ¬ HasTParity U (c • A) .odd := by
+  rcases hp with rfl | rfl
+  · exact ⟨fun h => him ((hasTParity_smul_even_iff_of_even hA hAne c).mp h),
+           fun h => hre ((hasTParity_smul_odd_iff_of_even hA hAne c).mp h)⟩
+  · exact ⟨fun h => hre ((hasTParity_smul_even_iff_of_odd hA hAne c).mp h),
+           fun h => him ((hasTParity_smul_odd_iff_of_odd hA hAne c).mp h)⟩
+
+end AntiunitaryTimeReversal
+
 /-! ### 3. Pauli Bicharacter `T-Mul` Hermiticity Soundness -/
 
 inductive Herm where

@@ -92,7 +92,7 @@ pub(super) fn joint(cx: &PassCx, a: &str, b: &str) -> f64 {
     }
     0.
 }
-pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecided> {
+pub(super) fn infer(cx: &PassCx, p: &CompareParams) -> Result<(Inference, Err), Undecided> {
     check_column_dim(cx, &p.target, p)?;
     let undetermined = |why: String| (InconclusiveCause::Comparison, why);
     let (mut prediction, theory_err) = prediction(cx, &p.target).map_err(missing)?;
@@ -462,6 +462,7 @@ impl Inference {
         match self.verdict.as_str() {
             "consistent" => Verdict::Pass,
             "excluded" => Verdict::Fail(OracleDiag {
+                kind: weyl_oracle::FailureKind::DataExcluded,
                 oracle: LeastSquaresPass::NAME.to_string(),
                 observable: self.source.clone(),
                 message: format!(

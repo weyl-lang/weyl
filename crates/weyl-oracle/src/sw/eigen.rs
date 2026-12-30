@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn an_exchange_dimer_next_to_a_spectator_is_diagonalised() {
+    fn an_exchange_dimer_next_to_a_spectator_is_diagonalized() {
         // States 0 and 3 are spectators; 1 and 2 are coupled by [[−1, 2], [2, −1]],
         // with eigenvalues 1 and −3.
         let n = 4;

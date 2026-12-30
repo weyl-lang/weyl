@@ -272,6 +272,9 @@ pub struct TelemetryRecord {
     pub obligations: Vec<CompilerObligation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remarks: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<serde_json::Value>")]
+    pub verifications: Vec<weyl_types::verdict::VerificationRecord>,
     pub schema: String,
     pub run_id: String,
     pub node: String,
@@ -299,6 +302,7 @@ impl TelemetryRecord {
             schema: TELEMETRY_SCHEMA.to_string(),
             obligations: vec![],
             remarks: vec![],
+            verifications: vec![],
             run_id: run_id.into(),
             node: node.into(),
             status: "done".to_string(),

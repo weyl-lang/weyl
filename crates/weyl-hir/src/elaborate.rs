@@ -107,13 +107,10 @@ fn modular_module(
             _ => None,
         })
         .collect();
-    let mut module = HirModule {
-        modular_orders: orders
-            .iter()
-            .map(|(n, t)| (n.as_str().into(), t.clone()))
-            .collect(),
-        ..declared
-    };
+    let mut module = declared;
+    module
+        .modular_orders
+        .extend(orders.iter().map(|(n, t)| (n.as_str().into(), t.clone())));
     module.morphisms.extend(morphisms);
     module
 }
@@ -125,12 +122,11 @@ pub enum KernelOutcome {
     NotRun(String),
 }
 
-/// Only deferred work should be retried for unchanged source.
+/// Outcome of an elaboration-time expansion request.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum ExpandOutcome {
     Ready(ElaboratedExpansion),
-    Deferred(Diagnostic),
     Failed(Diagnostic),
 }
 
@@ -204,12 +200,6 @@ pub(crate) fn elaborate_incremental(
     if let Some(g) = graph.as_deref_mut() {
         g.prepare(&declared);
     }
-    let declared = ElaborateResult {
-        has_transient_host_result: false,
-        module: declared.module,
-        artifacts: declared.artifacts,
-        diagnostics: declared.diagnostics,
-    };
     let (mut result, expansion) =
         elaborate_family(root, file, declared, host, graph.as_deref_mut());
     let before_core = result.diagnostics.len();
@@ -254,71 +244,244 @@ fn merged(declared: &[Diagnostic], model: &[Diagnostic]) -> Vec<Diagnostic> {
     all
 }
 
-/// Elaborate a program in the model family its declarations select, with the expansion
-/// its high-level constructions went through.
+/// Whether the declared items include perturbative or microscopic Hamiltonian
+/// constructs that require the Hamiltonian elaborator alongside any active
+/// exact-layer model families.
+fn has_hamiltonian_items(module: &HirModule) -> bool {
+    module.items.iter().any(|(_, item)| match item {
+        Item::Expand(_) | Item::Estimate(_) | Item::Infer(_) | Item::Compare(_) => true,
+        Item::Given(g) => matches!(
+            g.identity,
+            GivenIdentity::QubitField { .. }
+                | GivenIdentity::FermionField { .. }
+                | GivenIdentity::BosonField { .. }
+                | GivenIdentity::MajoranaField { .. }
+                | GivenIdentity::SpinField { .. }
+                | GivenIdentity::ParafermionField { .. }
+                | GivenIdentity::SpaceField { .. }
+        ),
+        _ => false,
+    })
+}
+
+/// Whether `statements` form a genuine, self-consistent Hamiltonian subsystem
+/// (having an actual Hamiltonian computation or typed operator, with every physical
+/// field sitting on a declared lattice).
+fn has_valid_hamiltonian_subsystem(statements: &[(Item, Span)], elaborated: &HirModule) -> bool {
+    let has_computation = statements.iter().any(|(item, _)| match item {
+        Item::Expand(_) | Item::Estimate(_) | Item::Infer(_) | Item::Compare(_) => true,
+        Item::Define(d) => {
+            !matches!(
+                d.form,
+                DefinitionForm::Cocycle { .. }
+                    | DefinitionForm::Trivialization { .. }
+                    | DefinitionForm::Projector { .. }
+                    | DefinitionForm::Circuit { .. }
+            ) && elaborated
+                .types
+                .named_types
+                .get(&d.name)
+                .is_some_and(|t| t.ty.as_op().is_some())
+        }
+        _ => false,
+    });
+    if !has_computation {
+        return false;
+    }
+    let lattices: BTreeSet<&str> = statements
+        .iter()
+        .filter_map(|(item, _)| match item {
+            Item::Given(g) if matches!(g.identity, GivenIdentity::Lattice(_)) => {
+                Some(g.names.iter().map(SmolStr::as_str))
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    statements.iter().all(|(item, _)| match item {
+        Item::Given(g) => match &g.identity {
+            GivenIdentity::QubitField { on_sites, .. }
+            | GivenIdentity::FermionField { on_sites }
+            | GivenIdentity::BosonField { on_sites, .. }
+            | GivenIdentity::MajoranaField { on_sites }
+            | GivenIdentity::SpinField { on_sites, .. }
+            | GivenIdentity::ParafermionField { on_sites, .. }
+            | GivenIdentity::SpaceField { on_sites, .. } => {
+                lattices.contains(on_sites.lattice.as_str())
+            }
+            _ => true,
+        },
+        _ => true,
+    })
+}
+
+/// Whether `item` was cleanly claimed and typed by the Hamiltonian elaborator and
+/// should be partitioned out of the exact-model declarations in a valid mixed program.
+fn is_hamiltonian_owned_item(item: &Item, elaborated: &HirModule) -> bool {
+    match item {
+        Item::Units(_)
+        | Item::Expand(_)
+        | Item::Estimate(_)
+        | Item::Infer(_)
+        | Item::Compare(_) => true,
+        Item::Check(_) | Item::Solve(_) => false,
+        Item::Require(req) => match &req.kind {
+            crate::hir::RequireKind::Known { target, .. } => {
+                elaborated.types.named_types.contains_key(target)
+            }
+            crate::hir::RequireKind::Uncertainty {
+                target, component, ..
+            } => {
+                elaborated.types.named_types.contains_key(target)
+                    || component
+                        .as_ref()
+                        .is_some_and(|(vector, _)| elaborated.types.named_types.contains_key(vector))
+            }
+        },
+        Item::Given(g) => match &g.identity {
+            GivenIdentity::QubitField { .. }
+            | GivenIdentity::FermionField { .. }
+            | GivenIdentity::BosonField { .. }
+            | GivenIdentity::MajoranaField { .. }
+            | GivenIdentity::SpinField { .. }
+            | GivenIdentity::ParafermionField { .. }
+            | GivenIdentity::SpaceField { .. }
+            | GivenIdentity::Physical { .. }
+            | GivenIdentity::PositiveInteger
+            | GivenIdentity::Integer
+            | GivenIdentity::RealNumber
+            | GivenIdentity::SmallParameter(_)
+            | GivenIdentity::Dataset { .. }
+            | GivenIdentity::ModelOmission { .. }
+            | GivenIdentity::BaseDimension { .. }
+            | GivenIdentity::StrictIndex { .. }
+            | GivenIdentity::Symmetry(_) => true,
+            GivenIdentity::Lattice(spec) => {
+                !spec.oriented
+                    && spec.cell.as_deref() != Some(&weyl_sir::hir::LatticeCell::honeycomb())
+            }
+            _ => false,
+        },
+        Item::Define(d) => match &d.form {
+            DefinitionForm::Cocycle { .. }
+            | DefinitionForm::Trivialization { .. }
+            | DefinitionForm::Projector { .. }
+            | DefinitionForm::Circuit { .. } => false,
+            _ => elaborated.types.named_types.contains_key(&d.name),
+        },
+        _ => false,
+    }
+}
+
+/// Elaborate a program across all composable model families its declarations select,
+/// with the expansion its high-level constructions went through.
 fn elaborate_family(
     root: &SyntaxNode,
     file: FileId,
-    declared: ElaborateResult,
+    mut declared: Elaborator,
     host: Host,
     mut graph: Option<&mut incremental::ItemGraph>,
 ) -> (ElaborateResult, Option<crate::expand_model::Expansion>) {
-    let input = declared.module.declarations();
-    let mut batch = incremental::ModelSteps::default();
-    let steps = match graph.as_deref_mut() {
-        Some(g) => &mut g.models,
-        None => &mut batch,
+    let mut selected = {
+        let input = declared.module.declarations();
+        let mut batch = incremental::ModelSteps::default();
+        let steps = match graph.as_deref_mut() {
+            Some(g) => &mut g.models,
+            None => &mut batch,
+        };
+        weyl_models::read(&input, steps)
     };
-    use weyl_models::Model;
-    let selected = weyl_models::read(&input, steps);
-    let mut result = declared;
-    match selected {
-        Err(d) => result.diagnostics.push(d),
-        Ok(Model::Hamiltonian) => {
-            if let Some(result) = double::elaborate(root, file) {
-                return (result, None);
+    let has_exact = selected.has_active();
+    let run_hamiltonian = !has_exact || has_hamiltonian_items(&declared.module);
+    let mixed_statements = (has_exact && run_hamiltonian).then(|| {
+        declared
+            .module
+            .statements()
+            .map(|(item, span)| (item.clone(), span))
+            .collect::<Vec<_>>()
+    });
+
+    let (mut result, expansion) = if run_hamiltonian {
+        if !has_exact && double::try_elaborate(root, file, &mut declared) {
+            (declared.into_result(), None)
+        } else {
+            elaborate_hamiltonian(root, file, &declared.module, host, graph)
+        }
+    } else {
+        (
+            ElaborateResult {
+                has_transient_host_result: false,
+                module: declared.module,
+                artifacts: declared.artifacts,
+                diagnostics: declared.diagnostics,
+            },
+            None,
+        )
+    };
+
+    // In a genuinely mixed program whose Hamiltonian subsystem is self-consistent
+    // (declares an actual Hamiltonian computation/operator and binds every physical
+    // field to a declared lattice with zero elaboration errors), partition out the
+    // Hamiltonian-owned declarations so exact-model analyzers validate only their own
+    // statements (while stray/invalid Hamiltonian fragments still fail in exact models).
+    if let Some(statements) = mixed_statements
+        && !result.diagnostics.iter().any(|d| d.is_error())
+        && has_valid_hamiltonian_subsystem(&statements, &result.module)
+    {
+        let mut exact_items = crate::Arena::new();
+        let mut exact_spans = FxHashMap::default();
+        for (item, span) in statements {
+            if !is_hamiltonian_owned_item(&item, &result.module) {
+                let id = exact_items.alloc(item);
+                exact_spans.insert(id, span);
             }
-            return elaborate_hamiltonian(root, file, &result.module, host, graph);
         }
-        Ok(Model::Tensor(model)) => {
+        let filtered = weyl_sir::hir::Declarations {
+            items: &exact_items,
+            spans: &exact_spans,
+        };
+        let mut exact_steps = incremental::ModelSteps::default();
+        selected = weyl_models::read(&filtered, &mut exact_steps);
+    }
+
+    if has_exact {
+        if let Some(model) = selected.tensor {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
-            result.module.family = crate::ModelFamily::Tensor(model.into());
+            result.module.bundle.tensor = Some(model.into());
         }
-        Ok(Model::StringNet(model)) => {
+        if let Some(model) = selected.string_net {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
-            result.module.family = crate::ModelFamily::StringNet(model.into());
+            result.module.bundle.string_net = Some(model.into());
         }
-        Ok(Model::Cohomology(model)) => {
+        if let Some(model) = selected.cohomology {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
             result.module = modular_module(result.module, &model.orders, |n| {
                 model.gauged_models.contains_key(n)
             });
-            result.module.family = crate::ModelFamily::Cohomology(model);
+            result.module.bundle.cohomology = Some(model);
         }
-        Ok(Model::Gauge(model)) if !model.active => {
-            let (mut core, expansion) =
-                elaborate_hamiltonian(root, file, &result.module, host, graph);
-            if !model.diagnostics.is_empty() {
-                core.diagnostics = merged(&core.diagnostics, &model.diagnostics);
-                core.module.family = crate::ModelFamily::Gauge(model.into());
-            }
-            return (core, expansion);
-        }
-        Ok(Model::Gauge(model)) => {
+    }
+    if let Some(model) = selected.gauge {
+        if model.active {
             result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
             result.module = modular_module(result.module, &model.orders, |n| {
                 model.model_types.contains_key(n)
             });
-            result.module.types.named_types = model
-                .model_types
-                .iter()
-                .map(|(name, ty)| (name.as_str().into(), Typed::exact(Ty::model(ty.clone()))))
-                .collect();
-            result.module.constructs = model.constructions.clone();
-            result.module.family = crate::ModelFamily::Gauge(model.into());
+            for (name, ty) in &model.model_types {
+                result
+                    .module
+                    .types
+                    .named_types
+                    .insert(name.as_str().into(), Typed::exact(Ty::model(ty.clone())));
+            }
+            result.module.constructs.extend(model.constructions.clone());
+            result.module.bundle.gauge = Some(model.into());
+        } else if !model.diagnostics.is_empty() {
+            result.diagnostics = merged(&result.diagnostics, &model.diagnostics);
+            result.module.bundle.gauge = Some(model.into());
         }
     }
-    (result, None)
+    (result, expansion)
 }
 
 fn elaborate_hamiltonian(
@@ -377,14 +540,13 @@ fn elaborate_core(
 
 impl Elaborator {
     fn into_result(mut self) -> ElaborateResult {
-        let mut transient = !self.artifacts.open_lean_obligations.is_empty();
+        let transient = !self.artifacts.open_lean_obligations.is_empty();
         for (name, (model, res)) in self.effective.into_inner() {
-            transient |= matches!(res, ExpandOutcome::Deferred(_));
             match res {
                 ExpandOutcome::Ready(entry) => {
                     self.artifacts.expansions.insert(name, (model, entry));
                 }
-                ExpandOutcome::Deferred(mut diag) | ExpandOutcome::Failed(mut diag) => {
+                ExpandOutcome::Failed(mut diag) => {
                     if diag.labels.is_empty()
                         && let Some((id, _)) = self
                             .module

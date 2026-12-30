@@ -16,6 +16,7 @@ pub mod rules;
 pub mod space;
 pub mod traits;
 pub mod ty;
+pub mod verdict;
 
 pub use algebra::{
     AlgebraKind, LocalOp, LocalScalar, Refinements, check_hermitian_normal_form, check_refinement,
@@ -65,6 +66,10 @@ pub use ty::{
     NonUniqueFusion, OpFrame, OpTy, OpTyId, Parity, PauliGrade, RatExp, RegionClassId, ScalarTy,
     StateTy, StrictIndices, SuppTemplate, SyndromeError, TheoryTy, TopoIndex, Ty, TypeInterner,
     Typed, VectorKind, ZeroOf, fuse_unique,
+};
+pub use verdict::{
+    CounterexampleSummary, FailureKind, InconclusiveCause, VerdictOutcome, VerificationRecord,
+    VerificationStatus, VerifierKind,
 };
 
 /// Physical dimension before setting the model's reference scales to one.

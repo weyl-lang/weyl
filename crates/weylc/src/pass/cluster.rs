@@ -619,7 +619,7 @@ impl Pass for ClusterEvalPass {
 
     fn run(&self, node: &mut PassNode, cx: &mut PassCx, p: &Self::Params) -> PassOutcome {
         let t0 = Instant::now();
-        let Some(exp) = cx.hir.items.iter().find_map(|(_, item)| match item {
+        let Some(exp) = cx.hir().items.iter().find_map(|(_, item)| match item {
             Item::Expand(e) if e.name == node.label => Some(e.clone()),
             _ => None,
         }) else {
@@ -633,12 +633,12 @@ impl Pass for ClusterEvalPass {
         // scoped assumptions, never the previous run's remainder or slice.
         let mut inherited = Err::exact();
         for id in [exp.target, exp.around] {
-            if let Some(operand) = cx.hir.types.get_expr(id) {
+            if let Some(operand) = cx.hir().types.get_expr(id) {
                 inherited.trunc = inherited.trunc.join(&operand.err.trunc);
                 inherited.epi = inherited.epi.join(&operand.err.epi);
             }
         }
-        for source in cx.hir.idealizations_of(&exp.name) {
+        for source in cx.hir().idealizations_of(&exp.name) {
             inherited.epi = inherited
                 .epi
                 .join(&EpiKind::from_source(source, EpiMethod::ConservativeBound));
@@ -679,7 +679,7 @@ impl Pass for ClusterEvalPass {
         // Every other small parameter is set to zero; positive integers must drop out.
         let mut small: Vec<SmolStr> = Vec::new();
         let mut integers: Vec<SmolStr> = Vec::new();
-        for (_, item) in cx.hir.items.iter() {
+        for (_, item) in cx.hir().items.iter() {
             let Item::Given(g) = item else { continue };
             match g.identity {
                 GivenIdentity::SmallParameter(_) => small.extend(g.names.iter().cloned()),
@@ -698,7 +698,18 @@ impl Pass for ClusterEvalPass {
             fixed: (!exp.integers.is_empty()).then(|| exp.integers.clone()),
         };
 
-        let eval_sir = cx.expansion_models.get(&exp.name).unwrap_or(&cx.sir);
+        let eval_sir = cx.expansion_models.get(&exp.name).unwrap_or(&cx.sir).clone();
+        let Some(lattice) = eval_sir.geometry.lattice.as_ref() else {
+            return pcut_failure(
+                node,
+                DiagCode::E0412,
+                format!(
+                    "SIR model for `{}` is missing lowered lattice geometry (`geometry.lattice`)",
+                    exp.name
+                ),
+            );
+        };
+        let mut metadata = serde_json::Map::new();
 
         let deadline = p
             .deadline_ms
@@ -728,7 +739,7 @@ impl Pass for ClusterEvalPass {
         };
         // Work of every evaluation of this node, for the telemetry.
         let mut work = weyl_series::cluster::EvalStats::default();
-        let mut densities: Vec<_> = weyl_hir::query::vacuum_densities(&cx.hir)
+        let mut densities: Vec<_> = weyl_hir::query::vacuum_densities(cx.hir())
             .into_iter()
             .filter(|d| d.operator == exp.name)
             .map(|d| (d.name.to_string(), Some(d)))
@@ -742,14 +753,15 @@ impl Pass for ClusterEvalPass {
         }
         let mut hopping_reached = None;
         let mut band_diagnostics = Vec::new();
-        let dispersions: Vec<_> = weyl_hir::query::dispersions(&cx.hir)
+        let dispersions: Vec<_> = weyl_hir::query::dispersions(cx.hir())
             .into_iter()
             .filter(|d| d.operator == exp.name)
             .collect();
+        let dispersion_pts = weyl_hir::query::dispersion_points(cx.hir());
 
         let dir = coefficient_cache_dir();
         let shifted = !exp.point.is_empty();
-        let origin_requested = cx.hir.items.iter().any(|(_, item)| {
+        let origin_requested = cx.hir().items.iter().any(|(_, item)| {
             matches!(item,
             Item::Compare(c) if c.target == exp.name
                 && matches!(&c.reference, weyl_hir::Reference::FreeFermions { zero_couplings }
@@ -767,8 +779,8 @@ impl Pass for ClusterEvalPass {
             let prefix = match ClusterPrefix::for_slice(
                 &mut cx.prefixes,
                 &exp.name,
-                eval_sir,
-                &cx.hir.lattice,
+                &eval_sir,
+                lattice,
                 &roles,
             ) {
                 Ok(prefix) => prefix,
@@ -784,8 +796,8 @@ impl Pass for ClusterEvalPass {
             let (tables, cache) = cx.tables.get(&prefix.delta_q, order, dir.as_deref());
 
             let series = match vacuum_energy_series_extending(
-                eval_sir,
-                &cx.hir.lattice,
+                &eval_sir,
+                lattice,
                 &roles,
                 order,
                 tables,
@@ -824,60 +836,58 @@ impl Pass for ClusterEvalPass {
 
             let err = series_error(Trunc::box_trunc(&[(var.as_str(), series.reached + 1)]));
             node.out_err = err.clone();
-            if let Some(obj) = node.params.as_object_mut() {
-                obj.insert(
-                    "observables".to_string(),
-                    serde_json::json!(densities.iter().map(|(name, _)| name).collect::<Vec<_>>()),
-                );
-                obj.insert(
-                    "zeroed".to_string(),
-                    serde_json::json!(roles.zeroed.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
-                );
-                obj.insert(
-                    "independent_of".to_string(),
-                    serde_json::json!(
-                        roles
-                            .integers
-                            .iter()
-                            .map(SmolStr::as_str)
-                            .collect::<Vec<_>>()
-                    ),
-                );
-                obj.insert("requested_order".to_string(), serde_json::json!(order));
-                obj.insert(
-                    "reached_order".to_string(),
-                    serde_json::json!(series.reached),
-                );
-                obj.insert(
-                    "strip".to_string(),
-                    serde_json::json!({
-                        "cells": series.strip.lc,
-                        "rows": series.strip.wc + 1,
-                        "qubits": series.n_qubits,
-                        "perturbation_ops": series.n_ops,
-                    }),
-                );
-                obj.insert("epsilon_0".to_string(), serde_json::json!(series.epsilon_0));
-                obj.insert(
-                    "primes_per_order".to_string(),
-                    serde_json::json!(series.primes_per_order),
-                );
-                obj.insert(
-                    "denominators".to_string(),
-                    serde_json::json!(series.denominators),
-                );
-                obj.insert("coefficient_tables".to_string(), serde_json::json!(cache));
-                obj.insert(
-                    "wall_ms_per_order".to_string(),
-                    serde_json::json!(series.stats.wall_ms_per_order),
-                );
-            }
+            metadata.insert(
+                "observables".to_string(),
+                serde_json::json!(densities.iter().map(|(name, _)| name).collect::<Vec<_>>()),
+            );
+            metadata.insert(
+                "zeroed".to_string(),
+                serde_json::json!(roles.zeroed.iter().map(SmolStr::as_str).collect::<Vec<_>>()),
+            );
+            metadata.insert(
+                "independent_of".to_string(),
+                serde_json::json!(
+                    roles
+                        .integers
+                        .iter()
+                        .map(SmolStr::as_str)
+                        .collect::<Vec<_>>()
+                ),
+            );
+            metadata.insert("requested_order".to_string(), serde_json::json!(order));
+            metadata.insert(
+                "reached_order".to_string(),
+                serde_json::json!(series.reached),
+            );
+            metadata.insert(
+                "strip".to_string(),
+                serde_json::json!({
+                    "cells": series.strip.lc,
+                    "rows": series.strip.wc + 1,
+                    "qubits": series.n_qubits,
+                    "perturbation_ops": series.n_ops,
+                }),
+            );
+            metadata.insert("epsilon_0".to_string(), serde_json::json!(series.epsilon_0));
+            metadata.insert(
+                "primes_per_order".to_string(),
+                serde_json::json!(series.primes_per_order),
+            );
+            metadata.insert(
+                "denominators".to_string(),
+                serde_json::json!(series.denominators),
+            );
+            metadata.insert("coefficient_tables".to_string(), serde_json::json!(cache));
+            metadata.insert(
+                "wall_ms_per_order".to_string(),
+                serde_json::json!(series.stats.wall_ms_per_order),
+            );
             for (name, density) in &densities {
                 let mut coeffs = series.per_cell.clone();
                 let mut endpoint_coeffs = series.endpoint.clone();
                 let reference_shift = if let Some(d) = density {
                     if let Some(ref mut end) = endpoint_coeffs {
-                        match symbolic_open_offsets(d, &series, &cx.hir.lattice) {
+                        match symbolic_open_offsets(d, &series, lattice) {
                             Ok((bulk0, end0, bulk_shift, _)) => {
                                 coeffs[0] = bulk0;
                                 if let Some(slot) = end.first_mut() {
@@ -888,11 +898,11 @@ impl Pass for ClusterEvalPass {
                             Err(e) => return pcut_failure(node, DiagCode::E0412, e),
                         }
                     } else {
-                        coeffs[0] = match density_constant(d, &series, &cx.hir.lattice) {
+                        coeffs[0] = match density_constant(d, &series, lattice) {
                             Ok(value) => value,
                             Err(e) => return pcut_failure(node, DiagCode::E0412, e),
                         };
-                        let (cells, mut at) = instantiated_extents(&cx.hir.lattice, series.strip);
+                        let (cells, mut at) = instantiated_extents(lattice, series.strip);
                         at.extend(roles.integers.iter().cloned().map(|n| (n, 0)));
                         let offset = eval_poly_at(&d.offset, &at).unwrap();
                         -offset / Rational::from_i64(cells)
@@ -943,8 +953,8 @@ impl Pass for ClusterEvalPass {
             // One-particle block, when the program defines a dispersion of this operator.
             if !dispersions.is_empty() {
                 let hops = match one_particle_series_extending(
-                    eval_sir,
-                    &cx.hir.lattice,
+                    &eval_sir,
+                    lattice,
                     &roles,
                     series.reached,
                     tables,
@@ -973,11 +983,14 @@ impl Pass for ClusterEvalPass {
                     coeffs,
                     err: hop_err.clone(),
                 };
-                let points = weyl_hir::query::dispersion_points(&cx.hir);
                 for d in &dispersions {
-                    for sampled in
-                        dispersion_series(&hops, &d.name, &points, "", &mut band_diagnostics)
-                    {
+                    for sampled in dispersion_series(
+                        &hops,
+                        &d.name,
+                        &dispersion_pts,
+                        "",
+                        &mut band_diagnostics,
+                    ) {
                         let kernel = table(hops.by_order(&sampled.terms));
                         cx.artifacts.push_tir_kernel(kernel.clone());
                         cx.artifacts.push_series(NamedSeries {
@@ -991,23 +1004,19 @@ impl Pass for ClusterEvalPass {
                         });
                     }
                 }
-                if let Some(obj) = node.params.as_object_mut() {
-                    obj.insert(
-                    "one_particle".to_string(),
-                    serde_json::json!({
-                        "band": hops.band.as_str(),
-                        "band_row": hops.band_row,
-                        "reached_order": hops.reached,
-                        "max_displacement": hops.hops.keys().chain(hops.off_diagonal.iter().flat_map(|block| block.keys())).chain(hops.matrix.iter().flatten().flatten().flat_map(|e| e.real.keys().chain(e.imaginary.keys()))).map(|d| d[0].abs().max(d[1].abs())).max().unwrap_or(0),
-                        "strip": { "cells": hops.strip.lc, "rows": hops.strip.wc + 1, "qubits": hops.n_qubits },
-                        "primes_per_order": hops.primes_per_order,
-                        "wall_ms_per_order": hops.stats.wall_ms_per_order,
-                    }),
-                );
-                }
+                let mut one_particle = serde_json::json!({
+                    "band": hops.band.as_str(),
+                    "band_row": hops.band_row,
+                    "reached_order": hops.reached,
+                    "max_displacement": hops.hops.keys().chain(hops.off_diagonal.iter().flat_map(|block| block.keys())).chain(hops.matrix.iter().flatten().flatten().flat_map(|e| e.real.keys().chain(e.imaginary.keys()))).map(|d| d[0].abs().max(d[1].abs())).max().unwrap_or(0),
+                    "strip": { "cells": hops.strip.lc, "rows": hops.strip.wc + 1, "qubits": hops.n_qubits },
+                    "primes_per_order": hops.primes_per_order,
+                    "wall_ms_per_order": hops.stats.wall_ms_per_order,
+                });
                 if hops.dimension() > 1 {
-                    node.params["one_particle"]["bands"] = serde_json::json!(hops.dimension());
+                    one_particle["bands"] = serde_json::json!(hops.dimension());
                 }
+                metadata.insert("one_particle".to_string(), one_particle);
                 // The effective operator as a whole is known only as far as its weakest block.
                 if hops.reached < series.reached {
                     node.out_err = hop_err;
@@ -1016,10 +1025,8 @@ impl Pass for ClusterEvalPass {
                 prefix.hopping = Some(hops);
             }
 
-            if !fixed.is_empty()
-                && let Some(params) = node.params.as_object_mut()
-            {
-                params.remove("independent_of");
+            if !fixed.is_empty() {
+                metadata.remove("independent_of");
             }
             reached = series.reached;
             prefix.vacuum = Some(series);
@@ -1163,7 +1170,7 @@ impl Pass for ClusterEvalPass {
                             integers: integers.clone(),
                             fixed: None,
                         };
-                        match limit_samples(eval_sir, &cx.hir.lattice, &roles, param, alt_order) {
+                        match limit_samples(&eval_sir, lattice, &roles, param, alt_order) {
                             Ok((samples, bounds)) => (samples, Some(bounds)),
                             Err(why) => {
                                 return pcut_failure(
@@ -1219,8 +1226,8 @@ impl Pass for ClusterEvalPass {
                     let prefix = match ClusterPrefix::for_slice(
                         &mut cx.prefixes,
                         &exp.name,
-                        eval_sir,
-                        &cx.hir.lattice,
+                        &eval_sir,
+                        lattice,
                         &roles,
                     ) {
                         Ok(prefix) => prefix,
@@ -1228,8 +1235,8 @@ impl Pass for ClusterEvalPass {
                     };
                     let (tables, _) = cx.tables.get(&prefix.delta_q, alt_order, dir.as_deref());
                     let vac = match vacuum_energy_series_extending(
-                        eval_sir,
-                        &cx.hir.lattice,
+                        &eval_sir,
+                        lattice,
                         &roles,
                         alt_order,
                         tables,
@@ -1248,7 +1255,7 @@ impl Pass for ClusterEvalPass {
                         let mut end_terms = vac.endpoint_terms.clone();
                         let value = match density {
                             Some(d) if !end_terms.is_empty() => {
-                                match symbolic_open_offsets(d, &vac, &cx.hir.lattice) {
+                                match symbolic_open_offsets(d, &vac, lattice) {
                                     Ok((bulk0, end0, _, _)) => {
                                         end_terms.insert(vec![0; vars.len()], end0);
                                         bulk0
@@ -1256,7 +1263,7 @@ impl Pass for ClusterEvalPass {
                                     Err(e) => return pcut_failure(node, DiagCode::E0412, e),
                                 }
                             }
-                            Some(d) => match density_constant(d, &vac, &cx.hir.lattice) {
+                            Some(d) => match density_constant(d, &vac, lattice) {
                                 Ok(value) => value,
                                 Err(e) => return pcut_failure(node, DiagCode::E0412, e),
                             },
@@ -1287,8 +1294,8 @@ impl Pass for ClusterEvalPass {
                     let mut hop_reached = None;
                     if !dispersions.is_empty() {
                         let hops = match one_particle_series_extending(
-                            eval_sir,
-                            &cx.hir.lattice,
+                            &eval_sir,
+                            lattice,
                             &roles,
                             vac.reached,
                             tables,
@@ -1302,12 +1309,11 @@ impl Pass for ClusterEvalPass {
                             }
                             Err(e) => return fail(node, e),
                         };
-                        let points = weyl_hir::query::dispersion_points(&cx.hir);
                         for d in &dispersions {
                             out.extend(dispersion_series(
                                 &hops,
                                 &d.name,
-                                &points,
+                                &dispersion_pts,
                                 &suffix,
                                 &mut band_diagnostics,
                             ));
@@ -1325,9 +1331,9 @@ impl Pass for ClusterEvalPass {
                     if main {
                         reached = vac.reached.min(hop_reached.unwrap_or(vac.reached));
                         node.out_err = err_through(reached);
-                        node.params["requested_order"] = serde_json::json!(order);
-                        node.params["reached_order"] = serde_json::json!(reached);
-                        node.params["zeroed"] = serde_json::json!(roles.zeroed);
+                        metadata.insert("requested_order".to_string(), serde_json::json!(order));
+                        metadata.insert("reached_order".to_string(), serde_json::json!(reached));
+                        metadata.insert("zeroed".to_string(), serde_json::json!(roles.zeroed));
                     }
                     if vac.reached < alt_order {
                         alt_hints.push(format!(
@@ -1357,22 +1363,20 @@ impl Pass for ClusterEvalPass {
                         for why in dropped {
                             alt_hints.push(format!("{point_label}: {why}"));
                         }
-                        if let Some(obj) = node.params.as_object_mut() {
-                            obj.insert(
-                                "integer_limit".to_string(),
-                                serde_json::json!({
-                                    "at": point_label,
-                                    "threshold": bounds.j_star,
-                                    "samples": samples,
-                                    "orders": bounds.orders.iter().map(|o| serde_json::json!({
-                                        "order": o.order,
-                                        "denominator": o.den.iter().map(|(f, e)| format!("({f})^{e}")).collect::<Vec<_>>(),
-                                        "numerator_degree": o.num_deg,
-                                        "sequences": o.sequences,
-                                    })).collect::<Vec<_>>(),
-                                }),
-                            );
-                        }
+                        metadata.insert(
+                            "integer_limit".to_string(),
+                            serde_json::json!({
+                                "at": point_label,
+                                "threshold": bounds.j_star,
+                                "samples": samples,
+                                "orders": bounds.orders.iter().map(|o| serde_json::json!({
+                                    "order": o.order,
+                                    "denominator": o.den.iter().map(|(f, e)| format!("({f})^{e}")).collect::<Vec<_>>(),
+                                    "numerator_degree": o.num_deg,
+                                    "sequences": o.sequences,
+                                })).collect::<Vec<_>>(),
+                            }),
+                        );
                         series
                     }
                 };
@@ -1436,20 +1440,18 @@ impl Pass for ClusterEvalPass {
                     });
                 }
             }
-            if let Some(obj) = node.params.as_object_mut() {
-                obj.insert(
-                    if slice || main {
-                        "primary_table"
-                    } else {
-                        "multi_parameter"
-                    }
-                    .to_string(),
-                    serde_json::json!({
-                        "vars": vars.iter().map(SmolStr::as_str).collect::<Vec<_>>(),
-                        "runs": runs,
-                    }),
-                );
-            }
+            metadata.insert(
+                if slice || main {
+                    "primary_table"
+                } else {
+                    "multi_parameter"
+                }
+                .to_string(),
+                serde_json::json!({
+                    "vars": vars.iter().map(SmolStr::as_str).collect::<Vec<_>>(),
+                    "runs": runs,
+                }),
+            );
         }
 
         if shifted {
@@ -1457,13 +1459,14 @@ impl Pass for ClusterEvalPass {
             node.out_err = Err::sliced_total(Some(&var), &names, reached + 1);
             node.out_err.trunc = node.out_err.trunc.join(&inherited.trunc);
             node.out_err.epi = node.out_err.epi.join(&inherited.epi);
-            node.params["requested_order"] = serde_json::json!(order);
-            node.params["reached_order"] = serde_json::json!(reached);
-            node.params["zeroed"] = serde_json::json!(exp.zeroed);
-            if let Some(params) = node.params.as_object_mut() {
-                params.remove("independent_of");
-            }
+            metadata.insert("requested_order".to_string(), serde_json::json!(order));
+            metadata.insert("reached_order".to_string(), serde_json::json!(reached));
+            metadata.insert("zeroed".to_string(), serde_json::json!(exp.zeroed));
+            metadata.remove("independent_of");
         }
+        cx.artifacts
+            .insert_cluster_metadata(exp.name.clone(), serde_json::Value::Object(metadata));
+        cx.artifacts.insert_reached_order(exp.name.clone(), reached);
         node.state = NodeState::Done;
         let mut rec = TelemetryRecord::done(
             &cx.run_id,
@@ -1496,11 +1499,8 @@ impl Pass for ClusterEvalPass {
             rec.status = "needs_more".into();
         }
         rec.hints.extend(alt_hints);
-        if let Some(params) = node.params.as_object_mut() {
-            params.remove("band_diagnostics");
-        }
         if !band_diagnostics.is_empty() {
-            node.params["band_diagnostics"] = serde_json::json!(band_diagnostics);
+            cx.artifacts.extend_band_diagnostics(band_diagnostics.clone());
             rec.hints.extend(band_diagnostics);
         }
         rec.err = weyl_mcp::err_value(&node.out_err);

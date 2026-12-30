@@ -977,7 +977,7 @@ def obstruction{index} := raw.exclude W K{index} traces pairedBraid positive rig
                     index,
                     Fact::Obstruction,
                     format!("obstruction{index}"),
-                    crate::modular::Context::ChiralExclusion { pointed },
+                    crate::modular::Context::ChiralExclusion(r),
                 );
             }
             ModularClaim::Symmetry(image) if pointed => {

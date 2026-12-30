@@ -122,12 +122,31 @@ impl Evidence {
             .get("verdicts")
             .cloned()
             .unwrap_or_else(|| json!([]));
+        let verifications = run
+            .result
+            .get("verifications")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let verification = run
+            .result
+            .get("verification")
+            .cloned()
+            .unwrap_or(Value::Null);
         let proof = if entry.action.kind == ActionKind::LeanTool {
             Some(&run.result)
         } else {
             None
         };
-        let mut record = json!({"run_id":run.run_id,"status":run.result["status"],"result_sha256":run.result_sha256,"selected_plan_sha256":plan_hash,"oracle_verdicts":verdicts,"proof":proof});
+        let mut record = json!({
+            "run_id": run.run_id,
+            "status": run.result["status"],
+            "verification": verification,
+            "result_sha256": run.result_sha256,
+            "selected_plan_sha256": plan_hash,
+            "oracle_verdicts": verdicts,
+            "verifications": verifications,
+            "proof": proof,
+        });
         let files = data_files(&run.result);
         if !files.is_empty() {
             record["data_files"] = json!(files);

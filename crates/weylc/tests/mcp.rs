@@ -1051,3 +1051,171 @@ estimate J from Δ through order 1 with Y of M by least squares backend python_g
     );
     assert!(log.lines().nth(1).unwrap().contains("python_gls"));
 }
+
+#[test]
+fn schedule_submit_preserves_verdict_cause_kind_and_runs_exact_verification() {
+    // 1. Inconclusive cause preserved in verdict_json and typed verifications.
+    let mut missing = McpSession::new("ising.weyl", ISING_GAP, SessionBudget::default()).unwrap();
+    let graph = missing.graph_id().to_string();
+    let reply = call(
+        &mut missing,
+        1,
+        "weyl.schedule.submit",
+        json!({
+            "schema": "weyl.action/v1",
+            "kind": "schedule.submit",
+            "graph": graph,
+            "plan": [{ "node": "pcut.coeffs", "params": {} }],
+            "budget": { "wall_minutes": 5 }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    let res = &reply["structuredContent"]["result"];
+    let cmp = res["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["oracle"] == "compare.data")
+        .unwrap();
+    assert_eq!(cmp["verdict"], "inconclusive");
+    assert_eq!(cmp["cause"], "missing_input");
+    assert!(cmp["reason"].is_string());
+    assert_eq!(res["verification"], "inconclusive");
+
+    // 2. Data exclusion sets FailureKind::DataExcluded in both verdicts and verifications.
+    let mut excluded = McpSession::new("empty.weyl", "model Empty\n", SessionBudget::default()).unwrap();
+    excluded
+        .call_tool(
+            "weyl.workspace",
+            &json!({
+                "operation": "load",
+                "files": { "ising_excl.weyl": ISING_GAP },
+                "active": "ising_excl.weyl",
+                "data_files": { "gap.dat": "0.1 9.0 0.002\n0.2 9.0 0.002\n0.3 9.0 0.002\n" }
+            }),
+        )
+        .unwrap();
+    let graph = excluded.graph_id().to_string();
+    let reply = call(
+        &mut excluded,
+        2,
+        "weyl.schedule.submit",
+        json!({
+            "schema": "weyl.action/v1",
+            "kind": "schedule.submit",
+            "graph": graph,
+            "plan": [{ "node": "pcut.coeffs", "params": {} }],
+            "budget": { "wall_minutes": 5 }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    let res = &reply["structuredContent"]["result"];
+    let cmp = res["verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["oracle"] == "compare.data")
+        .unwrap();
+    assert_eq!(cmp["verdict"], "fail");
+    assert_eq!(cmp["kind"], "data_excluded");
+    assert_eq!(res["verification"], "failed");
+    assert!(res["verifications"].as_array().unwrap().iter().any(|r| {
+        r["verifier"] == "data_compare" && r["outcome"]["kind"] == "data_excluded"
+    }));
+
+    // 3. schedule.submit executes exact layer and unifies its verification status.
+    let with_exact = format!(
+        "{}\ntheorem assumed:\n  for all G : finite group\n  claim for all g, h ∈ G: S[S[S[S[F[g, h]]]]] = F[g, h]\n  by axiom cite(\"Kitaev 2003\")\n",
+        include_str!("../../../examples/ising_chain_pcut.weyl")
+    );
+    let mut exact_session =
+        McpSession::new("with_exact.weyl", &with_exact, SessionBudget::default()).unwrap();
+    let graph = exact_session.graph_id().to_string();
+    let reply = call(
+        &mut exact_session,
+        3,
+        "weyl.schedule.submit",
+        json!({
+            "schema": "weyl.action/v1",
+            "kind": "schedule.submit",
+            "graph": graph,
+            "plan": [{ "node": "pcut.coeffs", "params": {} }],
+            "budget": { "wall_minutes": 5 }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    let res = &reply["structuredContent"]["result"];
+    assert_eq!(res["exact"]["verification"], "inconclusive", "{res}");
+    assert_eq!(res["verification"], "inconclusive", "{res}");
+    assert!(res["verifications"].as_array().unwrap().iter().any(|r| {
+        r["verifier"] == "lean_exact_cert" && r["outcome"]["verdict"] == "inconclusive"
+    }));
+}
+
+#[test]
+fn schedule_submit_preserves_verifications_telemetry_and_counterexample_on_oracle_failure() {
+    let wrong_ising = "model Wrong coupling Ising chain
+units h = 1
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given h : energy
+given J : small parameter
+define H₀ ≔ − h Σ_i σᶻ_i
+define V  ≔ − 2 J Σ_i σˣ_i σˣ_{i+1}
+define H  ≔ H₀ + V
+claim H : Hermitian
+expand H_eff ≔ pCUT of H around H₀ to total order 4 in (J)
+define e₀ ≔ ⟨vac| H_eff |vac⟩ / L
+compare H_eff with free fermions
+";
+    let mut s = McpSession::new("wrong_ising.weyl", wrong_ising, SessionBudget::default()).unwrap();
+    let graph = s.graph_id().to_string();
+    let reply = call(
+        &mut s,
+        1,
+        "weyl.schedule.submit",
+        json!({
+            "schema": "weyl.action/v1",
+            "kind": "schedule.submit",
+            "graph": graph,
+            "plan": [{ "node": "cluster.eval", "params": { "order": 4 } }],
+            "budget": { "wall_minutes": 5 }
+        }),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    let res = &reply["structuredContent"]["result"];
+    assert_eq!(res["status"], "failed", "{res}");
+    assert_eq!(res["verification"], "failed", "{res}");
+    let verifications = res["verifications"]
+        .as_array()
+        .expect("verifications preserved on oracle failure");
+    assert!(
+        verifications.iter().any(|r| {
+            r["verifier"] == "free_fermion"
+                && r["outcome"]["verdict"] == "fail"
+                && r["outcome"]["counterexample"]["kind"] == "coefficient_mismatch"
+        }),
+        "expected free_fermion failure record with counterexample: {res}"
+    );
+    assert_eq!(
+        res["counterexample"]["kind"], "coefficient_mismatch",
+        "{res}"
+    );
+    assert_eq!(res["counterexample"]["order"], 2, "{res}");
+    let run = s.runs().last().expect("recorded failed run");
+    assert!(
+        !run.telemetry.is_empty(),
+        "telemetry must be preserved on PassOutcome::Failed"
+    );
+    assert!(
+        run.telemetry.iter().any(|t| {
+            t.node == "oracle.free_fermion"
+                && t.oracle
+                    .as_ref()
+                    .and_then(|o| o.counterexample.as_ref())
+                    .is_some()
+        }),
+        "expected oracle.free_fermion telemetry with counterexample: {:?}",
+        run.telemetry
+    );
+}

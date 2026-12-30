@@ -1479,6 +1479,7 @@ fn run<R: Real>(
                 numerical_error,
             });
         Verdict::Fail(OracleDiag {
+            kind: crate::FailureKind::DerivationRefuted,
             oracle: "oracle.ed".to_string(),
             observable: bad.observable.clone(),
             message: format!("on ray ({}): {}", bad.ray.join(", "), bad.note),

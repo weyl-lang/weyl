@@ -54,7 +54,7 @@ pub struct Obligations {
 /// the declaration being audited. No emitter supplies a proposition string.
 #[derive(Clone, Copy)]
 enum Context {
-    Twisted(twisted_boundary::Bulk),
+    Twisted(twisted_boundary::RealizationForm),
     Electric,
     Subgroup,
     Identity,
@@ -76,7 +76,7 @@ enum Context {
     CyclicTransport(usize, usize),
     Chiral,
     ChiralAction { factor: bool },
-    ChiralExclusion { pointed: bool },
+    ChiralExclusion(usize),
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -108,16 +108,15 @@ impl Action {
 fn required_proposition(fact: Fact, context: Context, i: usize) -> String {
     use Context::*;
     use Fact::*;
-    use twisted_boundary::Bulk;
+    use twisted_boundary::RealizationForm;
     use weyl_topo::condensation::GroupBoundaryKind;
-    // For dependent library results (including isomorphisms in Type), project
-    // the type of the canonical application, never the type of the audited name.
-    let schema = |term: String| format!("(fun {{α : Sort _}} (_ : α) => α) ({term})");
     match (fact, context) {
-        (Spectrum, Twisted(Bulk::Spectrum)) => "data.Spectrum z X".into(),
-        (Traces, Twisted(Bulk::Full)) => "data.Realization z X fusion".into(),
-        (Traces, Twisted(Bulk::Pointed)) => "data.Realization z X".into(),
-        (Traces, Twisted(Bulk::Intrinsic(n))) => format!("data.Realization z X (fun i j k => data.rank {n} i j k)"),
+        (Spectrum, Twisted(RealizationForm::MatrixSpectrum)) => "data.Spectrum z X".into(),
+        (Traces, Twisted(RealizationForm::FullFusion)) => "data.Realization z X fusion".into(),
+        (Traces, Twisted(RealizationForm::Pointed)) => "data.Realization z X".into(),
+        (Traces, Twisted(RealizationForm::MonomialIntrinsic(n))) => {
+            format!("data.Realization z X (fun i j k => data.rank {n} i j k)")
+        }
         (Algebra, Electric) => format!("∀ j, Module.finrank ℂ (X j ⟶ (Electric.algebra w).X) = mult{i} j"),
         (Modules | Branching, Electric) => format!("Electric.Concrete X branch{i} fusion{i}"),
         (Algebra, Subgroup) => format!("∀ j, Module.finrank ℂ (X j ⟶ Subgroup{i}.algebra.X) = Subgroup{i}.mult j"),
@@ -167,30 +166,28 @@ fn required_proposition(fact: Fact, context: Context, i: usize) -> String {
             let family = if matches!(context, Cyclic) { "P" } else { "X" };
             format!("¬ ∃ A, WeylLib.Topo.BoundaryObstruction.Occurs {family} candidate{i} A")
         }
-        (Traces, CyclicTrace) => schema("WeylLib.Pointed.traces relation (by decide +kernel) measured".into()),
-        (Traces, CyclicFusion) => schema("WeylLib.Pointed.fusionPresentation chart".into()),
-        (Traces, CyclicDimension) => schema("WeylLib.Pointed.dimensions chart phi dims total (by decide +kernel) (by decide +kernel)".into()),
+        (Traces, CyclicTrace) => "(∀ i j, WeylLib.Cohomology.TwistedDouble.trace ((charge (chart.c i)).obj ⊗ (charge (chart.c j)).obj) ((β_ (charge (chart.c j)).obj (charge (chart.c i)).obj).inv ≫ (β_ (charge (chart.c i)).obj (charge (chart.c j)).obj).inv) = Scalar.eval (zeta q) (links i j)) ∧ (∀ i, WeylLib.Cohomology.TwistedDouble.rotation (charge (chart.c i)).obj = Scalar.eval (zeta q) (spins i) • 𝟙 _) ∧ (∀ X : Z q, Simple X → ∃ i, Nonempty (X ≅ (charge (chart.c i)).obj)) ∧ (∀ i j, ((charge (chart.c i)).obj ≅ (charge (chart.c j)).obj) → i = j)".into(),
+        (Traces, CyclicFusion) => "(letI := (double q).braided; Nonempty (Realize.functor q).Braided) ∧ (Realize.functor q).IsEquivalence ∧ (Realize.functor q).Linear ℂ ∧ ∀ i j, Nonempty ((charge (chart.c i)).obj ⊗ (charge (chart.c j)).obj ≅ (charge (chart.c (chart.product i j))).obj)".into(),
+        (Traces, CyclicDimension) => "(∀ i, WeylLib.Cohomology.TwistedDouble.trace (charge (chart.c i)).obj (𝟙 _) = Scalar.eval (zeta q) (dims i)) ∧ (∀ i, WeylLib.Topo.FusionCategory.fpdim (charge (chart.c i)).obj = 1) ∧ Scalar.eval (zeta q) total = q ∧ (∑ i, WeylLib.Topo.FusionCategory.fpdim (C := Z q) (WeylLib.Topo.FusionCategory.representative i) ^ 2) = (q : ℝ) ^ 2".into(),
         (Algebra, Support(h)) => format!("∀ j, Module.finrank ℂ ((charge (chart.c j)).obj ⟶ support{h}.algebra.X) = mult{h} j"),
-        (Modules | Branching, Cyclic) => {
-            let method = if fact == Modules { "boundary" } else { "Chart.Support.branching" };
-            schema(format!("WeylLib.Pointed.{method} section{i} branches{i} fusion{i} branchEntries{i} fusionEntries{i}"))
-        }
+        (Modules, Support(h)) => format!("let D := support{h}.orbit; let X := fun x => D.free (chart.c (section{i}.rep x)); D.H = support{h}.subgroup ∧ Nonempty (D.RightModule ≌ Action D.H) ∧ D.TensorModel ∧ Nonempty D.equivalence.functor.Monoidal ∧ (∀ M N P : D.RightModule, Nonempty ((M ⊗ N ⟶ P) ≃ D.Balanced M N P)) ∧ (∀ x y z a b, D.phase a y * D.phase (D.carry x y * a * b) z * D.twist.phase x y z = D.phase b z * D.phase a (y * z)) ∧ (∀ x, Simple (X x)) ∧ (∀ M : D.RightModule, Simple M → ∃ x, Nonempty (M ≅ X x)) ∧ (∀ x y, Nonempty (X x ≅ X y) ↔ x = y) ∧ (∀ a x, branches{i} a x ≤ 1 ∧ (branches{i} a x = 1 ↔ Nonempty (D.free (chart.c a) ≅ X x))) ∧ (∀ x y z, fusion{i} x y z ≤ 1 ∧ (fusion{i} x y z = 1 ↔ Nonempty (X x ⊗ X y ≅ X z)))"),
+        (Branching, Support(h)) => format!("let X := fun x => support{h}.free (chart.c (section{i}.rep x)); let Y := fun x => WeylLib.Cohomology.TwistedDouble.line support{h}.orbit.twist (section{i}.labels x); (∀ x, Simple (X x)) ∧ (∀ M : support{h}.algebra.Modules, Simple M → ∃ x, Nonempty (M ≅ X x)) ∧ (∀ x y, Nonempty (X x ≅ X y) ↔ x = y) ∧ (∀ a x, Module.finrank ℂ (support{h}.free (chart.c a) ⟶ X x) = branches{i} a x) ∧ (∀ x y z, Module.finrank ℂ (Y x ⊗ Y y ⟶ Y z) = fusion{i} x y z)"),
         (Lift, Cyclic) => format!("Nonempty sym{i}.central.Braided ∧ sym{i}.central.IsEquivalence ∧ sym{i}.central.Linear ℂ ∧ ∀ j, Nonempty (sym{i}.central.obj (charge (chart.c j)).obj ≅ (charge (chart.c (perm{i} j))).obj)"),
-        (Transport, CyclicTransport(a, b)) => schema(format!("WeylLib.Pointed.transport sym{i} support{a} support{b} (by decide +kernel) (by decide +kernel)")),
+        (Transport, CyclicTransport(a, b)) => format!("letI := sym{i}.centralBraided; Nonempty (sym{i}.central.mapMon.obj support{a}.algebra.toMon ≅ support{b}.algebra.toMon)"),
         (Traces, Chiral) => "raw.Realizes W z".into(),
         (Algebra | Branching | Modules, Chiral) => format!("Symbols.Diag.Verified coherence over pairedBraid positive bimodule (Input.multiplicity K{i}) (Input.coefficient B{i}) (Input.coefficient M{i})"),
-        (Lift | Transport, ChiralAction { factor }) => {
+        (Lift, ChiralAction { factor }) => {
             let coherence = if factor { format!("assocLeft{i} assocRight{i}") } else { format!("paths{i}") };
             let args = format!("raw W root primitive pairedBraid liftCheck{i} {coherence}");
-            if fact == Lift {
-                let image = if factor { format!(" image{i} (by decide +kernel)") } else { String::new() };
-                schema(format!("chart{i}.action {args}{image}"))
-            } else {
-                schema(format!("(chart{i}.preserves {args} keeps{i}).transport over pairedBraid coherence positive bimodule"))
-            }
+            let image = if factor { format!("image{i}") } else { format!("chart{i}.image") };
+            format!("let T := chart{i}.lift {args}; letI := ((raw.symbols z).paired (fun a b c => Entry.eval z (Input.rev W a b c))).monoidal pairedBraid.toFusion; letI := pairedBraid.braided; T.functor.IsEquivalence ∧ T.functor.Additive ∧ T.functor.Linear ℂ ∧ Nonempty T.functor.Braided ∧ ∀ j, Nonempty (T.functor.obj (Symbols.point (Input.pairIndex j)) ≅ Symbols.point (Input.pairIndex ({image} j)))")
         }
-        (Obstruction, ChiralExclusion { pointed: true }) => schema(format!("raw.excludePointed W K{i} root primitive traces pairedBraid positive pointedCheck bad{i}")),
-        (Obstruction, ChiralExclusion { pointed: false }) => schema(format!("raw.exclude W K{i} traces pairedBraid positive rigidDiagonal bad{i}")),
+        (Transport, ChiralAction { factor }) => {
+            let coherence = if factor { format!("assocLeft{i} assocRight{i}") } else { format!("paths{i}") };
+            let args = format!("raw W root primitive pairedBraid liftCheck{i} {coherence}");
+            format!("let T := chart{i}.lift {args}; letI := Symbols.fusion (coherence.pairedDuality pairedBraid) (positive.paired (fun a b c => Entry.eval z (Input.rev W a b c))); letI := pairedBraid.braided; letI := T.braided pairedBraid; let A := Symbols.Diag.lagrangian coherence over pairedBraid positive bimodule; T.functor.mapMon.obj (Mon.mk A.X) ≅ Mon.mk A.X")
+        }
+        (Obstruction, ChiralExclusion(r)) => format!("letI := Symbols.fusion ((Symbols.Realization.coherence traces).pairedDuality pairedBraid) (positive.paired (fun a b c => Entry.eval z (Input.rev W a b c))); letI := pairedBraid.braided; ¬ ∃ A : WeylLib.Topo.LagrangianAlgebra (Symbols.Family (Fin {r} × Fin {r})), ∀ a, Module.finrank ℂ (Symbols.point a ⟶ A.X) = Input.multiplicity K{i} a"),
         _ => panic!("unsupported context for {fact:?}"),
     }
 }
@@ -230,12 +227,18 @@ impl Obligations {
         for i in indices {
             let expected = required_proposition(fact, context, i);
             if seen.insert(expected.clone()) {
-                let scope = match context {
-                    Context::DoubleModules(..) => {
+                let scope = match (fact, context) {
+                    (_, Context::DoubleModules(..)) => {
                         "open CategoryTheory WeylLib.Topo.DoubleRep.BoundaryData in\n"
                     }
-                    Context::Braiding(_) | Context::OnSimples(_) | Context::Boundary(..) => {
+                    (_, Context::Braiding(_) | Context::OnSimples(_) | Context::Boundary(..)) => {
                         "open CategoryTheory in\n"
+                    }
+                    (Fact::Modules | Fact::Branching, Context::Support(_)) => {
+                        "open scoped Classical in\n"
+                    }
+                    (_, Context::ChiralAction { .. } | Context::ChiralExclusion(_)) => {
+                        "open CategoryTheory MonoidalCategory Symbols in\n"
                     }
                     _ => "",
                 };
@@ -362,7 +365,12 @@ pub(crate) fn fraction(n: u32, x: &Cyclotomic) -> Result<(Rational, String), Str
 
 /// Check abstract modular relations without assuming a character presentation.
 pub fn check(data: ModularData<'_>, vectors: &[Vec<u32>]) -> Result<(), String> {
-    let (mut source, mut names) = Table::modular_source(data)?;
+    let project = LeanProject::discover();
+    let table = Table::of_data(data)?;
+    let pos = table.positivity_certificate()?;
+    let (mut source, checks) = table.source(&table.rows()?)?;
+    let mut names = Vec::new();
+    checks.emit(&mut source, &mut names);
     for (i, v) in vectors.iter().enumerate() {
         decide(
             &mut source,
@@ -371,26 +379,33 @@ pub fn check(data: ModularData<'_>, vectors: &[Vec<u32>]) -> Result<(), String> 
             &format!("table.boundary #{v:?}"),
         );
     }
-    LeanProject::discover().certify(&source, &names)
+    project.certify(&source, &names)?;
+    project.certify(&pos.source, &pos.names)
 }
 
 /// Also require the character presentation of this specific group double.
 pub fn check_double(double: &weyl_topo::QuantumDouble) -> Result<(), String> {
+    let project = LeanProject::discover();
+    let pos = Table::of_data(double.modular())?.positivity_certificate()?;
     let (source, names) = double_source(double, &[], &[])?;
-    LeanProject::discover().certify(&source, &names)
+    project.certify(&source, &names)?;
+    project.certify(&pos.source, &pos.names)
 }
 
 pub fn check_subgroups(
     double: &weyl_topo::QuantumDouble,
     multiplicities: impl Fn(&[u32]) -> Result<Vec<u32>, String>,
 ) -> Result<(), String> {
+    let project = LeanProject::discover();
+    let pos = Table::of_data(double.modular())?.positivity_certificate()?;
     let subgroups = double.group.subgroups();
     let vectors = subgroups
         .iter()
         .map(|k| multiplicities(k))
         .collect::<Result<Vec<_>, _>>()?;
     let (source, names) = double_source(double, &subgroups, &vectors)?;
-    LeanProject::discover().certify(&source, &names)
+    project.certify(&source, &names)?;
+    project.certify(&pos.source, &pos.names)
 }
 
 pub(crate) fn twist_table(g: &weyl_group::FinGroup, w: &weyl_topo::NCocycle) -> String {
@@ -400,26 +415,41 @@ pub(crate) fn twist_table(g: &weyl_group::FinGroup, w: &weyl_topo::NCocycle) -> 
     )
 }
 
-pub fn cohomology<'a>(
+fn cohomology_source<'a>(
     cocycles: impl Iterator<Item = &'a (weyl_group::FinGroup, weyl_topo::NCocycle)>,
     witnesses: &[weyl_topo::cohomology::CohomologyWitness],
-) -> Result<(), String> {
+) -> Result<Option<(String, Vec<String>)>, String> {
     use weyl_topo::cohomology::CohomologyWitness;
-    let mut tables = BTreeMap::new();
+    let mut group_ids = BTreeMap::new();
+    let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut cochain_ids = BTreeMap::new();
+    let mut cochains: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut closed = BTreeSet::new();
-    let mut claims = BTreeSet::new();
-    // Intern the exact integer tables, including numerator representatives and
-    // denominators. NCocycle equality itself identifies equivalent phase values.
+    let mut equiv_witnesses = BTreeSet::new();
+    let mut triv_witnesses = BTreeSet::new();
+    // Intern groups and exact integer cochain tables (including numerator
+    // representatives and denominators). NCocycle equality itself identifies
+    // equivalent phase values.
     let mut table = |g: &weyl_group::FinGroup, w: &weyl_topo::NCocycle, cocycle: bool| {
         if g.order != w.order {
             return Err("cochain does not belong to the supplied group".to_string());
         }
-        let next = tables.len();
-        let id = *tables.entry(twist_table(g, w)).or_insert(next);
+        let gkey = (g.order, g.mul.clone());
+        let gid = *group_ids.entry(gkey.clone()).or_insert_with(|| {
+            let id = groups.len();
+            groups.push(gkey);
+            id
+        });
+        let ckey = (gid, w.den, w.values.clone());
+        let cid = *cochain_ids.entry(ckey).or_insert_with(|| {
+            let id = cochains.len();
+            cochains.push((w.den, w.values.clone()));
+            id
+        });
         if cocycle {
-            closed.insert((id, w.degree));
+            closed.insert((gid, cid, w.degree));
         }
-        Ok(format!("twistData{id}"))
+        Ok((gid, cid))
     };
     for (g, w) in cocycles {
         table(g, w, true)?;
@@ -431,37 +461,109 @@ pub fn cohomology<'a>(
                     return Err("inconsistent cochain degrees in equivalence witness".into());
                 }
                 let d = a.degree;
-                let a = table(g, a, true)?;
-                let b = table(g, b, true)?;
-                let p = table(g, p, false)?;
-                claims.insert(format!("Twist.equivalent {a} {b} {p} {d}"));
+                let (gid, a_cid) = table(g, a, true)?;
+                let (_, b_cid) = table(g, b, true)?;
+                let (_, p_cid) = table(g, p, false)?;
+                equiv_witnesses.insert((gid, a_cid, b_cid, p_cid, d));
             }
             CohomologyWitness::Admissible(g, w, k, p) => {
                 if w.degree != 3 || p.degree != 2 || p.order as usize != k.len() {
                     return Err("inconsistent subgroup trivialization".into());
                 }
-                let t = table(g, w, true)?;
-                claims.insert(format!("{t}.trivializes #{k:?} {} #{:?}", p.den, p.values));
+                let (gid, w_cid) = table(g, w, true)?;
+                triv_witnesses.insert((gid, w_cid, k.clone(), p.den, p.values.clone()));
             }
         }
     }
-    if tables.is_empty() {
-        return Ok(());
+    if cochains.is_empty() {
+        return Ok(None);
     }
-    let mut source = format!(
-        "import Std\n{}\nopen ModularCheck\nset_option maxHeartbeats 8000000\nset_option maxRecDepth 8192\nset_option Elab.async false\n",
-        include_str!("../../../lean/TwistCheck.lean")
+    let mut source = String::from(
+        "import WeylLib.AnomalyBridge\nset_option maxHeartbeats 8000000\nset_option maxRecDepth 8192\nset_option Elab.async false\n",
     );
-    for (literal, id) in tables {
-        writeln!(source, "def twistData{id} := {literal}").unwrap();
-    }
     let mut names = Vec::new();
-    let closure = closed
-        .into_iter()
-        .map(|(id, d)| format!("twistData{id}.closed {d}"));
-    for (i, stmt) in closure.chain(claims).enumerate() {
-        decide(&mut source, &mut names, format!("cochain{i}"), &stmt);
+    for (gid, (order, mul)) in groups.iter().enumerate() {
+        writeln!(source, "def groupN{gid} : ℕ := {order}").unwrap();
+        writeln!(source, "def groupProd{gid} : Array ℕ := #{mul:?}").unwrap();
+        decide(
+            &mut source,
+            &mut names,
+            format!("groupValid{gid}"),
+            &format!("WeylLib.AnomalyBridge.groupCheck groupN{gid} groupProd{gid}"),
+        );
     }
+    for (cid, (den, values)) in cochains.iter().enumerate() {
+        writeln!(source, "def cochainDen{cid} : ℕ := {den}").unwrap();
+        writeln!(source, "def cochainVal{cid} : Array ℕ := #{values:?}").unwrap();
+    }
+    for (i, &(gid, cid, d)) in closed.iter().enumerate() {
+        let check_name = format!("cochainClosed{i}");
+        let bridge_name = format!("cochainClosedBridge{i}");
+        decide(
+            &mut source,
+            &mut names,
+            check_name.clone(),
+            &format!(
+                "WeylLib.AnomalyBridge.closedCheck groupN{gid} groupProd{gid} cochainDen{cid} cochainVal{cid} {d}"
+            ),
+        );
+        writeln!(
+            source,
+            "theorem {bridge_name} :\n  let ω := WeylLib.AnomalyBridge.ofIntTable cochainDen{cid}\n    (fun w : Fin {d} → (WeylLib.AnomalyBridge.groupTable_of_bool groupN{gid} groupProd{gid} groupValid{gid}).Carrier =>\n      ((cochainVal{cid}[WeylLib.AnomalyBridge.wordIdx groupN{gid} w]! : ℕ) : ℤ))\n  WeylLib.AnomalyBridge.Normalized ω ∧ WeylLib.AnomalyBridge.IsCocycle ω :=\n  WeylLib.AnomalyBridge.closed_implies_normalized_cocycle groupValid{gid} {check_name}\n#print axioms {bridge_name}"
+        )
+        .unwrap();
+        names.push(bridge_name);
+    }
+    for (i, &(gid, a_cid, b_cid, p_cid, d)) in equiv_witnesses.iter().enumerate() {
+        let k = d - 1;
+        let check_name = format!("cochainEquiv{i}");
+        let bridge_name = format!("cochainEquivBridge{i}");
+        decide(
+            &mut source,
+            &mut names,
+            check_name.clone(),
+            &format!(
+                "WeylLib.AnomalyBridge.equivCheck groupN{gid} groupProd{gid} cochainDen{a_cid} cochainVal{a_cid} cochainDen{b_cid} cochainVal{b_cid} cochainDen{p_cid} cochainVal{p_cid} {d}"
+            ),
+        );
+        writeln!(
+            source,
+            "theorem {bridge_name} :\n  WeylLib.AnomalyBridge.Cohomologous\n    (G := (WeylLib.AnomalyBridge.groupTable_of_bool groupN{gid} groupProd{gid} groupValid{gid}).Carrier)\n    (WeylLib.AnomalyBridge.ofIntTable cochainDen{a_cid}\n      (fun w : Fin ({k} + 1) → (WeylLib.AnomalyBridge.groupTable_of_bool groupN{gid} groupProd{gid} groupValid{gid}).Carrier =>\n        ((cochainVal{a_cid}[WeylLib.AnomalyBridge.wordIdx groupN{gid} w]! : ℕ) : ℤ)))\n    (WeylLib.AnomalyBridge.ofIntTable cochainDen{b_cid}\n      (fun w : Fin ({k} + 1) → (WeylLib.AnomalyBridge.groupTable_of_bool groupN{gid} groupProd{gid} groupValid{gid}).Carrier =>\n        ((cochainVal{b_cid}[WeylLib.AnomalyBridge.wordIdx groupN{gid} w]! : ℕ) : ℤ))) :=\n  WeylLib.AnomalyBridge.equiv_implies_cohomologous groupValid{gid} {check_name}\n#print axioms {bridge_name}"
+        )
+        .unwrap();
+        names.push(bridge_name);
+    }
+    for (i, (gid, w_cid, sub, p_den, p_values)) in triv_witnesses.iter().enumerate() {
+        writeln!(source, "def trivSub{i} : Array ℕ := #{sub:?}").unwrap();
+        writeln!(source, "def trivDen{i} : ℕ := {p_den}").unwrap();
+        writeln!(source, "def trivVal{i} : Array ℕ := #{p_values:?}").unwrap();
+        let check_name = format!("cochainTriv{i}");
+        let bridge_name = format!("cochainTrivBridge{i}");
+        decide(
+            &mut source,
+            &mut names,
+            check_name.clone(),
+            &format!(
+                "WeylLib.AnomalyBridge.trivializesCheck groupN{gid} groupProd{gid} cochainDen{w_cid} cochainVal{w_cid} trivSub{i} trivDen{i} trivVal{i}"
+            ),
+        );
+        writeln!(
+            source,
+            "theorem {bridge_name} :\n  Function.Injective\n    (WeylLib.AnomalyBridge.homOfBool\n      (WeylLib.AnomalyBridge.trivializesCheck_subGroup {check_name})\n      groupValid{gid}\n      (WeylLib.AnomalyBridge.trivializesCheck_hom {check_name})) ∧\n  WeylLib.AnomalyBridge.IsNormalizedCoboundary\n    (G := (WeylLib.AnomalyBridge.groupTable_of_bool trivSub{i}.size\n      (WeylLib.AnomalyBridge.subProd groupN{gid} groupProd{gid} trivSub{i})\n      (WeylLib.AnomalyBridge.trivializesCheck_subGroup {check_name})).Carrier)\n    (WeylLib.AnomalyBridge.pullback\n      (WeylLib.AnomalyBridge.homOfBool\n        (WeylLib.AnomalyBridge.trivializesCheck_subGroup {check_name})\n        groupValid{gid}\n        (WeylLib.AnomalyBridge.trivializesCheck_hom {check_name}))\n      (WeylLib.AnomalyBridge.ofIntTable cochainDen{w_cid}\n        (fun w : Fin (2 + 1) → (WeylLib.AnomalyBridge.groupTable_of_bool groupN{gid} groupProd{gid} groupValid{gid}).Carrier =>\n          ((cochainVal{w_cid}[WeylLib.AnomalyBridge.wordIdx groupN{gid} w]! : ℕ) : ℤ)))) :=\n  WeylLib.AnomalyBridge.trivializes_implies_pullback_coboundary groupValid{gid} {check_name}\n#print axioms {bridge_name}"
+        )
+        .unwrap();
+        names.push(bridge_name);
+    }
+    Ok(Some((source, names)))
+}
+
+pub fn cohomology<'a>(
+    cocycles: impl Iterator<Item = &'a (weyl_group::FinGroup, weyl_topo::NCocycle)>,
+    witnesses: &[weyl_topo::cohomology::CohomologyWitness],
+) -> Result<(), String> {
+    let Some((source, names)) = cohomology_source(cocycles, witnesses)? else {
+        return Ok(());
+    };
     LeanProject::discover().certify(&source, &names)
 }
 
@@ -504,7 +606,10 @@ pub fn check_twisted(
             &format!("groupData.absorbs table #{sub:?} #{v:?} {den} #{values:?}"),
         );
     }
-    LeanProject::discover().certify(&source, &names)
+    let project = LeanProject::discover();
+    let pos = Table::of_data(double.modular())?.positivity_certificate()?;
+    project.certify(&source, &names)?;
+    project.certify(&pos.source, &pos.names)
 }
 
 /// The normalized `S` and `T` of a modular category with its dimensions, as Lean reads them.
@@ -580,18 +685,22 @@ impl ModularRow {
 }
 
 impl<'a> Table<'a> {
-    fn modular_source(data: ModularData<'a>) -> Result<(String, Vec<String>), String> {
+    fn of_data(data: ModularData<'a>) -> Result<Self, String> {
         if data.n == 0 {
             return Err("invalid cyclotomic field order".into());
         }
         let integer = |d: u32| Cyclotomic::from_i64(data.n, d.into());
-        let table = Self {
+        Ok(Self {
             n: data.n,
             order: integer(data.order),
             dims: data.anyons.iter().map(|a| integer(a.dim)).collect(),
             s: data.s,
             t: data.t,
-        };
+        })
+    }
+
+    fn modular_source(data: ModularData<'a>) -> Result<(String, Vec<String>), String> {
+        let table = Self::of_data(data)?;
         let (mut source, checks) = table.source(&table.rows()?)?;
         let mut names = Vec::new();
         checks.emit(&mut source, &mut names);
@@ -716,6 +825,87 @@ impl<'a> Table<'a> {
         }
         Ok((source, checks))
     }
+
+    /// Standalone semantic positivity certificate instantiating
+    /// `WeylLib.ModularPositivityBridge.positive_sound` on `table.order` and every `table.d[i]`
+    /// at the primitive root `exp(2πi / n) : ℂ`.
+    fn positivity_certificate(&self) -> Result<Certificate, String> {
+        if self.n == 0 {
+            return Err("invalid cyclotomic field order".into());
+        }
+        let order = entry(self.n, &self.order)?;
+        let dims = entries(self.n, &self.dims)?;
+        let p = cyclotomic_polynomial(self.n);
+        let n = self.n;
+        let mut source = String::from(
+            "import WeylLib.ModularPositivityBridge\n\
+             open WeylLib.ModularPositivityBridge\n\
+             set_option maxHeartbeats 8000000\n\
+             set_option maxRecDepth 16384\n\n",
+        );
+        writeln!(source, "def posP : Val := {:?}", &p[..p.len() - 1]).unwrap();
+        writeln!(source, "abbrev posN : ℕ := {n}").unwrap();
+        writeln!(source, "def posOrder : Val := {order}").unwrap();
+        writeln!(source, "def posDims : Array Val := {dims}\n").unwrap();
+        writeln!(
+            source,
+            "theorem modularCyclotomicRoot :\n  evalVal (Complex.exp (2 * Real.pi * Complex.I / posN)) posP =\n    -(Complex.exp (2 * Real.pi * Complex.I / posN)) ^ posP.length := by\n  set z : ℂ := Complex.exp (2 * Real.pi * Complex.I / posN)\n  have h : IsPrimitiveRoot z {n} := Complex.isPrimitiveRoot_exp {n} (by decide)"
+        )
+        .unwrap();
+        let mut nonzero = "(one_ne_zero : (1 : ℂ) ≠ 0)".to_string();
+        let mut product = "(1 : ℂ)".to_string();
+        let polynomial = |d: u32| {
+            cyclotomic_polynomial(d)
+                .iter()
+                .rev()
+                .fold("0".to_owned(), |s, c| format!("({c} + z * {s})"))
+        };
+        for d in (1..n).filter(|d| n.is_multiple_of(*d)) {
+            let poly = polynomial(d);
+            let factor = (1..d)
+                .filter(|e| d.is_multiple_of(*e))
+                .map(polynomial)
+                .fold("1".to_string(), |x, y| format!("{x} * {y}"));
+            writeln!(
+                source,
+                "  have nz{d} : ({poly} : ℂ) ≠ 0 := by\n    intro bad\n    apply (show ¬ {n} ∣ {d} by decide)\n    rw [← h.pow_eq_one_iff_dvd]\n    linear_combination ({factor} : ℂ) * bad"
+            )
+            .unwrap();
+            nonzero = format!("(mul_ne_zero {nonzero} nz{d})");
+            product = format!("({product} * {poly})");
+        }
+        writeln!(
+            source,
+            "  have hzero : evalVal z posP + z ^ posP.length = 0 := by\n    apply (mul_eq_zero.mp (show (evalVal z posP + z ^ posP.length) * {product} = 0 from ?_)).resolve_right {nonzero}\n    simp only [posP, evalVal_cons, evalVal_nil, List.length_cons, List.length_nil, Int.cast_zero, Int.cast_one, Int.cast_neg, Int.cast_ofNat]\n    linear_combination h.pow_eq_one\n  exact eq_neg_of_add_eq_zero_left hzero\n#print axioms modularCyclotomicRoot\n"
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "theorem modularOrderPositive :\n  0 < (evalVal (Complex.exp (2 * Real.pi * Complex.I / posN)) posOrder).re ∧\n  (evalVal (Complex.exp (2 * Real.pi * Complex.I / posN)) posOrder).im = 0 :=\n  positive_sound (by decide) (by decide) modularCyclotomicRoot (by decide +kernel)\n#print axioms modularOrderPositive\n"
+        )
+        .unwrap();
+        writeln!(
+            source,
+            "theorem modularDimsPositive :\n  ∀ i : Fin posDims.size,\n    0 < (evalVal (Complex.exp (2 * Real.pi * Complex.I / posN)) posDims[i.val]!).re ∧\n    (evalVal (Complex.exp (2 * Real.pi * Complex.I / posN)) posDims[i.val]!).im = 0 := by\n  intro i\n  refine positive_sound (by decide) (by decide) modularCyclotomicRoot ?_\n  exact List.all_eq_true.mp\n    (by decide +kernel : (List.range posDims.size).all\n      (fun j => positive posP posN posDims[j]!) = true)\n    i.val (List.mem_range.mpr i.isLt)\n#print axioms modularDimsPositive"
+        )
+        .unwrap();
+        Ok(Certificate {
+            source,
+            names: vec![
+                "modularCyclotomicRoot".into(),
+                "modularOrderPositive".into(),
+                "modularDimsPositive".into(),
+            ],
+            facts: Default::default(),
+        })
+    }
+}
+
+/// Semantic cyclotomic positivity certificate for a [`ModularCategory`], certifying
+/// via `WeylLib.ModularPositivityBridge.positive_sound` that `total_dim` and every
+/// quantum dimension `dims[i]` evaluate to strictly positive reals at `exp(2πi / n)`.
+pub fn positivity_certificate(category: &ModularCategory) -> Result<Certificate, String> {
+    Table::of_category(category).positivity_certificate()
 }
 
 fn entries<'a>(n: u32, items: impl IntoIterator<Item = &'a Cyclotomic>) -> Result<String, String> {
@@ -760,7 +950,8 @@ pub fn certificates(
     claims: &[&ModularClaim],
 ) -> Result<Vec<Certificate>, Failure> {
     let (base, witnesses, _) = prepare(category, claims)?;
-    let mut files = vec![base];
+    let pos = positivity_certificate(category).map_err(Failure::NotRun)?;
+    let mut files = vec![base, pos];
     let checks = process_constructions(
         category,
         claims,
@@ -936,6 +1127,8 @@ pub fn check_claims(
     // witnesses for corrupted data must not hide a kernel refutation.
     let (base, witnesses, negative) = prepare(category, claims)?;
     verify_data(project, &base, &negative)?;
+    let pos = positivity_certificate(category).map_err(Failure::NotRun)?;
+    verify_file(project, &pos)?;
     process_constructions(
         category,
         claims,
@@ -1219,14 +1412,10 @@ pub fn metric_group_status(
     certify_metric(&LeanProject::discover(), theory, subgroup)
 }
 
-fn certify_metric(
-    project: &LeanProject,
+fn metric_group_certificates(
     theory: &impl weyl_group::AnyonTheory,
     subgroup: Option<&weyl_group::AnyonSubgroup>,
-) -> Result<(), Failure> {
-    if let Some(reason) = project.unavailable() {
-        return Err(Failure::NotRun(reason));
-    }
+) -> (Certificate, Certificate) {
     let ids = theory.anyons();
     let product = array(ids.iter().map(|&a| {
         array(ids.iter().map(|&b| {
@@ -1241,7 +1430,7 @@ fn certify_metric(
         let t = theory.spin(a);
         format!("({}, {})", t.num, t.den)
     }));
-    let mut source = format!(
+    let mut base = format!(
         "import WeylLib.MetricGroup\nset_option maxHeartbeats 8000000\ndef phases : Array (Nat × Nat) := {phases}\ndef product : Array (Array Nat) := {product}\n"
     );
     let mut checks = Checks::default();
@@ -1251,24 +1440,72 @@ fn certify_metric(
     );
     if let Some(group) = subgroup {
         let labels = group.elements.iter().map(|a| a.0).collect::<Vec<_>>();
-        writeln!(source, "def labels : List Nat := {labels:?}").unwrap();
+        writeln!(base, "def labels : List Nat := {labels:?}").unwrap();
         checks.submitted(
             "condensed".into(),
             "WeylLib.MetricGroup.lagrangian phases product labels",
         );
     }
-    let negative = checks.refutation(source.clone());
+    let negative = checks.refutation(base.clone());
+    let mut source = format!("import WeylLib.MetricGroupBridge\n{base}");
     let mut names = Vec::new();
     checks.emit(&mut source, &mut names);
-    verify_data(
-        project,
-        &Certificate {
+    writeln!(
+        source,
+        "theorem metric_nondegenerate :\n  \
+             ∀ x : WeylLib.MetricGroupBridge.MetricCarrier phases product metricGroup,\n    \
+               x ≠ 1 → ∃ y, WeylLib.MetricGroupBridge.braidForm x y ≠ 0 :=\n  \
+           fun x hx => WeylLib.MetricGroupBridge.braid_nondegenerate x hx\n\
+         #print axioms metric_nondegenerate"
+    )
+    .unwrap();
+    names.push("metric_nondegenerate".into());
+    if subgroup.is_some() {
+        writeln!(
+            source,
+            "theorem lagrangian_bosonic_sound :\n  \
+                 ∀ x ∈ WeylLib.MetricGroupBridge.lagrangianSubgroup metricGroup condensed,\n    \
+                   WeylLib.MetricGroupBridge.theta x = 0 :=\n  \
+               fun _ hx => WeylLib.MetricGroupBridge.lagrangian_bosonic hx\n\
+             #print axioms lagrangian_bosonic_sound\n\
+             theorem lagrangian_self_orthogonal_sound :\n  \
+                 ∀ x : WeylLib.MetricGroupBridge.MetricCarrier phases product metricGroup,\n    \
+                   x ∈ WeylLib.MetricGroupBridge.lagrangianSubgroup metricGroup condensed ↔\n      \
+                     ∀ a ∈ WeylLib.MetricGroupBridge.lagrangianSubgroup metricGroup condensed,\n        \
+                       WeylLib.MetricGroupBridge.braidForm a x = 0 :=\n  \
+               WeylLib.MetricGroupBridge.lagrangian_self_orthogonal (h := metricGroup) (hl := condensed)\n\
+             #print axioms lagrangian_self_orthogonal_sound\n\
+             theorem lagrangian_card_sq_sound :\n  \
+                 Fintype.card (WeylLib.MetricGroupBridge.lagrangianSubgroup metricGroup condensed) ^ 2 =\n    \
+                   Fintype.card (WeylLib.MetricGroupBridge.MetricCarrier phases product metricGroup) :=\n  \
+               WeylLib.MetricGroupBridge.lagrangian_card_sq (h := metricGroup) (hl := condensed)\n\
+             #print axioms lagrangian_card_sq_sound"
+        )
+        .unwrap();
+        names.push("lagrangian_bosonic_sound".into());
+        names.push("lagrangian_self_orthogonal_sound".into());
+        names.push("lagrangian_card_sq_sound".into());
+    }
+    (
+        Certificate {
             source,
             names,
             facts: Default::default(),
         },
-        &negative,
+        negative,
     )
+}
+
+fn certify_metric(
+    project: &LeanProject,
+    theory: &impl weyl_group::AnyonTheory,
+    subgroup: Option<&weyl_group::AnyonSubgroup>,
+) -> Result<(), Failure> {
+    if let Some(reason) = project.unavailable() {
+        return Err(Failure::NotRun(reason));
+    }
+    let (positive, negative) = metric_group_certificates(theory, subgroup);
+    verify_data(project, &positive, &negative)
 }
 
 #[cfg(test)]
@@ -1341,6 +1578,33 @@ mod tests {
             super::certify_metric(&project, &theory, None),
             Err(Failure::NotRun(_))
         ));
+    }
+
+    #[test]
+    fn metric_group_certificate_instantiates_semantic_bridge_theorems() {
+        use weyl_group::AnyonTheory;
+        let theory = weyl_group::AbelianDouble::from_group(FinGroup::cyclic(2));
+        let subgroup = theory.lagrangians().into_iter().next().unwrap();
+        let (cert, _) = super::metric_group_certificates(&theory, Some(&subgroup));
+        assert!(cert.source.contains("import WeylLib.MetricGroupBridge"));
+        assert_eq!(crate::lean::forbidden_word(&cert.source), None);
+        for expected in [
+            "metricGroup",
+            "condensed",
+            "metric_nondegenerate",
+            "lagrangian_bosonic_sound",
+            "lagrangian_self_orthogonal_sound",
+            "lagrangian_card_sq_sound",
+        ] {
+            assert!(
+                cert.names.iter().any(|n| n == expected),
+                "missing audited theorem {expected}"
+            );
+            assert!(
+                cert.source.contains(&format!("#print axioms {expected}")),
+                "missing axiom audit for {expected}"
+            );
+        }
     }
 
     #[test]
@@ -1445,6 +1709,81 @@ mod tests {
         assert!(Table::of_category(&category).rows().is_err());
         assert_eq!(modular::conjugate(n, &category.s, 1), None);
         assert_eq!(modular::verlinde(n, &category.s, 1, 0, 2), None);
+    }
+
+    #[test]
+    fn positivity_certificate_instantiates_positive_sound_for_integer_and_irrational_dims() {
+        for category in [
+            ModularCategory::from_quantum_double(FinGroup::cyclic(2)).unwrap(),
+            ModularCategory::from_chiral_double("Fibonacci", FusionData::fibonacci()).unwrap(),
+            ModularCategory::from_chiral_double("Ising", FusionData::ising()).unwrap(),
+        ] {
+            let cert = super::positivity_certificate(&category).unwrap();
+            assert!(cert.source.contains("import WeylLib.ModularPositivityBridge"));
+            assert!(cert.source.contains("positive_sound"));
+            assert_eq!(crate::lean::forbidden_word(&cert.source), None);
+            for expected in [
+                "modularCyclotomicRoot",
+                "modularOrderPositive",
+                "modularDimsPositive",
+            ] {
+                assert!(
+                    cert.names.iter().any(|n| n == expected),
+                    "{}: missing audited theorem {expected}",
+                    category.name
+                );
+                assert!(
+                    cert.source.contains(&format!("#print axioms {expected}")),
+                    "{}: missing axiom audit for {expected}",
+                    category.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cohomology_certificate_emits_mathlib_semantic_bridge_theorems() {
+        use weyl_topo::{
+            GroupCohomology, NCocycle, cohomology::CohomologyWitness, trivializes_on_subgroup,
+        };
+        let z2 = FinGroup::cyclic(2);
+        let h3 = GroupCohomology::compute(&z2, 3).unwrap();
+        let w = h3.generator(0).unwrap();
+        let zero = NCocycle::trivial(2, 3);
+        let p_eq = h3.equivalence_witness(&w, &w).unwrap().unwrap();
+        let p_triv = trivializes_on_subgroup(&w, &z2, &[0]).unwrap().unwrap();
+        let witnesses = [
+            CohomologyWitness::Equivalent(z2.clone(), w.clone(), w.clone(), p_eq),
+            CohomologyWitness::Admissible(z2.clone(), w.clone(), vec![0], p_triv),
+        ];
+        let (source, names) = super::cohomology_source([&(z2.clone(), zero)].into_iter(), &witnesses)
+            .unwrap()
+            .unwrap();
+        assert!(source.contains("import WeylLib.AnomalyBridge"));
+        assert!(source.contains("WeylLib.AnomalyBridge.closed_implies_normalized_cocycle"));
+        assert!(source.contains("WeylLib.AnomalyBridge.equiv_implies_cohomologous"));
+        assert!(source.contains("WeylLib.AnomalyBridge.trivializes_implies_pullback_coboundary"));
+        assert_eq!(crate::lean::forbidden_word(&source), None);
+        for expected in [
+            "groupValid0",
+            "cochainClosed0",
+            "cochainClosedBridge0",
+            "cochainClosed1",
+            "cochainClosedBridge1",
+            "cochainEquiv0",
+            "cochainEquivBridge0",
+            "cochainTriv0",
+            "cochainTrivBridge0",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "missing audited theorem {expected}"
+            );
+            assert!(
+                source.contains(&format!("#print axioms {expected}")),
+                "missing axiom audit for {expected}"
+            );
+        }
     }
 
     #[test]

@@ -279,10 +279,9 @@ fn the_j_limit_is_exact_and_is_stage_a() {
         "no κ monomial at J = 1"
     );
     let limit = report
-        .graph
-        .nodes
-        .iter()
-        .find_map(|(_, node)| node.params.get("integer_limit"))
+        .cluster_metadata
+        .values()
+        .find_map(|meta| meta.get("integer_limit"))
         .expect("the reconstruction is reported");
     eprintln!("{limit}");
     for (m, c) in terms {

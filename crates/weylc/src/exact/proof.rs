@@ -22,6 +22,17 @@ pub enum OperatorStatus {
     },
 }
 
+fn proof_budget(deadline: Option<std::time::Instant>) -> weyl_lean::prove::ProofBudget {
+    let mut budget = weyl_lean::prove::ProofBudget::default();
+    if let Some(end) = deadline {
+        let remaining_secs = end
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        budget.max_seconds = budget.max_seconds.min(remaining_secs);
+    }
+    budget
+}
+
 /// Send an operator theorem through falsification, translation, the two-sided instance
 /// check and the proof search.
 fn check_operator_theorem(
@@ -29,9 +40,10 @@ fn check_operator_theorem(
     theorem: &crate::gauge_model::OpTheorem,
     lean: bool,
     project: &weyl_lean::lean::LeanProject,
+    deadline: Option<std::time::Instant>,
 ) -> OperatorStatus {
     use weyl_lean::prove::{
-        Outcome, PortfolioPolicy, ProofBudget, RecordedPolicy, Sandbox, TacticPolicy, search,
+        Outcome, PortfolioPolicy, RecordedPolicy, Sandbox, TacticPolicy, search,
     };
     match gauge.falsify(theorem) {
         Ok(Some(counterexample)) => return OperatorStatus::Refuted(counterexample),
@@ -86,7 +98,7 @@ fn check_operator_theorem(
             project,
             &theorem.name,
             statement.clone(),
-            ProofBudget::default(),
+            proof_budget(deadline),
         );
         match search(&mut sandbox, policy.as_mut()) {
             Ok(report) => {
@@ -105,30 +117,37 @@ fn check_operator_theorem(
     }
 }
 
-pub(super) fn run(program: &ExactProgram, lean: bool, report: &mut ExactResults) {
+pub(super) fn run(
+    program: &ExactProgram,
+    lean: bool,
+    deadline: Option<std::time::Instant>,
+    report: &mut ExactResults,
+) {
     let project = weyl_lean::lean::LeanProject::discover();
-    for theorem in &program.gauge.theorems {
-        let found = check_operator_theorem(&program.gauge, theorem, lean, &project);
-        if let OperatorStatus::Refuted(counterexample) = &found {
-            report.diagnostics.push(
-                Diagnostic::error(
-                    DiagCode::E0303,
-                    format!(
-                        "theorem `{}` is false: `{}` fails on {counterexample}",
-                        theorem.name, theorem.text
-                    ),
-                )
-                .with_primary_label(theorem.span, "refuted by a finite instance"),
-            );
+    if let Some(gauge) = program.gauge() {
+        for theorem in &gauge.theorems {
+            let found = check_operator_theorem(gauge, theorem, lean, &project, deadline);
+            if let OperatorStatus::Refuted(counterexample) = &found {
+                report.diagnostics.push(
+                    Diagnostic::error(
+                        DiagCode::E0303,
+                        format!(
+                            "theorem `{}` is false: `{}` fails on {counterexample}",
+                            theorem.name, theorem.text
+                        ),
+                    )
+                    .with_primary_label(theorem.span, "refuted by a finite instance"),
+                );
+            }
+            report.operator_theorems.push((theorem.name.clone(), found));
         }
-        report.operator_theorems.push((theorem.name.clone(), found));
     }
     for (theorem, _) in &program.theorems {
         let status = if lean {
             weyl_lean::check_theorem(
                 &project,
                 theorem,
-                weyl_lean::prove::ProofBudget::default(),
+                proof_budget(deadline),
                 None,
                 &mut |claim: &str| -> Box<dyn weyl_lean::prove::TacticPolicy> {
                     // A recorded proof of the same statement, if the library has one;

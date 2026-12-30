@@ -103,11 +103,7 @@ fn raise_order(node: &mut PassNode, hir: &HirModule, step: u32) -> bool {
         else {
             continue;
         };
-        let Some(current) = node.params[key].as_u64().or_else(|| {
-            (key == "order")
-                .then(|| node.params["requested_order"].as_u64())
-                .flatten()
-        }) else {
+        let Some(current) = node.params[key].as_u64() else {
             continue;
         };
         let next = current
@@ -197,6 +193,8 @@ impl Default for FallbackParams {
 pub const GATE_UNCERTAINTY: &str = "gate.uncertainty";
 pub const GATE_FALLBACK: &str = "gate.fallback";
 pub const ORACLE_CHECK: &str = "oracle.check";
+pub const EXACT_CERTIFY: &str = "exact.certify";
+pub const CORE_DERIVE: &str = "core.derive";
 
 /// What a run knows about the error of an estimated quantity.
 #[derive(Debug, Clone, PartialEq)]
@@ -234,7 +232,7 @@ fn runtime_uncertainty(cx: &PassCx, target: &str) -> Option<UncertaintyEvidence>
                     .is_some_and(|s| s.starts_with(" @ "))
         })
         .collect();
-    let mut idealizations = cx.hir.idealizations_of(target);
+    let mut idealizations = cx.hir().idealizations_of(target);
     for e in &estimates {
         for source in &e.err.epi.sources {
             if source.idealizes_model() && !idealizations.contains(source) {
@@ -395,7 +393,7 @@ impl RegisteredPass {
     }
 }
 
-static PASSES: [RegisteredPass; 19] = [
+static PASSES: [RegisteredPass; 21] = [
     RegisteredPass::tunable::<PcutCoeffsPass>(),
     RegisteredPass::tunable::<ClusterEvalPass>(),
     RegisteredPass::restricted::<combine::CombinePass, DeclaredParams>(),
@@ -404,7 +402,7 @@ static PASSES: [RegisteredPass; 19] = [
     RegisteredPass::tunable::<EdOraclePass>(),
     RegisteredPass::tunable::<crate::sw_pass::SwExpandPass>(),
     RegisteredPass::tunable::<crate::sw_pass::PcutOperatorPass>(),
-    RegisteredPass::tunable::<crate::sw_observables::SpinExchangePass>(),
+    RegisteredPass::tunable::<crate::sw_observables::SwObservablesPass>(),
     RegisteredPass::tunable::<crate::sw_pass::SwSpectrumOraclePass>(),
     RegisteredPass::restricted::<crate::data_compare::DataComparePass, DeclaredParams>(),
     RegisteredPass::restricted::<crate::data_compare::ModelComparePass, DeclaredParams>(),
@@ -413,12 +411,212 @@ static PASSES: [RegisteredPass; 19] = [
         run: Some(run_unavailable_oracle),
         ..RegisteredPass::gate::<DeclaredParams>(ORACLE_CHECK)
     },
+    RegisteredPass {
+        run: Some(run_exact_certify),
+        ..RegisteredPass::gate::<DeclaredParams>(EXACT_CERTIFY)
+    },
+    RegisteredPass {
+        run: Some(run_core_derive),
+        ..RegisteredPass::gate::<DeclaredParams>(CORE_DERIVE)
+    },
     RegisteredPass::gate::<DeclaredParams>(GATE_UNCERTAINTY),
     RegisteredPass::gate::<DeclaredParams>("gate.truncation"),
     RegisteredPass::gate::<FallbackParams>(GATE_FALLBACK),
-    RegisteredPass::restricted::<double::Expand, DeclaredParams>(),
-    RegisteredPass::restricted::<double::Compare, DeclaredParams>(),
+    RegisteredPass::restricted::<double::DoubleExpandPass, DeclaredParams>(),
+    RegisteredPass::restricted::<double::DoubleOraclePass, DeclaredParams>(),
 ];
+
+fn run_exact_certify(node: &mut PassNode, cx: &mut PassCx) -> PassOutcome {
+    let t0 = Instant::now();
+    let kind = match node.params.get("kind").and_then(|v| v.as_str()) {
+        Some("gauge") => Some(weyl_hir::ExactSystemKind::Gauge),
+        Some("tensor") => Some(weyl_hir::ExactSystemKind::Tensor),
+        Some("string_net") => Some(weyl_hir::ExactSystemKind::StringNet),
+        Some("cohomology") => Some(weyl_hir::ExactSystemKind::Cohomology),
+        None => None,
+        Some(other) => {
+            node.state = NodeState::Failed;
+            return PassOutcome::Failed(Diagnostic::error(
+                DiagCode::E0412,
+                format!("unknown exact.certify family `{other}`"),
+            ));
+        }
+    };
+    let program = cx
+        .exact_program
+        .clone()
+        .unwrap_or_else(|| crate::exact::analyze(cx.hir()));
+    let executed = if program.is_empty() {
+        None
+    } else if let Some(family) = kind {
+        Some(crate::exact::execute_kind_with_deadline(
+            &program,
+            family,
+            cx.exact_with_lean,
+            cx.deadline,
+        ))
+    } else if cx.exact_report.is_none() {
+        Some(crate::exact::execute_with_deadline(
+            &program,
+            cx.exact_with_lean,
+            cx.deadline,
+        ))
+    } else {
+        None
+    };
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    let mut rec = TelemetryRecord::done(&cx.run_id, EXACT_CERTIFY, &node.out_err, wall_ms);
+    rec.ir.layer = "SIR".into();
+    if let Some(report) = executed {
+        let records = report.verification_records();
+        cx.artifacts.extend_verifications(records.clone());
+        match report.verification() {
+            "failed" => {
+                node.state = NodeState::Failed;
+                rec.status = "failed".to_string();
+            }
+            "pass" => {
+                node.state = NodeState::Done;
+                rec.status = "pass".to_string();
+            }
+            "inconclusive" => {
+                node.state = NodeState::Done;
+                rec.status = "inconclusive".to_string();
+                rec.hints.extend(report.lean().open.iter().cloned());
+                rec.hints.extend(
+                    report
+                        .budget_exceeded
+                        .iter()
+                        .map(|(_, reason)| reason.clone()),
+                );
+                let budget_records: Vec<_> = records
+                    .into_iter()
+                    .filter(|r| r.oracle_name == "exact.budget")
+                    .collect();
+                if !budget_records.is_empty() {
+                    let observable = budget_records
+                        .iter()
+                        .map(|r| r.subject.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rec.oracle = Some(weyl_mcp::OracleTelemetry {
+                        kind: "exact.budget".to_string(),
+                        verdict: "inconclusive".to_string(),
+                        observable,
+                        residual_slope: None,
+                        expected_slope: None,
+                        first_bad_order: None,
+                        sectors: None,
+                        precision: None,
+                        size_l: None,
+                        comparisons: None,
+                        unreduced_control: None,
+                        ed_work: None,
+                        counterexample: None,
+                    });
+                    rec.verifications = budget_records;
+                }
+            }
+            _ => {
+                node.state = NodeState::Done;
+            }
+        }
+        match &mut cx.exact_report {
+            Some(acc) => acc.merge(report),
+            None => cx.exact_report = Some(report),
+        }
+    } else {
+        node.state = NodeState::Done;
+    }
+    PassOutcome::Done {
+        telemetry: Box::new(rec),
+    }
+}
+
+fn run_core_derive(node: &mut PassNode, cx: &mut PassCx) -> PassOutcome {
+    let t0 = Instant::now();
+    let derive_name = node.params["derive"].as_str();
+    let theory_name = node.params["theory"].as_str();
+    let mut terms_peak = 0u64;
+    if let Some(derive_name) = derive_name {
+        let existing_steps = cx.core_derivations.as_ref().and_then(|traces| {
+            traces
+                .iter()
+                .find(|t| {
+                    t.name.as_str() == derive_name
+                        && theory_name.is_none_or(|th| t.theory.as_str() == th)
+                })
+                .map(|t| t.steps.len() as u64)
+        });
+        if let Some(steps) = existing_steps {
+            terms_peak = steps;
+        } else {
+            let default_findings = weyl_symtft::SymTftFindings::default();
+            let findings = cx.symtft.as_ref().unwrap_or(&default_findings);
+            match crate::driver::execute_single_core_derive(
+                &cx.hir().core,
+                findings,
+                theory_name,
+                derive_name,
+            ) {
+                Ok(trace) => {
+                    terms_peak = trace.steps.len() as u64;
+                    cx.core_derivations
+                        .get_or_insert_with(Vec::new)
+                        .push(trace);
+                }
+                Err(message) => {
+                    node.state = NodeState::Failed;
+                    let mut rec = TelemetryRecord::done(
+                        &cx.run_id,
+                        CORE_DERIVE,
+                        &node.out_err,
+                        t0.elapsed().as_millis() as u64,
+                    );
+                    rec.ir.layer = "Core".into();
+                    rec.status = "failed".to_string();
+                    rec.hints.push(message.clone());
+                    cx.telemetry.push(rec);
+                    return PassOutcome::Failed(Diagnostic::error(DiagCode::E0201, message));
+                }
+            }
+        }
+    } else if cx.core_derivations.is_none() {
+        if cx.hir().core.global_derives.is_empty() {
+            cx.core_derivations = Some(Vec::new());
+        } else {
+            let default_findings = weyl_symtft::SymTftFindings::default();
+            let findings = cx.symtft.as_ref().unwrap_or(&default_findings);
+            match crate::driver::execute_core(&cx.hir().core, findings) {
+                Ok(traces) => {
+                    cx.core_derivations = Some(traces);
+                }
+                Err(message) => {
+                    node.state = NodeState::Failed;
+                    let mut rec = TelemetryRecord::done(
+                        &cx.run_id,
+                        CORE_DERIVE,
+                        &node.out_err,
+                        t0.elapsed().as_millis() as u64,
+                    );
+                    rec.ir.layer = "Core".into();
+                    rec.status = "failed".to_string();
+                    rec.hints.push(message.clone());
+                    cx.telemetry.push(rec);
+                    return PassOutcome::Failed(Diagnostic::error(DiagCode::E0201, message));
+                }
+            }
+        }
+    }
+    let wall_ms = t0.elapsed().as_millis() as u64;
+    node.state = NodeState::Done;
+    let mut rec = TelemetryRecord::done(&cx.run_id, CORE_DERIVE, &node.out_err, wall_ms);
+    rec.ir.layer = "Core".into();
+    rec.ir.terms_peak = terms_peak;
+    PassOutcome::Done {
+        telemetry: Box::new(rec),
+    }
+}
 
 fn registered(name: &str) -> Option<&'static RegisteredPass> {
     PASSES.iter().find(|p| p.name == name)
@@ -458,12 +656,16 @@ fn run_unavailable_oracle(node: &mut PassNode, cx: &mut PassCx) -> PassOutcome {
     let reason = format!(
         "no oracle for the reference `{reference}`; available: free fermions (exact, at vanishing κ) and exact diagonalization (finite size)"
     );
-    cx.artifacts.push_verdict((
-        ORACLE_CHECK.to_string(),
-        Verdict::Inconclusive {
-            cause: weyl_oracle::InconclusiveCause::MissingInput,
-            reason: reason.clone(),
-        },
+    let verdict = Verdict::Inconclusive {
+        cause: weyl_oracle::InconclusiveCause::MissingInput,
+        reason: reason.clone(),
+    };
+    cx.artifacts
+        .push_verdict((ORACLE_CHECK.to_string(), verdict.clone()));
+    cx.artifacts.push_verification(verdict.to_record(
+        target.clone(),
+        weyl_oracle::VerifierKind::ExternalEd,
+        ORACLE_CHECK,
     ));
     node.state = NodeState::Done;
     let mut rec = TelemetryRecord::done(&cx.run_id, ORACLE_CHECK, &node.out_err, 0);
@@ -550,17 +752,18 @@ impl HeuristicScheduler {
             let source = &graph.nodes[from];
             // A third expansion may already inherit a tighter limit from
             // the first. Use the order of the elaborated operator itself.
-            let Some(model) = cx.hir.operator_model(&source.label) else {
+            let Some(model) = cx.hir().operator_model(&source.label) else {
                 continue;
             };
             let required = *model.order();
             // Inherited errors may be a box with no single total order. A
-            // microscopic pCUT publishes tables and records its reached order
-            // on the node. SW and nested pCUT publish the operator itself.
+            // microscopic pCUT records its reached order in artifacts.
+            // SW and nested pCUT publish the operator itself.
             let complete = if source.pass == "cluster.eval" {
-                source.params["reached_order"]
-                    .as_u64()
-                    .is_some_and(|n| n >= u64::from(required))
+                cx.artifacts
+                    .reached_orders
+                    .get(&source.label)
+                    .is_some_and(|&n| n >= required)
             } else {
                 cx.effective
                     .iter()
@@ -649,7 +852,7 @@ impl HeuristicScheduler {
 
     fn settle(
         &self,
-        graph: &DeriveGraph,
+        graph: &mut DeriveGraph,
         id: weyl_hir::NodeId,
         cx: &mut PassCx,
         outcome: PassOutcome,
@@ -669,7 +872,16 @@ impl HeuristicScheduler {
                 rec.hints.push(hint);
                 rec
             }
-            PassOutcome::Failed(diag) => return Err(vec![diag]),
+            PassOutcome::Failed(diag) => {
+                graph.nodes[id].state = NodeState::Failed;
+                if let Some(last) = cx.telemetry.last_mut()
+                    && last.graph_node.is_none()
+                    && last.node == graph.nodes[id].pass.as_str()
+                {
+                    last.graph_node = Some(id.into_raw());
+                }
+                return Err(vec![diag]);
+            }
         };
         let node = &graph.nodes[id];
         // Snapshot each request before a fallback can change this graph node.
@@ -677,10 +889,10 @@ impl HeuristicScheduler {
         let params = &node.params;
         record.expansion_scope = match node.pass.as_str() {
             "sw.expand" | "pcut.operator" => Some(serde_json::json!({
-                "order": params.get("requested_order").unwrap_or(&params["order"]),
+                "order": params["order"],
             })),
             "cluster.eval" => Some(serde_json::json!({
-                "order": params.get("requested_order").unwrap_or(&params["order"]),
+                "order": params["order"],
                 "alt_order": params["alt_order"],
                 "order_limit": params["order_limit"],
                 "integer_values": params["integer_values"],
@@ -808,7 +1020,7 @@ impl HeuristicScheduler {
         if enabled.is_empty() {
             return Ok(());
         }
-        let ideals = Idealizations::of(&cx.hir).with_spin_waves(cx);
+        let ideals = Idealizations::of(cx.hir()).with_spin_waves(cx);
         for round in 1..=64 {
             let mut stale = BTreeSet::new();
             // Resolve each action against its publishing node, including repeated comparisons.
@@ -825,7 +1037,7 @@ impl HeuristicScheduler {
                             order.iter().copied().find(|j| {
                                 deps.contains(j)
                                     && graph.nodes[*j].label == expansion.as_str()
-                                    && raise_order(&mut graph.nodes[*j], &cx.hir, 1)
+                                    && raise_order(&mut graph.nodes[*j], cx.hir(), 1)
                             })
                         }
                         Action::UseRetainedOrders { from, to }
@@ -922,7 +1134,7 @@ impl HeuristicScheduler {
             .filter_map(|(id, node)| (node.pass == "gate.truncation").then_some(id))
             .collect();
         let requirements: Vec<_> = cx
-            .hir
+            .hir()
             .items
             .iter()
             .filter_map(|(_, item)| match item {
@@ -963,7 +1175,7 @@ impl HeuristicScheduler {
                     })
                 })
                 .or_else(|| {
-                    cx.hir
+                    cx.hir()
                         .types
                         .named_types
                         .get(target)
@@ -980,7 +1192,6 @@ impl HeuristicScheduler {
             if let Some(err) = actual {
                 gate.out_err = err;
             }
-            gate.params["computed"] = serde_json::json!(computed);
             let mut rec = TelemetryRecord::done(&cx.run_id, "gate.truncation", &gate.out_err, 0);
             if attained {
                 gate.state = NodeState::Done;
@@ -1024,7 +1235,7 @@ impl HeuristicScheduler {
                 )));
             }
             let units = cx
-                .hir
+                .hir()
                 .items
                 .iter()
                 .filter_map(|(_, item)| match item {
@@ -1060,17 +1271,6 @@ impl HeuristicScheduler {
                     p.target, p.stated, p.target
                 )));
             };
-            if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
-                let (bound, spread) = match &evidence {
-                    UncertaintyEvidence::Certified { bound, .. } => (Some(*bound), None),
-                    UncertaintyEvidence::SpreadOnly { spread, .. } => (None, Some(*spread)),
-                    UncertaintyEvidence::UnboundedIdealization { .. }
-                    | UncertaintyEvidence::Formal(_) => (None, None),
-                };
-                obj.insert("certified_bound".to_string(), serde_json::json!(bound));
-                obj.insert("approximant_spread".to_string(), serde_json::json!(spread));
-                obj.insert("fallback_rounds".to_string(), serde_json::json!(rounds));
-            }
             let violated = match judge_uncertainty(&evidence, &p.target, &p.stated, threshold) {
                 Err((record, violated)) => {
                     history.push(record);
@@ -1078,9 +1278,6 @@ impl HeuristicScheduler {
                 }
                 Ok((measured, source)) => {
                     graph.nodes[gate].state = NodeState::Done;
-                    if let Some(obj) = graph.nodes[gate].params.as_object_mut() {
-                        obj.insert("measured".to_string(), serde_json::json!(measured));
-                    }
                     let mut rec = TelemetryRecord::done(
                         &cx.run_id,
                         GATE_UNCERTAINTY,
@@ -1169,7 +1366,7 @@ impl HeuristicScheduler {
         let mut raised = Vec::new();
         for &id in &before_gate {
             let node = &mut graph.nodes[id];
-            if inputs.contains(&id) && raise_order(node, &cx.hir, fp.step) {
+            if inputs.contains(&id) && raise_order(node, cx.hir(), fp.step) {
                 stale.insert(id);
                 let mut summary = format!("{}: order {}", node.label, node.params["order"]);
                 if let Some(alt) = node.params["alt_order"].as_u64() {

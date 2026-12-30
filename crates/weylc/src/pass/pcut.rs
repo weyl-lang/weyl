@@ -42,18 +42,7 @@ impl Pass for PcutCoeffsPass {
         let t0 = Instant::now();
         let name = node.label.strip_suffix("_coeffs").unwrap_or(&node.label);
         let sir = cx.expansion_models.get(name).unwrap_or(&cx.sir);
-        if let Some(proof) = cx.rewrites.get(name)
-            && let Some(obj) = node.params.as_object_mut()
-        {
-            obj.insert(
-                "rewrite_verified".to_string(),
-                serde_json::json!(proof.verified),
-            );
-            obj.insert(
-                "rewrite_rules".to_string(),
-                serde_json::json!(proof.rules_applied()),
-            );
-        }
+
 
         // What a plan states about the model is checked, never adopted.
         let derived = sir_delta_q(sir);
@@ -73,8 +62,8 @@ impl Pass for PcutCoeffsPass {
             allowed_delta_q: derived,
             ..Default::default()
         };
-        match expansion_roles(&cx.hir, name)
-            .map(|roles| weyl_series::cluster::energy_quantum(sir, &cx.hir.lattice, &roles))
+        match expansion_roles(cx.hir(), name)
+            .map(|roles| weyl_series::cluster::energy_quantum(sir, &cx.hir().lattice, &roles))
         {
             Some(Ok(eps)) => {
                 if let Some(stated) = p.energy_quantum

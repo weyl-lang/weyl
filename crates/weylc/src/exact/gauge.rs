@@ -214,7 +214,7 @@ mod tests {
             include_str!("../../../../examples/quantum_double_boundary.weyl"),
         )
         .check();
-        let mut gauge = checked.exact.gauge;
+        let mut gauge = checked.exact.gauge().cloned().unwrap();
         let mut defs = std::collections::BTreeMap::new();
         for (claim, _) in &gauge.claims {
             assert!(statement(&gauge, claim, &mut defs).is_some(), "{claim:?}");

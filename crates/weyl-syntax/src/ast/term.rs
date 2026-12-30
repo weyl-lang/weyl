@@ -1004,7 +1004,7 @@ mod tests {
     }
 
     #[test]
-    fn a_normalised_sum_keeps_its_binders_and_body() {
+    fn a_normalized_sum_keeps_its_binders_and_body() {
         let Term::Binary {
             operator: Operator::Divide,
             lhs,

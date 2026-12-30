@@ -51,6 +51,7 @@ fn identifier(prefix: &str, name: &str) -> String {
 
 struct Names<'a> {
     signature: &'a Signature,
+    unit: &'a str,
     objects: Vec<String>,
     generators: Vec<String>,
 }
@@ -58,7 +59,7 @@ struct Names<'a> {
 impl Names<'_> {
     fn tensor(&self, wires: &[Obj]) -> String {
         match wires {
-            [] => "𝟙_ C".to_string(),
+            [] => self.unit.to_string(),
             [one] => self.objects[*one as usize].clone(),
             many => format!(
                 "({})",
@@ -115,7 +116,7 @@ impl Names<'_> {
     /// A tensor product as an argument.
     fn atom(&self, wires: &[Obj]) -> String {
         match wires {
-            [] => "(𝟙_ C)".to_string(),
+            [] => format!("({})", self.unit),
             _ => self.tensor(wires),
         }
     }
@@ -252,6 +253,7 @@ pub fn export_proof(
         };
     let names = Names {
         signature,
+        unit: "𝟙_ C",
         objects: signature
             .objects
             .iter()
@@ -273,9 +275,9 @@ pub fn export_proof(
     let theorem = identifier("diagram_", name);
 
     let mut out = String::new();
-    out.push_str("import Mathlib.Tactic.CategoryTheory.Monoidal.Basic\nimport Mathlib.CategoryTheory.Monoidal.Braided.Basic\n\n");
+    out.push_str("import Mathlib.Tactic.CategoryTheory.Monoidal.Basic\nimport Mathlib.CategoryTheory.Monoidal.Braided.Basic\nimport WeylLib.CoreDiagramBridge\n\n");
     out.push_str("set_option linter.unusedSimpArgs false\nset_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n\n");
-    out.push_str("open CategoryTheory MonoidalCategory BraidedCategory\n\nuniverse v u\n\n");
+    out.push_str("open CategoryTheory MonoidalCategory BraidedCategory\nopen WeylLib.CoreDiagramBridge (MatCat)\n\nuniverse v u\n\n");
     for (lean, weyl) in &legend {
         let _ = writeln!(out, "-- {lean} : {weyl}");
     }
@@ -400,6 +402,54 @@ pub fn export_proof(
         }
     }
     let _ = writeln!(out, "\n#print axioms {theorem}");
+
+    let hilbert_names = Names {
+        signature,
+        unit: "𝟙_ MatCat",
+        objects: names.objects.clone(),
+        generators: names.generators.clone(),
+    };
+    let hilbert_theorem = format!("{theorem}_hilbert");
+    let _ = write!(out, "\ntheorem {hilbert_theorem}");
+    if !hilbert_names.objects.is_empty() {
+        let _ = write!(out, "\n    ({} : MatCat)", hilbert_names.objects.join(" "));
+    }
+    for (g, generator) in signature.generators.iter().enumerate() {
+        let _ = write!(
+            out,
+            "\n    ({} : {} ⟶ {})",
+            hilbert_names.generators[g],
+            hilbert_names.atom(&generator.dom),
+            hilbert_names.atom(&generator.cod)
+        );
+    }
+    for (rule, hypothesis) in rules.iter().zip(&hypotheses) {
+        if let Some(h) = hypothesis {
+            let _ = write!(
+                out,
+                "\n    ({h} :\n      {}\n        = {})",
+                hilbert_names.diagram(&rule.lhs),
+                hilbert_names.diagram(&rule.rhs)
+            );
+        }
+    }
+    let _ = write!(
+        out,
+        " :\n    {}\n      = {} :=\n  {theorem} (C := WeylLib.CoreDiagramBridge.MatCat)",
+        hilbert_names.diagram(first),
+        hilbert_names.diagram(last)
+    );
+    for obj in &hilbert_names.objects {
+        let _ = write!(out, " {obj}");
+    }
+    for gen_name in &hilbert_names.generators {
+        let _ = write!(out, " {gen_name}");
+    }
+    for h in hypotheses.iter().flatten() {
+        let _ = write!(out, " {h}");
+    }
+    let _ = writeln!(out, "\n\n#print axioms {hilbert_theorem}");
+
     Ok(DiagramExport {
         theorem,
         source: out,
@@ -458,8 +508,9 @@ fn exchange(
 /// Have Lean check an exported proof. Returns the axioms the theorem depends on, all of
 /// them standard; an error is Lean's first complaint or the list of foreign axioms.
 pub fn check_proof(project: &LeanProject, export: &DiagramExport) -> Result<Vec<String>, String> {
+    let audited = [export.theorem.clone(), format!("{}_hilbert", export.theorem)];
     project
-        .certified_output(&export.source, std::slice::from_ref(&export.theorem))?
+        .certified_output(&export.source, &audited)?
         .axioms_of(&export.theorem)
         .ok_or_else(|| format!("missing axiom report for {}", export.theorem))
 }
@@ -521,7 +572,11 @@ theorem trivial : mu = mu
         assert!(four.source.contains("(g_eta : (𝟙_ C) ⟶ X_A)"));
         assert!(four.source.contains("(h_assoc :"));
         assert!(!four.source.contains("BraidedCategory C]"));
+        assert!(four.source.contains("import WeylLib.CoreDiagramBridge"));
+        assert!(four.source.contains("theorem diagram_four_hilbert"));
+        assert!(four.source.contains("WeylLib.CoreDiagramBridge.MatCat"));
         assert!(four.source.contains("#print axioms diagram_four"));
+        assert!(four.source.contains("#print axioms diagram_four_hilbert"));
         assert!(crate::lean::forbidden_word(&four.source).is_none());
         assert!(exports[3].0.source.contains("rfl"));
         // Names that are not Lean identifiers are encoded.
@@ -579,6 +634,7 @@ theorem slide_under : (A * f) ; (unbraid[A,B] * B) ; (B * unbraid[A,B]) = unbrai
         let wrong = parse_diagram(&theory.signature, "(A * mu) ; mu").unwrap();
         let names = Names {
             signature: &theory.signature,
+            unit: "𝟙_ C",
             objects: vec!["X_A".to_string()],
             generators: vec!["g_mu".to_string(), "g_eta".to_string()],
         };

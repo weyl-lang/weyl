@@ -523,7 +523,7 @@ impl Context {
 }
 /// Run the exact contractions of the tensor-network statements of a module.
 pub fn analyze(declared: &HirModule) -> TensorProgram {
-    let weyl_hir::ModelFamily::Tensor(model) = &declared.family else {
+    let Some(model) = declared.tensor() else {
         return TensorProgram::default();
     };
     if !model.active {

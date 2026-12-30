@@ -40,20 +40,94 @@ structure Data where
 def sum (p : Val) (indices : List Nat) (f : Nat → Val) : Val :=
   indices.foldl (fun a i => add a (f i)) (scalar p 0)
 
-/-- A nonzero value which is positive if it is an integer. -/
-def positive (p a : Val) : Bool :=
-  a != scalar p 0 && (a != scalar p (a.headD 0) || a.headD 0 > 0)
+def cosScale : Nat := 1000000000000000
+def piLo : Nat := 3141592653589793
+def piHi : Nat := 3141592653589794
+
+/-- Certified lower bound (scaled by `cosScale`) on the alternating Taylor partial sum
+`S₁₁(x/cosScale) ≤ cos(x/cosScale)` for `0 ≤ x/cosScale ≤ π/2`. -/
+def cosTaylorLoAux (x2Lo x2Hi : Nat) : Nat → Nat → Nat → Nat → Int → Int
+  | 0, _, _, _, acc => acc
+  | rem + 1, j, tLo, tHi, acc =>
+    let d := cosScale * (2 * j + 1) * (2 * j + 2)
+    let nextLo := (tLo * x2Lo) / d
+    let nextHi := (tHi * x2Hi + d - 1) / d
+    let nextAcc := if j % 2 == 0 then acc - (nextHi : Int) else acc + (nextLo : Int)
+    cosTaylorLoAux x2Lo x2Hi rem (j + 1) nextLo nextHi nextAcc
+
+/-- Certified upper bound (scaled by `cosScale`) on the alternating Taylor partial sum
+`S₁₀(x/cosScale) ≥ cos(x/cosScale)` for `0 ≤ x/cosScale ≤ π/2`. -/
+def cosTaylorHiAux (x2Lo x2Hi : Nat) : Nat → Nat → Nat → Nat → Int → Int
+  | 0, _, _, _, acc => acc
+  | rem + 1, j, tLo, tHi, acc =>
+    let d := cosScale * (2 * j + 1) * (2 * j + 2)
+    let nextLo := (tLo * x2Lo) / d
+    let nextHi := (tHi * x2Hi + d - 1) / d
+    let nextAcc := if j % 2 == 0 then acc - (nextLo : Int) else acc + (nextHi : Int)
+    cosTaylorHiAux x2Lo x2Hi rem (j + 1) nextLo nextHi nextAcc
+
+def cosTaylorLo (x : Nat) : Int :=
+  let x2Lo := (x * x) / cosScale
+  let x2Hi := (x * x + cosScale - 1) / cosScale
+  cosTaylorLoAux x2Lo x2Hi 11 0 cosScale cosScale (cosScale : Int)
+
+def cosTaylorHi (x : Nat) : Int :=
+  let x2Lo := (x * x) / cosScale
+  let x2Hi := (x * x + cosScale - 1) / cosScale
+  cosTaylorHiAux x2Lo x2Hi 10 0 cosScale cosScale (cosScale : Int)
+
+/-- Certified `[lo, hi]` interval (scaled by `cosScale`) containing `cos(m * π / n)`
+for `0 ≤ 2 * m ≤ n` and `n > 0`. -/
+def cosQuad (m n : Nat) : Int × Int :=
+  if m == 0 then ((cosScale : Int), (cosScale : Int))
+  else if 2 * m == n then (0, 0)
+  else
+    let xLo := (m * piLo) / n
+    let xHi := (m * piHi + n - 1) / n
+    (cosTaylorLo xHi, cosTaylorHi xLo)
+
+/-- Certified `[lo, hi]` interval (scaled by `cosScale`) containing `cos(2πk / n)` for `n > 0`. -/
+def cosInterval (n k : Nat) : Int × Int :=
+  let r := k % n
+  if 4 * r ≤ n then
+    cosQuad (2 * r) n
+  else if 4 * r ≤ 2 * n then
+    let (lo, hi) := cosQuad (n - 2 * r) n
+    (-hi, -lo)
+  else if 4 * r ≤ 3 * n then
+    let (lo, hi) := cosQuad (2 * r - n) n
+    (-hi, -lo)
+  else
+    cosQuad (2 * n - 2 * r) n
+
+/-- Certified lower bound (scaled by `cosScale`) on `Re(∑ k, a_k ζ_n^k) = ∑ k, a_k cos(2πk / n)`. -/
+def realLowerAux (n k : Nat) (acc : Int) : Val → Int
+  | [] => acc
+  | c :: rest =>
+    if c == 0 then realLowerAux n (k + 1) acc rest
+    else
+      let (lo, hi) := cosInterval n k
+      let term := if c > 0 then c * lo else c * hi
+      realLowerAux n (k + 1) (acc + term) rest
+
+/-- A strictly positive real cyclotomic element: non-empty basis (`p.length > 0`),
+real (`star p n a == a`), and strictly positive either as an integer or via certified
+interval arithmetic on `∑ k, a_k cos(2πk / n)`. -/
+def positive (p : Val) (n : Nat) (a : Val) : Bool :=
+  decide (p.length > 0) &&
+    if a == scalar p (a.headD 0) then decide (a.headD 0 > 0)
+    else decide (n > 0) && star p n a == a && decide (realLowerAux n 0 0 a > 0)
 
 def Data.valid (a : Data) : Bool :=
   let m := a.d.size
   let p := a.p
   let ids := List.range m
-  m > 0 && p.length > 0 && a.n > 0 && a.order.length == p.length && positive p a.order &&
+  m > 0 && p.length > 0 && a.n > 0 && a.order.length == p.length && positive p a.n a.order &&
   a.s.size == m && a.t.size == m && a.dual.size == m && a.fusion.size == m &&
   a.t[0]! == scalar p 1 && a.dual[0]! == 0 && a.d[0]! == scalar p 1 &&
   sum p ids (fun i => mul p a.d[i]! a.d[i]!) == mul p a.order a.order &&
   ids.all fun i =>
-    a.d[i]!.length == p.length && positive p a.d[i]! && a.dual[i]! < m && a.s[i]!.size == m && a.t[i]!.length == p.length &&
+    a.d[i]!.length == p.length && positive p a.n a.d[i]! && a.dual[i]! < m && a.s[i]!.size == m && a.t[i]!.length == p.length &&
     a.fusion[i]!.size == m && ids.all fun j =>
       let ns := (a.fusion[i]!)[j]!
       (ns.map Prod.fst).eraseDups.length == ns.length &&
@@ -129,7 +203,7 @@ def Boundary.ring (b : Boundary) (a : Data) : Bool :=
   r > 0 && b.fusion.size == r && b.d[0]! == scalar p 1 &&
   sum p xs (fun x => mul p b.d[x]! b.d[x]!) == a.order &&
   xs.all fun x =>
-    b.d[x]!.length == p.length && positive p b.d[x]! && b.fusion[x]!.size == r &&
+    b.d[x]!.length == p.length && positive p a.n b.d[x]! && b.fusion[x]!.size == r &&
     xs.all fun y =>
       (b.fusion[x]!)[y]!.size == r &&
       N 0 x y == (if x == y then 1 else 0) && N x 0 y == (if x == y then 1 else 0) &&

@@ -27,7 +27,7 @@ pub struct DlogPadeParams {
 fn ising_chain_gap(cx: &PassCx, input: &NamedSeries, var: &str) -> bool {
     use weyl_canonical::PauliAxis::{X, Z};
     use weyl_hir::ParamPoly;
-    let lattice = &cx.hir.lattice;
+    let lattice = &cx.hir().lattice;
     // A nested expansion uses a truncated effective input. The microscopic
     // Ising theorem alone cannot certify its gap.
     if cx.derived_expansions.contains(input.source.as_str())
@@ -201,11 +201,7 @@ impl Pass for DlogPadePass {
                         .take(4)
                         .map(|r| format!("[{}/{}] rejected: {}", r.l, r.m, r.reason)),
                 );
-                if let Some(label) = point {
-                    node.params["points"][label] = serde_json::json!(family_summary(&est));
-                } else if let Some(obj) = node.params.as_object_mut() {
-                    obj.extend(family_summary(&est));
-                }
+
             }
             node.out_err = combined;
             if !failures.is_empty() {
@@ -419,18 +415,7 @@ impl Pass for DlogPadePass {
             .take(4)
             .map(|r| format!("[{}/{}] rejected at {point}: {}", r.l, r.m, r.reason))
             .collect();
-        if let Some(obj) = node.params.as_object_mut() {
-            obj.extend(family_summary(&est));
-            obj.insert("slice_source".to_string(), serde_json::json!(input.name));
-            obj.insert(
-                "slice_err".to_string(),
-                serde_json::json!(slice.err.to_string()),
-            );
-            obj.insert(
-                "stage_a_orders".to_string(),
-                serde_json::json!(stage_a_orders),
-            );
-        }
+
         slice.outcome = Ok(est);
         cx.artifacts.push_critical(slice);
         node.out_err = estimate_err;
@@ -468,7 +453,7 @@ fn push_estimate(
             ),
         };
         let mut target_err = err.clone();
-        for source in cx.hir.idealizations_of(target) {
+        for source in cx.hir().idealizations_of(target) {
             if !target_err.epi.sources.contains(&source) {
                 target_err.epi.sources.push(source);
             }
@@ -488,27 +473,4 @@ fn push_estimate(
     }
 }
 
-/// The family diagnostics of an estimate, for the node parameters.
-fn family_summary(est: &DlogPade) -> serde_json::Map<String, serde_json::Value> {
-    let serde_json::Value::Object(map) = serde_json::json!({
-        "known_order": est.known_order,
-        "x_c": est.x_c,
-        "z_nu": est.z_nu,
-        "x_c_spread": est.x_c_spread,
-        "z_nu_spread": est.z_nu_spread,
-        "family": est
-            .family
-            .iter()
-            .map(|a| serde_json::json!({
-                "requested": a.requested.len(),
-                "degrees": [a.numerator.len().saturating_sub(1), a.denominator.len() - 1],
-                "pole": a.pole,
-                "residue": a.residue,
-            }))
-            .collect::<Vec<_>>(),
-        "rejected": est.rejected.len(),
-    }) else {
-        unreachable!()
-    };
-    map
-}
+

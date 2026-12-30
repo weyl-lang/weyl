@@ -15,17 +15,12 @@ pub struct RunArgs {
     pub wall_minutes: Option<u64>,
 }
 
-use weylc::driver::combined_verification;
-
 pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     let mut session = CompileSession::from_file(&args.file)?;
     if let Some(path) = args.rule_priority {
         session.rule_priority = serde_json::from_slice(&std::fs::read(path)?)?;
     }
     let checked = session.check();
-    let mut exact = None;
-    let mut exact_ok = true;
-    let mut exact_verification = "not_requested";
     let diagnostics = |ds: &[weyl_syntax::Diagnostic]| {
         ds.iter()
             .map(|d| d.to_json(&session.sources))
@@ -34,10 +29,27 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     if !args.json && !checked.has_errors() && !checked.diagnostics.is_empty() {
         eprint!("{}", session.render_diagnostics(&checked.diagnostics));
     }
-    if !checked.has_errors() && !checked.exact.is_empty() {
-        let report = weylc::exact::execute(&checked.exact, true);
-        exact_ok = report.ok();
-        exact_verification = checked.exact_verification(&report);
+    let plan = expansion_plan(args.order);
+    let mut budget = weyl_mcp::SessionBudget::default();
+    if let Some(m) = args.wall_minutes {
+        budget.wall_minutes = m;
+    }
+    let verified = session.run_verified(
+        checked,
+        weylc::driver::VerifiedRunOptions {
+            run_id: "r-000001",
+            overrides: &plan,
+            budget,
+            sir: None,
+            targets: &[],
+            previous: None,
+            verify_lean: true,
+        },
+    );
+    let exact_ok = verified.exact.as_ref().is_none_or(|r| r.ok());
+    let exact_verification = verified.exact_verification.as_str();
+    let mut exact = None;
+    if let Some(report) = &verified.exact {
         let output = report.output();
         if args.json {
             exact = Some(serde_json::json!({
@@ -59,53 +71,54 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
                 eprint!("{}", session.render_diagnostics(&report.diagnostics));
             }
         }
-        if checked.exact.pure {
+        if verified.exact_pure {
+            use weyl_types::verdict::VerificationStatus;
+            let (status, ok, exit) = match verified.verification {
+                VerificationStatus::Fail => ("failed", false, ExitCode::FAILURE),
+                VerificationStatus::Inconclusive => ("inconclusive", false, ExitCode::from(2)),
+                VerificationStatus::Pass | VerificationStatus::NotRequested => {
+                    ("completed", true, ExitCode::SUCCESS)
+                }
+            };
             if args.json {
                 println!(
                     "{}",
                     serde_json::json!({
-                        "ok": exact_ok,
-                        "status": if exact_ok { "completed" } else { "failed" },
-                        "verification": exact_verification,
+                        "ok": ok,
+                        "status": status,
+                        "verification": verified.verification.as_str(),
+                        "verifications": verified.verifications,
                         "pending": [],
                         "exact": exact,
                         "pipeline": null,
-                        "diagnostics": diagnostics(&checked.diagnostics),
+                        "diagnostics": diagnostics(&verified.frontend_diagnostics),
                     })
                 );
             }
-            return Ok(if exact_ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
+            return Ok(exit);
         }
     }
-    let plan = expansion_plan(args.order);
-    let mut budget = weyl_mcp::SessionBudget::default();
-    if let Some(m) = args.wall_minutes {
-        budget.wall_minutes = m;
-    }
-    let frontend_diagnostics = checked.diagnostics.clone();
-    let frontend_ok = !checked.has_errors();
-    let run = session.run_checked_with(checked, &plan, budget);
-    match run.and_then(PipelineReport::checked_by_lean) {
+    match verified.pipeline {
         Ok(report) => {
-            let status = if exact_ok { report.status() } else { "failed" };
+            let status = if verified.verification == weyl_types::verdict::VerificationStatus::Fail {
+                "failed"
+            } else {
+                report.status()
+            };
             let ok = status == "completed";
             if args.json {
-                let verification = combined_verification(exact_verification, report.verification());
                 let pipeline = serde_json::to_value(&report)?;
                 println!(
                     "{}",
                     serde_json::json!({
                         "ok": ok,
                         "status": status,
-                        "verification": verification,
+                        "verification": verified.verification.as_str(),
+                        "verifications": verified.verifications,
                         "pending": report.pending().collect::<Vec<_>>(),
                         "exact": exact,
                         "pipeline": pipeline,
-                        "diagnostics": diagnostics(&frontend_diagnostics),
+                        "diagnostics": diagnostics(&verified.frontend_diagnostics),
                     })
                 );
             } else {
@@ -125,21 +138,26 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Err(diags) => {
+        Err((diags, partial)) => {
             if args.json {
                 let mut all = diagnostics(&diags);
-                if frontend_ok {
-                    all.extend(diagnostics(&frontend_diagnostics));
+                if verified.frontend_ok {
+                    all.extend(diagnostics(&verified.frontend_diagnostics));
                 }
+                let pipeline = match partial {
+                    Some(report) => serde_json::to_value(&*report)?,
+                    None => serde_json::Value::Null,
+                };
                 println!(
                     "{}",
                     serde_json::json!({
                         "ok": false,
                         "status": "failed",
-                        "verification": "failed",
+                        "verification": verified.verification.as_str(),
+                        "verifications": verified.verifications,
                         "pending": [],
                         "exact": exact,
-                        "pipeline": null,
+                        "pipeline": pipeline,
                         "diagnostics": all,
                     })
                 );
@@ -166,12 +184,8 @@ fn print_report(
     );
     // Unresolved branches are absent from the rational series table, so
     // their diagnostics must also be visible in the plain-text report.
-    for (_, node) in report.graph.nodes.iter() {
-        if let Some(messages) = node.params["band_diagnostics"].as_array() {
-            for message in messages.iter().filter_map(serde_json::Value::as_str) {
-                println!("dispersion: {message}");
-            }
-        }
+    for message in &report.band_diagnostics {
+        println!("dispersion: {message}");
     }
     for s in &report.series {
         if let Some(text) = s.kernel.format_series() {
@@ -516,7 +530,7 @@ fn print_report(
 
 #[cfg(test)]
 mod tests {
-    use super::combined_verification;
+    use weylc::driver::combined_verification;
 
     #[test]
     fn proof_status_requires_all_requested_layers() {

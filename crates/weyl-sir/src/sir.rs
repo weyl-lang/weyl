@@ -22,6 +22,8 @@ pub struct Geometry {
     pub lattice_name: SmolStr,
     pub description: String,
     pub boundaries: Vec<BoundarySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lattice: Option<crate::Lattice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1130,11 +1132,46 @@ pub struct CylinderModel {
     pub kappa: SmolStr,
 }
 
+/// Kind of exact-layer algebraic model carried in [`SirSystem::Exact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExactSystemKind {
+    Gauge,
+    Tensor,
+    StringNet,
+    Cohomology,
+}
+
+/// Unified algebra-parametric subsystem descriptor carried in [`SirModel::systems`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "system", rename_all = "snake_case")]
+pub enum SirSystem {
+    PauliLattice,
+    MixedCluster {
+        #[serde(default)]
+        index: usize,
+        name: SmolStr,
+        method: SwExpansionKind,
+        order: u32,
+    },
+    QuantumDoubleCylinder(CylinderModel),
+    Exact {
+        kind: ExactSystemKind,
+        summary: String,
+    },
+    CoreTheory {
+        name: SmolStr,
+        generators: usize,
+        rules: usize,
+        derives: usize,
+    },
+}
+
 /// Complete SIR symbolic model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SirModel {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cylinder: Option<CylinderModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub systems: Vec<SirSystem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duality: Option<Duality>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1146,6 +1183,38 @@ pub struct SirModel {
     /// Fermion cluster models of the program's `expand … ≔ SW of …` statements.
     #[serde(default)]
     pub fermi: Vec<SwModel>,
+}
+
+impl SirModel {
+    /// The lattice geometry attached to this model, if declared.
+    pub fn lattice(&self) -> Option<&crate::Lattice> {
+        self.geometry.lattice.as_ref()
+    }
+
+    /// Lookup the [`SwModel`] referenced by a [`SirSystem::MixedCluster`] descriptor.
+    pub fn mixed_cluster(&self, index: usize) -> Option<&SwModel> {
+        self.fermi.get(index)
+    }
+
+    /// The quantum-double cylinder subsystem, if present in [`Self::systems`].
+    pub fn cylinder(&self) -> Option<&CylinderModel> {
+        self.systems.iter().find_map(|s| match s {
+            SirSystem::QuantumDoubleCylinder(c) => Some(c),
+            _ => None,
+        })
+    }
+
+    pub fn has_cylinder(&self) -> bool {
+        self.cylinder().is_some()
+    }
+
+    /// Every exact-layer algebraic subsystem recorded in [`Self::systems`].
+    pub fn exact_systems(&self) -> impl Iterator<Item = (ExactSystemKind, &str)> {
+        self.systems.iter().filter_map(|s| match s {
+            SirSystem::Exact { kind, summary } => Some((*kind, summary.as_str())),
+            _ => None,
+        })
+    }
 }
 
 /// The per-cell effective Hamiltonian and the cluster expansions it was assembled from.
@@ -1236,6 +1305,53 @@ pub fn dump_sir(model: &SirModel, graph: &DeriveGraph) -> String {
             topo.group_name,
             lags.join(", ")
         );
+    }
+    if !model.systems.is_empty() {
+        let _ = writeln!(out, "  systems ({}):", model.systems.len());
+        for s in &model.systems {
+            match s {
+                SirSystem::PauliLattice => {
+                    let _ = writeln!(
+                        out,
+                        "    pauli_lattice ({} term template(s))",
+                        model.terms.len()
+                    );
+                }
+                SirSystem::MixedCluster {
+                    index,
+                    name,
+                    method,
+                    order,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    mixed_cluster[{index}] `{name}` ({}, order {order})",
+                        method.method()
+                    );
+                }
+                SirSystem::QuantumDoubleCylinder(c) => {
+                    let _ = writeln!(
+                        out,
+                        "    quantum_double_cylinder D({}) subgroup={:?} J={}",
+                        c.group.name, c.subgroup, c.bulk_gap
+                    );
+                }
+                SirSystem::Exact { kind, summary } => {
+                    let _ = writeln!(out, "    exact [{kind:?}]: {summary}");
+                }
+                SirSystem::CoreTheory {
+                    name,
+                    generators,
+                    rules,
+                    derives,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "    core_theory `{name}` ({generators} gen(s), {rules} rule(s), {derives} derive(s))"
+                    );
+                }
+            }
+        }
     }
     for f in &model.fermi {
         match f {
@@ -1387,4 +1503,28 @@ pub fn poly_scale(a: &ParamPoly, k: i64) -> ParamPoly {
             .iter()
             .map(|(m, c)| (m.clone(), c.clone() * Rational::from_i64(k))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_system_kind_serializes_as_plain_string() {
+        let sys = SirSystem::Exact {
+            kind: ExactSystemKind::Gauge,
+            summary: "s".into(),
+        };
+        let v = serde_json::to_value(&sys).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "system": "exact",
+                "kind": "gauge",
+                "summary": "s"
+            })
+        );
+        let roundtrip: SirSystem = serde_json::from_value(v).unwrap();
+        assert_eq!(roundtrip, sys);
+    }
 }

@@ -814,8 +814,21 @@ pub fn solve_on(
     Ok(outcomes)
 }
 
-pub(super) fn run(program: &ExactProgram, report: &mut ExactResults) {
+const SOLVE_BUDGET_MSG: &str = "session budget deadline exceeded before exact solving";
+
+pub(super) fn run(
+    program: &ExactProgram,
+    deadline: Option<std::time::Instant>,
+    report: &mut ExactResults,
+) {
     for (index, stmt) in program.solves.iter().enumerate() {
+        if super::deadline_exceeded(deadline) {
+            report.budget_exceeded.push((
+                format!("solve {}", stmt.unknown),
+                SOLVE_BUDGET_MSG.into(),
+            ));
+            return;
+        }
         if stmt.instances.is_empty() {
             report.diagnostics.push(
                 Diagnostic::error(
@@ -835,6 +848,16 @@ pub(super) fn run(program: &ExactProgram, report: &mut ExactResults) {
         }
         let mut outcomes = Vec::new();
         for instance in &stmt.instances {
+            if super::deadline_exceeded(deadline) {
+                if !outcomes.is_empty() {
+                    report.solved.push((index, outcomes));
+                }
+                report.budget_exceeded.push((
+                    format!("solve {}", stmt.unknown),
+                    SOLVE_BUDGET_MSG.into(),
+                ));
+                return;
+            }
             match solve_on(
                 stmt,
                 &program.subgroups,

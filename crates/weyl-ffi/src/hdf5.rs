@@ -220,6 +220,25 @@ impl Kernels {
                     )?;
                     file.dataset(&format!("{group}/coefficients"), &[values.len()], &values)?;
                 }
+                TirKernel::SparseMatrix {
+                    label,
+                    basis_kind,
+                    dim,
+                    entries,
+                    precision,
+                } => {
+                    file.attribute(&group, "label", label)?;
+                    file.attribute(&group, "basis_kind", &format!("{basis_kind:?}"))?;
+                    file.attribute(&group, "dim", &dim.to_string())?;
+                    file.attribute(&group, "entries_kind", entries.kind_label())?;
+                    file.attribute(&group, "precision", &format!("{precision:?}"))?;
+                    let rows: Vec<u64> = entries.iter_f64().map(|(r, _, _)| r as u64).collect();
+                    let cols: Vec<u64> = entries.iter_f64().map(|(_, c, _)| c as u64).collect();
+                    let values: Vec<f64> = entries.iter_f64().map(|(_, _, v)| v).collect();
+                    file.dataset(&format!("{group}/rows"), &[rows.len()], &rows)?;
+                    file.dataset(&format!("{group}/cols"), &[cols.len()], &cols)?;
+                    file.dataset(&format!("{group}/values"), &[values.len()], &values)?;
+                }
                 TirKernel::AffineMap(map) => {
                     file.attribute(&group, "error", &map.err.to_string())?;
                     file.attribute(&group, "inputs", &map.inputs.join(","))?;

@@ -38,28 +38,23 @@ pub(super) enum Prediction {
 }
 
 pub(super) fn terms_of(kernel: &TirKernel) -> Option<(Vec<String>, Terms)> {
-    match kernel {
-        TirKernel::SeriesTable { var, coeffs, .. } => Some((
-            vec![var.clone()],
-            coeffs
-                .iter()
-                .enumerate()
-                .map(|(n, c)| (vec![n as u32], c.to_f64()))
-                .collect(),
-        )),
-        TirKernel::MultiSeriesTable { vars, terms, .. } => Some((
-            vars.clone(),
-            terms.iter().map(|(e, c)| (e.clone(), c.to_f64())).collect(),
-        )),
-        _ => None,
+    let view = kernel.series_view()?;
+    if view.is_operator() {
+        return None;
     }
+    Some((
+        view.vars().into_iter().map(str::to_owned).collect(),
+        view.terms_iter()
+            .map(|(exponents, coeff)| (exponents, coeff.to_f64()))
+            .collect(),
+    ))
 }
 
 pub(super) fn kernel_err(kernel: &TirKernel) -> Err {
-    match kernel {
-        TirKernel::SeriesTable { err, .. } | TirKernel::MultiSeriesTable { err, .. } => err.clone(),
-        _ => Err::exact(),
-    }
+    kernel
+        .series_view()
+        .filter(|view| !view.is_operator())
+        .map_or_else(Err::exact, |view| view.err().clone())
 }
 
 pub(super) fn degree(exponents: &[u32]) -> u32 {
@@ -528,7 +523,11 @@ pub(super) fn read(cx: &PassCx, file: &str) -> Result<(String, String), Undecide
 
 /// The correlation matrix in `file`: one row of the matrix per line, as many rows and
 /// columns as the data set has rows, symmetric, with unit diagonal and positive definite.
-pub(super) fn correlated(cx: &PassCx, file: &str, rows: usize) -> Result<Correlated, Undecided> {
+pub(super) fn load_correlated(
+    cx: &PassCx,
+    file: &str,
+    rows: usize,
+) -> Result<Correlated, Undecided> {
     let (text, sha256) = read(cx, file)?;
     let wrong = |why: String| unsupported(format!("`{file}`: {why}"));
     let mut matrix: Vec<Vec<f64>> = Vec::new();
@@ -619,7 +618,7 @@ pub(crate) fn unit_dim(unit: &str) -> Option<ColumnDim> {
 /// Infer the expected physical dimension of a target observable from its series kind.
 pub(crate) fn target_dim(cx: &PassCx, target: &str) -> Option<ColumnDim> {
     let (base, _) = band_target(cx, target);
-    if let Some(&dim) = weyl_hir::query::observable_dimensions(&cx.hir).get(base) {
+    if let Some(&dim) = weyl_hir::query::observable_dimensions(cx.hir()).get(base) {
         return Some(dim);
     }
     for s in cx.series.iter().filter(|s| s.slice.is_none()) {
@@ -661,7 +660,11 @@ pub(crate) fn column_scale(name: &str, unit: &str, units: &[String]) -> Result<f
     Ok(source / target)
 }
 
-pub(super) fn check_column_dim(cx: &PassCx, target: &str, p: &Params) -> Result<(), Undecided> {
+pub(super) fn check_column_dim(
+    cx: &PassCx,
+    target: &str,
+    p: &CompareParams,
+) -> Result<(), Undecided> {
     let Some(col) = p.columns.iter().find(|c| c.name == p.column) else {
         return Ok(());
     };
@@ -691,7 +694,7 @@ pub(super) fn check_column_dim(cx: &PassCx, target: &str, p: &Params) -> Result<
     Ok(())
 }
 
-pub(super) fn load(cx: &PassCx, p: &Params) -> Result<Table, Undecided> {
+pub(super) fn load(cx: &PassCx, p: &CompareParams) -> Result<Table, Undecided> {
     let (text, sha256) = read(cx, &p.file)?;
     let names: Vec<String> = p
         .columns
@@ -706,7 +709,7 @@ pub(super) fn load(cx: &PassCx, p: &Params) -> Result<Table, Undecided> {
         };
         if column.name != p.column {
             use weyl_hir::hir::{GivenIdentity, Item};
-            for (_, item) in cx.hir.items.iter() {
+            for (_, item) in cx.hir().items.iter() {
                 let Item::Given(decl) = item else { continue };
                 if !decl.names.iter().any(|n| n.as_str() == column.name) {
                     continue;
@@ -743,7 +746,7 @@ pub(super) fn load(cx: &PassCx, p: &Params) -> Result<Table, Undecided> {
         .iter()
         .find(|c| c.name == p.column)
         .and_then(|c| c.correlations.as_deref())
-        .map(|file| correlated(cx, file, rows.len()))
+        .map(|file| load_correlated(cx, file, rows.len()))
         .transpose()?;
     Ok(Table {
         names,
@@ -784,7 +787,7 @@ pub(super) struct Bound<'a> {
 pub(super) fn bind<'a>(
     prediction: &Prediction,
     table: &'a Table,
-    p: &Params,
+    p: &CompareParams,
     free: &[String],
     inputs: &[EstimatedInput],
 ) -> Result<Bound<'a>, Undecided> {
@@ -1032,7 +1035,7 @@ impl Bound<'_> {
     /// radii in the original column units, retaining the model-unit statistics.
     pub(super) fn measured_rows(
         &self,
-        p: &Params,
+        p: &CompareParams,
         prediction: &Prediction,
         x: &[f64],
         radius: Option<f64>,
@@ -1169,8 +1172,8 @@ impl Bound<'_> {
             worst_row: 0,
             worst_pull: 0.0,
         };
-        let mut common_data = Common::new(self.given.len());
-        let mut common_total = Common::new(self.given.len());
+        let mut common_data = WoodburyAccumulator::new(self.given.len());
+        let mut common_total = WoodburyAccumulator::new(self.given.len());
         let mut scaled: Vec<(f64, f64, Vec<f64>)> = Vec::new();
         for (index, row) in self.rows.iter().enumerate() {
             let sigma = row[self.uncertainty];
@@ -1248,7 +1251,7 @@ impl Bound<'_> {
                 ));
             }
         }
-        let closed = |common: Common| {
+        let closed = |common: WoodburyAccumulator| {
             common.close().ok_or_else(|| {
                 (
                     InconclusiveCause::Arithmetic,
@@ -1411,7 +1414,7 @@ impl Bound<'_> {
         }
         let mut pulls = self.whiten(residuals);
         let columns: Vec<_> = columns.into_iter().map(|v| self.whiten(v)).collect();
-        let mut shared = Common::new(n);
+        let mut shared = WoodburyAccumulator::new(n);
         for (i, &r) in pulls.iter().enumerate() {
             let shifts: Vec<_> = columns.iter().map(|v| v[i]).collect();
             shared.add(&shifts, r, 1.);

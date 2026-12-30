@@ -1405,7 +1405,7 @@ impl Elaborator {
             .values()
             .any(|(_, outcome)| match outcome {
                 ExpandOutcome::Ready(_) => false,
-                ExpandOutcome::Deferred(d) | ExpandOutcome::Failed(d) => d.message == message,
+                ExpandOutcome::Failed(d) => d.message == message,
             })
     }
 
@@ -1417,7 +1417,7 @@ impl Elaborator {
             .or_insert_with(|| (model.clone(), (self.host.expand)(model)));
         match outcome {
             ExpandOutcome::Ready(expansion) => Ok(expansion.effective()),
-            ExpandOutcome::Failed(d) | ExpandOutcome::Deferred(d) => Err(d.message.clone()),
+            ExpandOutcome::Failed(d) => Err(d.message.clone()),
         }
     }
 

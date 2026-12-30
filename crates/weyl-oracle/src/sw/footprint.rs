@@ -157,7 +157,25 @@ pub fn check_sw_footprint(
     model: &FermiSwModel,
     effective: &EffectiveHamiltonian,
 ) -> (Verdict, FootprintReport) {
+    check_sw_footprint_with_budget(model, effective, None)
+}
+
+/// Check every monomial of `effective` against the footprints of its order, aborting
+/// with [`crate::InconclusiveCause::ResourceLimit`] if `deadline` is reached.
+pub fn check_sw_footprint_with_budget(
+    model: &FermiSwModel,
+    effective: &EffectiveHamiltonian,
+    deadline: Option<std::time::Instant>,
+) -> (Verdict, FootprintReport) {
     let mut report = FootprintReport::default();
+    let budget_exceeded = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    let budget_verdict = || Verdict::Inconclusive {
+        cause: crate::InconclusiveCause::ResourceLimit,
+        reason: "session budget deadline exceeded".into(),
+    };
+    if budget_exceeded() {
+        return (budget_verdict(), report);
+    }
     let name = effective.name.as_str();
     let inconclusive = |reason: String| Verdict::Inconclusive {
         cause: crate::InconclusiveCause::Unsupported,
@@ -249,19 +267,25 @@ pub fn check_sw_footprint(
     }
     for (d, exponents) in by_degree.into_iter().enumerate().skip(1) {
         for e in exponents {
+            if budget_exceeded() {
+                return (budget_verdict(), report);
+            }
             let masks = if d == 1 {
                 maximal(base.remove(&e).unwrap_or_default())
             } else {
                 let parts = proper_parts(&e);
-                let generate = |accept: &mut dyn FnMut(Mask) -> bool| {
+                let generate = |accept: &mut dyn FnMut(Mask) -> bool| -> Option<bool> {
                     if let Some(seeds) = base.get(&e) {
                         for &mask in seeds {
                             if !accept(mask) {
-                                return false;
+                                return Some(false);
                             }
                         }
                     }
                     for part in &parts {
+                        if budget_exceeded() {
+                            return None;
+                        }
                         let rest: Vec<u8> = e.iter().zip(part).map(|(a, b)| a - b).collect();
                         if part > &rest {
                             continue;
@@ -271,20 +295,23 @@ pub fn check_sw_footprint(
                             continue;
                         };
                         for (i, &x) in a.iter().enumerate() {
+                            if i & 63 == 0 && budget_exceeded() {
+                                return None;
+                            }
                             let start = if part == &rest { i } else { 0 };
                             for &y in &b[start..] {
                                 if x & y != 0 && !accept(dress(x | y)) {
-                                    return false;
+                                    return Some(false);
                                 }
                             }
                         }
                     }
-                    true
+                    Some(true)
                 };
                 let mut acc = Vec::new();
                 let mut sizes = [false; 129];
                 let mut replay = false;
-                generate(&mut |mask| {
+                if generate(&mut |mask| {
                     sizes[mask.count_ones() as usize] = true;
                     if !replay {
                         acc.push(mask);
@@ -294,7 +321,11 @@ pub fn check_sw_footprint(
                         }
                     }
                     true
-                });
+                })
+                .is_none()
+                {
+                    return (budget_verdict(), report);
+                }
                 if !replay {
                     maximal(acc)
                 } else {
@@ -302,13 +333,15 @@ pub fn check_sw_footprint(
                     // descending cardinality so every retained mask is final.
                     acc.clear();
                     for bits in (1..=128).rev().filter(|&k| sizes[k as usize]) {
-                        if !generate(&mut |m| {
+                        match generate(&mut |m| {
                             if m.count_ones() == bits && !acc.iter().any(|s| s & m == m) {
                                 acc.push(m);
                             }
                             acc.len() <= MAX_FOOTPRINTS
                         }) {
-                            break;
+                            None => return (budget_verdict(), report),
+                            Some(false) => break,
+                            Some(true) => {}
                         }
                     }
                     acc
@@ -335,6 +368,9 @@ pub fn check_sw_footprint(
     }
     let h0_supports: Vec<Mask> = h0.iter().map(|(m, _)| dress(*m)).collect();
     for (exponent, terms) in &effective.terms {
+        if budget_exceeded() {
+            return (budget_verdict(), report);
+        }
         let degree: usize = exponent.iter().map(|&k| usize::from(k)).sum();
         if degree > order {
             continue;
@@ -348,7 +384,10 @@ pub fn check_sw_footprint(
         } else {
             footprints.get(&e).map_or(&[], Vec::as_slice)
         };
-        for t in terms {
+        for (term_idx, t) in terms.iter().enumerate() {
+            if term_idx & 255 == 0 && budget_exceeded() {
+                return (budget_verdict(), report);
+            }
             report.monomials += 1;
             let Some(s) = support(t, model) else {
                 return (inconclusive("a mode index beyond 64".into()), report);

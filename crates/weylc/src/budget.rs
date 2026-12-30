@@ -653,20 +653,21 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
             };
             entries.push(diag_entry.clone());
             entries.push(res_entry.clone());
-            if let Some(b) = &e.certified_bound {
+            if let Some(b) = &e.remainder_estimate {
+                // `weyl-oracle/src/sw/bound.rs` computes an exact-rational majorant in
+                // Rust without invoking Lean to verify `WeylLib.SchriefferWolff.low_spectrum`,
+                // so report it honestly as an unverified numerical remainder estimate.
                 let source = format!(
-                    "certified SW remainder bound through order {} at {at_point} (Δ = {}, ‖V‖₁ ≤ {}, C = {}; WeylLib.SchriefferWolff.low_spectrum)",
+                    "Rust exact-rational SW remainder estimate through order {} at {at_point} (Δ = {}, ‖V‖₁ ≤ {}, C = {}; not Lean-verified)",
                     e.order, b.gap, b.perturbation_norm, b.resolvent
                 );
                 let bound_entry = BudgetEntry {
                     source: BudgetSource::Truncation,
-                    detail: source.clone(),
-                    standing: BudgetStanding::Bound(b.bound),
+                    detail: source,
+                    standing: BudgetStanding::Diagnostic(b.bound),
                 };
                 let mut scoped = vec![bound_entry, diag_entry, res_entry];
                 idealizations.enter(eff.name(), &mut scoped);
-                // A bound for this diagonalization cannot certify an earlier
-                // truncation folded into its reference Hamiltonian.
                 if let Some(err) = runtime {
                     for entry in err.epi.sources.iter().map(EpiSource::budget_entry) {
                         if !scoped.contains(&entry) {
@@ -674,18 +675,13 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
                         }
                     }
                 }
-                let unbounded_model = !idealizations.on(eff.name()).is_empty()
-                    || runtime.is_some_and(|err| !err.epi.is_exact());
                 scoped_spectral.push(ErrorBudget {
                     targets: vec![format!(
                         "{} spectrum ({} levels) at {at_point}",
                         e.target, e.levels
                     )],
                     entries: scoped,
-                    certified: (!unbounded_model).then_some(CertifiedBound {
-                        bound: b.bound,
-                        source,
-                    }),
+                    certified: None,
                 });
             }
         }

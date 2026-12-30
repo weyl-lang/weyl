@@ -170,7 +170,7 @@ impl ModelComparison {
     }
 }
 
-pub(super) fn weigh(cx: &PassCx, p: &Params) -> Result<(ModelComparison, Err), Undecided> {
+pub(super) fn weigh(cx: &PassCx, p: &CompareParams) -> Result<(ModelComparison, Err), Undecided> {
     let rival = p
         .rival
         .as_deref()

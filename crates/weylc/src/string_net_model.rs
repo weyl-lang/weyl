@@ -69,7 +69,7 @@ pub(crate) fn category(
 
 /// Run the torus calculation of the string-net model of a module.
 pub fn analyze(declared: &HirModule) -> StringNetProgram {
-    let weyl_hir::ModelFamily::StringNet(model) = &declared.family else {
+    let Some(model) = declared.string_net() else {
         return StringNetProgram::default();
     };
     if !model.active {
