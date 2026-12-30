@@ -603,7 +603,7 @@ pub(super) fn angular_scale(unit: &str) -> Option<f64> {
 }
 
 use weyl_types::energy_scale_ev;
-pub(super) fn unit_dim(unit: &str) -> Option<ColumnDim> {
+pub(crate) fn unit_dim(unit: &str) -> Option<ColumnDim> {
     if angular_scale(unit).is_some() {
         return Some(ColumnDim::Angle);
     }
@@ -617,7 +617,7 @@ pub(super) fn unit_dim(unit: &str) -> Option<ColumnDim> {
 }
 
 /// Infer the expected physical dimension of a target observable from its series kind.
-pub(super) fn target_dim(cx: &PassCx, target: &str) -> Option<ColumnDim> {
+pub(crate) fn target_dim(cx: &PassCx, target: &str) -> Option<ColumnDim> {
     let (base, _) = band_target(cx, target);
     if let Some(&dim) = weyl_hir::query::observable_dimensions(&cx.hir).get(base) {
         return Some(dim);
@@ -643,7 +643,7 @@ pub(super) fn target_dim(cx: &PassCx, target: &str) -> Option<ColumnDim> {
     None
 }
 
-pub(super) fn column_scale(name: &str, unit: &str, units: &[String]) -> Result<f64, Undecided> {
+pub(crate) fn column_scale(name: &str, unit: &str, units: &[String]) -> Result<f64, Undecided> {
     if let Some(factor) = angular_scale(unit) {
         return Ok(factor);
     }
@@ -704,6 +704,29 @@ pub(super) fn load(cx: &PassCx, p: &Params) -> Result<Table, Undecided> {
         let Some(unit) = column.unit.as_deref() else {
             continue;
         };
+        if column.name != p.column {
+            use weyl_hir::hir::{GivenIdentity, Item};
+            for (_, item) in cx.hir.items.iter() {
+                let Item::Given(decl) = item else { continue };
+                if !decl.names.iter().any(|n| n.as_str() == column.name) {
+                    continue;
+                }
+                let compatible = match &decl.identity {
+                    GivenIdentity::SmallParameter(_) | GivenIdentity::RealNumber => false,
+                    GivenIdentity::Physical { strict, .. } => {
+                        strict.dim == weyl_types::DimVec::from_arr([1, 0, 0, 0])
+                            && unit_dim(unit) == Some(ColumnDim::Energy)
+                    }
+                    _ => continue,
+                };
+                if !compatible {
+                    return Err(unsupported(format!(
+                        "E0510: parameter column `{}` has incompatible unit `{unit}`",
+                        column.name
+                    )));
+                }
+            }
+        }
         let scale = column_scale(&column.name, unit, &p.units)?;
         for name in std::iter::once(&column.name).chain(&column.uncertainty) {
             let index = names
@@ -734,6 +757,7 @@ pub(super) fn load(cx: &PassCx, p: &Params) -> Result<Table, Undecided> {
 pub(super) enum Source {
     Column(usize),
     Fixed(f64),
+    Bounded(f64, f64),
     /// The parameter of this index among those being estimated.
     Free(usize),
 }
@@ -820,7 +844,10 @@ pub(super) fn bind<'a>(
                     inputs
                         .iter()
                         .find(|input| input.parameter == *var)
-                        .map(|input| Source::Fixed(input.value))
+                        .map(|input| match input.certified_radius {
+                            Some(r) if r > 0. => Source::Bounded(input.value, r),
+                            _ => Source::Fixed(input.value),
+                        })
                 })
                 .ok_or_else(|| {
                     missing(format!(
@@ -830,6 +857,31 @@ pub(super) fn bind<'a>(
                 })
         })
         .collect::<Result<_, _>>()?;
+    if sources.iter().any(|s| matches!(s, Source::Bounded(..))) {
+        // The shared displacement model is exact for affine dependence on the
+        // nuisance and fitted parameters. A tangent is not an interval bound.
+        let affine = |terms: &Terms| {
+            terms.iter().all(|(powers, _)| {
+                powers
+                    .iter()
+                    .zip(&sources)
+                    .filter(|(_, s)| !matches!(s, Source::Column(_)))
+                    .map(|(&power, _)| u64::from(power))
+                    .sum::<u64>()
+                    <= 1
+            })
+        };
+        let supported = match prediction {
+            Prediction::Series { terms, .. } => affine(terms),
+            Prediction::Fourier {
+                dim: 1, harmonics, ..
+            } => harmonics.iter().all(|h| affine(&h.terms)),
+            _ => false,
+        };
+        if !supported {
+            return Err(unsupported("a nonlinear prediction needs interval propagation of the upstream certified radius".into()));
+        }
+    }
     let given = inputs
         .iter()
         .map(|input| {
@@ -962,7 +1014,7 @@ impl Bound<'_> {
             .iter()
             .map(|source| match source {
                 Source::Column(at) => row[*at],
-                Source::Fixed(value) => *value,
+                Source::Fixed(value) | Source::Bounded(value, _) => *value,
                 Source::Free(at) => theta[*at],
             })
             .collect()
@@ -1014,12 +1066,16 @@ impl Bound<'_> {
                     }
                 }
                 let sigma = changes.iter().fold(0f64, |s, c| s.hypot(*c));
+                let mut total_bound = radius;
+                for (var, r) in self.radii() {
+                    *total_bound.get_or_insert(0.) += r * prediction.slope(&point, k, var).abs();
+                }
                 let result = MeasuredRow {
                     value: v * scale,
                     input_sigma: sigma * scale,
                     data_sigma: row[self.uncertainty] * scale,
                     diagnostic: diagnostic * scale,
-                    bound: radius.map(|r| r * scale),
+                    bound: total_bound.map(|r| r * scale),
                 };
                 if ![
                     result.value,
@@ -1206,9 +1262,24 @@ impl Bound<'_> {
         let (less, spread) = closed(common_total)?;
         out.chi2_total = (out.chi2_total - less).max(0.0);
         out.widening += spread;
-        if let Some(correlations) = self.correlations {
+        let radii: Vec<_> = self.radii().collect();
+        if self.correlations.is_some() || !radii.is_empty() {
             let pulls: Vec<f64> = scaled.iter().map(|(pull, _, _)| *pull).collect();
-            let mut matrix = correlations.matrix.clone();
+            if self.correlations.is_none() && pulls.len() > 2048 {
+                return Err(unsupported(
+                    "bounded comparison exceeds the dense covariance budget".into(),
+                ));
+            }
+            let mut matrix = self.correlations.map_or_else(
+                || {
+                    let mut m = vec![vec![0.; pulls.len()]; pulls.len()];
+                    for (i, row) in m.iter_mut().enumerate() {
+                        row[i] = 1.;
+                    }
+                    m
+                },
+                |c| c.matrix.clone(),
+            );
             let found = quadratic(&matrix, &pulls).and_then(|(_, base)| {
                 for (i, (_, _, a)) in scaled.iter().enumerate() {
                     for (j, (_, _, b)) in scaled.iter().enumerate() {
@@ -1237,8 +1308,63 @@ impl Bound<'_> {
             out.chi2_total = chi2_total;
             out.spread = spread.max(0.0);
             out.widening = widening.max(0.0);
+            if !radii.is_empty() {
+                // A bounded nuisance has a single displacement across the whole data set.
+                // Whiten its columns with the same covariance as the residual.
+                let factor = cholesky(&matrix)
+                    .ok_or_else(|| unsupported("singular total covariance".into()))?;
+                let mut residual = pulls;
+                forward(&factor, &mut residual);
+                let mut columns = Vec::new();
+                for (var, radius) in radii {
+                    let mut column: Vec<_> = self
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            radius * prediction.slope(&self.point(row, theta), self.k(row), var)
+                                / row[self.uncertainty]
+                        })
+                        .collect();
+                    forward(&factor, &mut column);
+                    columns.push((column, 0.0));
+                }
+                for iteration in 0..1024 {
+                    let mut change = 0f64;
+                    for (col, x) in &mut columns {
+                        let norm: f64 = col.iter().map(|a| a * a).sum();
+                        if norm == 0. {
+                            continue;
+                        }
+                        let step =
+                            col.iter().zip(&residual).map(|(a, b)| a * b).sum::<f64>() / norm;
+                        let next = (*x + step).clamp(-1., 1.);
+                        change = change.max((next - *x).abs() * norm.sqrt());
+                        for (r, a) in residual.iter_mut().zip(col) {
+                            *r -= (next - *x) * *a;
+                        }
+                        *x = next;
+                    }
+                    if change < 1e-10 {
+                        break;
+                    }
+                    if iteration == 1023 {
+                        return Err(unsupported("bounded comparison did not converge".into()));
+                    }
+                }
+                out.chi2_total = residual.iter().map(|v| v * v).sum();
+            }
         }
         Ok(out)
+    }
+
+    fn radii(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.sources
+            .iter()
+            .enumerate()
+            .filter_map(|(var, source)| match source {
+                Source::Bounded(_, radius) => Some((var, *radius)),
+                _ => None,
+            })
     }
 
     /// The vector over the rows in the basis where the rows are uncorrelated, given in

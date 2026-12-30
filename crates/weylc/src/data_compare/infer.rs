@@ -15,6 +15,9 @@ pub struct InferredParameter {
     pub upper: f64,
     /// The standard error from the curvature of χ² at the minimum.
     pub standard_error: f64,
+    /// A common bounded displacement, kept separate from statistical error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certified_radius: Option<f64>,
     /// How far the estimate moves when the terms of the last retained order are dropped: a
     /// diagnostic of the truncation, not a bound. Absent when the prediction without those
     /// terms no longer determines the parameters.
@@ -275,6 +278,7 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
             lower: ends[j][0] - radius.unwrap_or_default(),
             upper: ends[j][1] + radius.unwrap_or_default(),
             standard_error: errors[j],
+            certified_radius: radius,
             truncation_shift: shifts.as_ref().map(|shifts| shifts[j]),
         })
         .collect();
@@ -284,24 +288,73 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
     let derivatives = bound
         .sensitivities(&prediction, &best, &matrix)
         .ok_or_else(|| undetermined("singular sensitivity matrix".into()))?;
+    let propagated = given
+        .iter()
+        .zip(&derivatives)
+        .filter_map(|(i, column)| Some((i.certified_radius?, column)))
+        .fold(vec![0.; n], |mut total, (r, column)| {
+            for (slot, slope) in total.iter_mut().zip(column) {
+                *slot += r * slope.abs();
+            }
+            total
+        });
+    let mut parameters: Vec<InferredParameter> = parameters;
+    let bounded = given.iter().any(|i| i.certified_radius.is_some());
+    for (q, &r) in parameters.iter_mut().zip(&propagated) {
+        let total = r + radius.unwrap_or_default();
+        if !total.is_finite() {
+            return Err(undetermined(
+                "nonfinite propagated systematic radius".into(),
+            ));
+        }
+        q.lower -= r;
+        q.upper += r;
+        if bounded {
+            q.certified_radius = Some(total);
+        }
+    }
+    let parameter_radius = parameters
+        .iter()
+        .filter_map(|q| q.certified_radius)
+        .reduce(f64::max);
     let sensitivities: BTreeMap<_, _> = given
         .iter()
         .zip(derivatives)
-        .filter(|(i, _)| i.data.is_some())
         .map(|(i, v)| (i.estimate.clone(), v))
         .collect();
     let mut cross_covariance = BTreeMap::new();
-    for q in cx.inferences.iter().flat_map(|f| &f.parameters) {
+    let sources: std::collections::BTreeSet<_> = cx
+        .inferences
+        .iter()
+        .flat_map(|fit| {
+            fit.parameters
+                .iter()
+                .map(|q| &q.name)
+                .chain(fit.cross_covariance.keys())
+        })
+        .chain(sensitivities.keys())
+        .collect();
+    for q in sources {
         let column: Vec<f64> = (0..n)
             .map(|j| {
                 sensitivities
                     .iter()
-                    .map(|(a, s)| s[j] * joint(cx, a, &q.name))
+                    .map(|(a, s)| {
+                        let covariance = if a == q {
+                            given
+                                .iter()
+                                .find(|i| &i.estimate == a)
+                                .map_or(0., |i| i.standard_error.powi(2))
+                        } else {
+                            joint(cx, a, q)
+                        };
+                        s[j] * covariance
+                    })
                     .sum()
             })
             .collect();
         if column.iter().any(|&v| v != 0.) {
-            cross_covariance.insert(q.name.clone(), column);
+            cross_covariance.insert(q.clone(), column);
         }
     }
     let mut err = data_err(&theory_err, &table, &p.file, &given);
@@ -321,7 +374,7 @@ pub(super) fn infer(cx: &PassCx, p: &Params) -> Result<(Inference, Err), Undecid
                 .and_then(|c| c.unit.clone()),
             backend,
             sampled_errors,
-            certified_radius: radius,
+            certified_radius: parameter_radius,
             bound_backed: radius.is_some(),
             inputs: given,
             sensitivities,

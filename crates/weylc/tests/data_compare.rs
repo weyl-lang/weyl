@@ -2007,16 +2007,25 @@ fn unitless_extrapolation_refuses_an_energy_column() {
 
 #[test]
 fn shared_nonzero_radius_does_not_shrink_with_sample_count() {
-    use weylc::{Pass, PassCx, data_compare::LeastSquaresPass};
+    use weylc::{
+        Pass, PassCx,
+        data_compare::{DataComparePass, LeastSquaresPass},
+    };
     let src = format!(
-        "{ISING}\ngiven D : data from \"x.dat\" with columns E ± s\nestimate a from x_c plus offset with E of D within 2σ by least squares\n"
+        "{ISING}\ngiven D : data from \"x.dat\" with columns E ± s\nestimate J from x_c plus offset with E of D within 2σ by least squares\ngiven G : data from \"g.dat\" with columns E ± s\ncompare Δ through order 1 with E of G using J estimated with E of D\n"
     );
     let rows = "1.25 0.1\n".repeat(4);
-    let r = data_session("profile.weyl", src, &[("x.dat", &rows)])
-        .run_pipeline()
-        .unwrap();
+    let r = data_session(
+        "profile.weyl",
+        src,
+        &[("x.dat", rows.as_str()), ("g.dat", "1.6 0.01\n")],
+    )
+    .run_pipeline()
+    .unwrap();
     let mut cx = PassCx::new(r.hir, r.sir, Default::default());
     cx.data_files.insert("x.dat".into(), rows.into_bytes());
+    cx.data_files.insert("g.dat".into(), b"1.6 0.01\n".to_vec());
+    cx.artifacts.series = r.artifacts.series;
     cx.artifacts.estimates = r.artifacts.estimates;
     // Recenter the exact singleton {1} at 9/8. The triangle inequality
     // independently certifies the enclosing radius 1/8.
@@ -2045,6 +2054,55 @@ fn shared_nonzero_radius_does_not_shrink_with_sample_count() {
     let a = &i.parameters[0];
     assert!(i.bound_backed && a.truncation_shift.is_none());
     assert!((a.lower + 0.1).abs() < 1e-10 && (a.upper - 0.35).abs() < 1e-10);
+    let mut compare = r
+        .graph
+        .nodes
+        .values()
+        .find(|n| n.pass == DataComparePass::NAME)
+        .unwrap()
+        .clone();
+    let params = serde_json::from_value(compare.params.clone()).unwrap();
+    DataComparePass.run(&mut compare, &mut cx, &params);
+    let c = &cx.data_comparisons[0];
+    assert_eq!(c.inputs[0].certified_radius, Some(0.125));
+    // Statistical variance is 0.01² + 4 × (0.1² / 4). Only the total
+    // comparison can absorb the 0.15 residual in the shared displacement.
+    assert!(
+        (c.chi2_data - 0.15_f64.powi(2) / 0.0101).abs() < 1e-10,
+        "{c:?}"
+    );
+    assert!(c.chi2_total < 1e-10, "{c:?}");
+}
+
+#[test]
+fn fitted_and_given_parameters_share_the_same_calibration_error() {
+    let source = r#"
+given Λ : periodic chain of L sites
+given σ : qubit on vertices(Λ)
+given a : small parameter
+given b : small parameter ± δb
+define H₀ ≔ − Σ_i σᶻ_i
+define H ≔ H₀ − a Σ_i σˣ_i σˣ_{i+1} − b Σ_i σˣ_i σˣ_{i+2}
+expand H_eff ≔ pCUT of H around H₀ to total order 1 in (a,b)
+define ω(k) ≔ one-particle dispersion of H_eff
+define Δ ≔ ω(0)
+given A : data from "a.dat" with columns E ± s
+given B : data from "b.dat" with columns E ± s
+estimate a from Δ with E of A at b = 1/10, δb = 1/20 by least squares
+compare Δ with E of B at b = 1/10, δb = 1/20 using a estimated with E of A
+"#;
+    let s = data_session(
+        "shared.weyl",
+        source,
+        &[("a.dat", "1.6 0.1\n1.6 0.1\n"), ("b.dat", "1.5 0.1\n")],
+    );
+    let r = s
+        .run_pipeline()
+        .unwrap_or_else(|d| panic!("{}", s.render_diagnostics(&d)));
+    let c = &r.data_comparisons[0];
+    assert!((c.inputs[0].covariances["given b"] + 0.0025).abs() < 1e-10);
+    // a+b is independent of the common calibration of b.
+    assert!((c.chi2_data - 2. / 3.).abs() < 1e-8, "{c:?}");
 }
 
 #[test]

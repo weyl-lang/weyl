@@ -164,7 +164,19 @@ fn against_theory(
     let component = format!("{target}.");
     let mut source = series
         .iter()
-        .find(|s| s.name == target || s.name.starts_with(&component))?;
+        .find(|s| s.name == target || s.name.starts_with(&component))
+        .or_else(|| {
+            let (base, _) = weyl_hir::query::band_selector(target)?;
+            series.iter().find(|s| match &s.kind {
+                SeriesKind::Hopping { dispersion, .. }
+                | SeriesKind::MatrixHopping { dispersion, .. }
+                | SeriesKind::InterbandHopping { dispersion, .. } => dispersion == base,
+                SeriesKind::Weight { weight, .. } | SeriesKind::WeightPoint { weight, .. } => {
+                    weight == base
+                }
+                _ => false,
+            })
+        })?;
     // A combination has no adjustable order. Follow the shortest known
     // input through nested definitions to its producing expansion.
     let mut remaining = series.len();
@@ -298,7 +310,13 @@ pub fn next_steps(
             .flat_map(|t| idealizations.omissions(t))
             .collect();
         // The largest quantified nominal scale first, then the unquantified omissions.
-        applicable.sort_by(|a, b| b.scale.cmp(&a.scale).then_with(|| a.name.cmp(&b.name)));
+        applicable.sort_by(|a, b| {
+            b.scale
+                .as_ref()
+                .map(|v| v.abs())
+                .cmp(&a.scale.as_ref().map(|v| v.abs()))
+                .then_with(|| a.name.cmp(&b.name))
+        });
         if let Some(top) = applicable.first() {
             let rationale = match &top.scale {
                 Some(s) => format!(
@@ -822,13 +840,14 @@ pub fn error_budget(inputs: &BudgetInputs) -> Vec<ErrorBudget> {
             if let Some(source) = &i.backend {
                 entries.push(source.budget_entry());
             }
-            if let Some(r) = i.certified_radius {
+            if let Some(r) = q.certified_radius {
                 entries.push(BudgetEntry {
                     source: BudgetSource::Truncation,
                     detail: format!("shared certified radius of {}", i.source),
                     standing: BudgetStanding::Bound(r),
                 });
-            } else {
+            }
+            if !i.bound_backed {
                 entries.push(BudgetEntry {
                     source: BudgetSource::Truncation,
                     detail: format!(

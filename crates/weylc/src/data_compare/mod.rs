@@ -121,6 +121,9 @@ pub struct EstimatedInput {
     /// How far the estimate moves when the last retained order of its own prediction is
     /// dropped; it enters the theory diagnostic of the statement that uses the estimate.
     pub truncation_shift: Option<f64>,
+    /// A shared bounded displacement, independent of statistical error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certified_radius: Option<f64>,
     #[serde(flatten)]
     pub data: Option<InputData>,
     /// Transitive upstream data sources from earlier fits that produced this estimate.
@@ -164,12 +167,6 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
                 ));
             }
             let q = &inference.parameters[at];
-            let covariances = p
-                .estimated
-                .iter()
-                .filter(|(_, other)| other != estimate)
-                .map(|(_, other)| (other.clone(), infer::joint(cx, estimate, other)))
-                .collect();
             let upstream: Vec<InputData> = inference
                 .inputs
                 .iter()
@@ -177,12 +174,13 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
                 .cloned()
                 .collect();
             Ok(EstimatedInput {
-                covariances,
+                covariances: BTreeMap::new(),
                 parameter: parameter.clone(),
                 estimate: estimate.clone(),
                 value: q.value,
                 standard_error: q.standard_error,
                 truncation_shift: q.truncation_shift,
+                certified_radius: q.certified_radius,
                 data: Some(InputData {
                     dataset: inference.dataset.clone(),
                     column: inference.column.clone(),
@@ -245,11 +243,23 @@ fn inputs(cx: &PassCx, p: &Params) -> Result<Vec<EstimatedInput>, Undecided> {
             value,
             standard_error: sigma,
             truncation_shift: None,
+            certified_radius: None,
             data: None,
             upstream: Vec::new(),
             covariances: BTreeMap::new(),
             contribution: 0.,
         });
+    }
+    for i in 0..given.len() {
+        let (left, right) = given.split_at_mut(i);
+        let a = &mut right[0];
+        for b in left {
+            let covariance = infer::joint(cx, &a.estimate, &b.estimate);
+            if covariance != 0. {
+                a.covariances.insert(b.estimate.clone(), covariance);
+                b.covariances.insert(a.estimate.clone(), covariance);
+            }
+        }
     }
     Ok(given)
 }
@@ -397,6 +407,7 @@ mod bloch;
 mod infer;
 pub(crate) mod model_compare;
 mod predict;
+pub(crate) use predict::{column_scale as uncertainty_scale, target_dim, unit_dim};
 mod spin_wave;
 mod stats;
 
