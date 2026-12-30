@@ -703,7 +703,28 @@ fn solve_csdp_problem(
         z[b - 1][(j - 1) * n + (i - 1)] = v;
     }
     let iterations = stdout.lines().filter(|l| l.starts_with("Iter:")).count();
-    p.assemble("csdp", status, x, z, iterations)
+    let mut solution = p.assemble("csdp", status, x, z, iterations)?;
+    if solution.status == SdpStatus::Optimal {
+        let tolerance = SdpOptions::default().tolerance;
+        let mut accurate = [
+            solution.relative_gap,
+            solution.primal_infeasibility,
+            solution.dual_infeasibility,
+        ]
+        .into_iter()
+        .all(|value| value.is_finite() && value <= tolerance);
+        for block in &solution.blocks {
+            let scale = 1.0 + norm(&block.dual);
+            accurate &= crate::dense::Jacobi
+                .eigenvalues(block.dimension, &block.dual)?
+                .iter()
+                .all(|v| v.is_finite() && *v >= -tolerance * scale);
+        }
+        if !accurate {
+            solution.status = SdpStatus::Inaccurate;
+        }
+    }
+    Ok(solution)
 }
 
 impl Kernels {

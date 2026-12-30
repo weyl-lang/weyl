@@ -338,12 +338,20 @@ impl Kernels {
     /// string merged and zero terms dropped.
     pub fn pauli_hamiltonian(&self, index: usize) -> Result<PauliHamiltonian, FfiError> {
         let kernel = self.get(index)?;
-        let TirKernel::MatVec { basis, terms, .. } = kernel else {
+        let TirKernel::MatVec {
+            basis,
+            terms,
+            precision,
+        } = kernel
+        else {
             return Err(FfiError::Kind {
                 expected: "matvec kernel",
                 found: crate::kind(kernel),
             });
         };
+        if *precision != weyl_tir::Precision::F64 {
+            return Err(FfiError::Precision);
+        }
         let full = u32::try_from(basis.states.len())
             .ok()
             .and_then(|d| d.checked_ilog2())
