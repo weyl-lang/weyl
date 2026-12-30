@@ -643,19 +643,21 @@ fn align_basis<'a>(
     before: &SirModel,
     after: &'a SirModel,
 ) -> Result<std::borrow::Cow<'a, SirModel>, RewriteRejection> {
-    if before.duality == after.duality {
-        return Ok(std::borrow::Cow::Borrowed(after));
-    }
-    if !after.fermi.is_empty() {
+    if (before.duality.is_some() || after.duality.is_some())
+        && (!crate::supports_hadamard(before) || !crate::supports_hadamard(after))
+    {
         return Err(RewriteRejection::type_not_preserved(
             TypeMismatchCounterexample {
                 template: None,
                 check: "duality".into(),
                 expected: "spin model".into(),
-                got: "fermion model".into(),
+                got: "non-spin or empty model".into(),
                 detail: "Hadamard duality requires a spin model".into(),
             },
         ));
+    }
+    if before.duality == after.duality {
+        return Ok(std::borrow::Cow::Borrowed(after));
     }
     let mut aligned = after.clone();
     crate::apply_hadamard(&mut aligned);

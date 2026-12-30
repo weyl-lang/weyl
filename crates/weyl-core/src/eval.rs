@@ -210,6 +210,17 @@ fn rebuild_sum(
     items.into_iter().fold(first, CoreTerm::plus)
 }
 
+fn typed_zero(theory: &CoreTheory, term: &CoreTerm) -> Option<CoreTerm> {
+    let judgment = check_term(theory, &TypeEnv::default(), term).ok()?;
+    let Obj::Hom(dom, cod) = judgment.ty.normalize_monoidal() else {
+        return None;
+    };
+    Some(CoreTerm::Zero {
+        dom: *dom,
+        cod: *cod,
+    })
+}
+
 fn normalize_inner(theory: &CoreTheory, term: &CoreTerm) -> CoreTerm {
     match term {
         CoreTerm::Id(obj) => CoreTerm::Id(obj.normalize_monoidal()),
@@ -336,9 +347,22 @@ fn normalize_inner(theory: &CoreTheory, term: &CoreTerm) -> CoreTerm {
             let nb = normalize_inner(theory, b);
             match (na, nb) {
                 (CoreTerm::Id(_), x) | (x, CoreTerm::Id(_)) => x,
-                (CoreTerm::Zero { dom, .. }, CoreTerm::Zero { cod, .. }) => {
-                    CoreTerm::Zero { dom, cod }
+                (x @ CoreTerm::Zero { .. }, y) | (x, y @ CoreTerm::Zero { .. }) => {
+                    typed_zero(theory, term).unwrap_or_else(|| CoreTerm::comp(x, y))
                 }
+                (CoreTerm::Tensor(a, b), CoreTerm::Tensor(c, d)) => match (&*a, &*b, &*c, &*d) {
+                    (CoreTerm::Coeval(x), CoreTerm::Id(y), CoreTerm::Id(z), CoreTerm::Eval(w))
+                        if x == y && x == z && x == w =>
+                    {
+                        CoreTerm::Id(x.clone())
+                    }
+                    (CoreTerm::Id(x), CoreTerm::Coeval(y), CoreTerm::Eval(z), CoreTerm::Id(w))
+                        if y == z && x == w && *x == Obj::dual(y.clone()).normalize_monoidal() =>
+                    {
+                        CoreTerm::Id(x.clone())
+                    }
+                    _ => CoreTerm::comp(CoreTerm::Tensor(a, b), CoreTerm::Tensor(c, d)),
+                },
                 (CoreTerm::Scalar(c1), CoreTerm::Scalar(c2)) => CoreTerm::Scalar(c1.mul(&c2)),
                 (CoreTerm::Scale { coeff, body }, y) => {
                     normalize_inner(theory, &CoreTerm::scale(coeff, CoreTerm::comp(*body, y)))
@@ -379,6 +403,9 @@ fn normalize_inner(theory: &CoreTheory, term: &CoreTerm) -> CoreTerm {
             let nb = normalize_inner(theory, b);
             match (na, nb) {
                 (CoreTerm::Id(Obj::Unit), x) | (x, CoreTerm::Id(Obj::Unit)) => x,
+                (x @ CoreTerm::Zero { .. }, y) | (x, y @ CoreTerm::Zero { .. }) => {
+                    typed_zero(theory, term).unwrap_or_else(|| CoreTerm::tensor(x, y))
+                }
                 (CoreTerm::Id(o1), CoreTerm::Id(o2)) => CoreTerm::Id(Obj::tensor(o1, o2)),
                 (CoreTerm::Scalar(c), x) | (x, CoreTerm::Scalar(c)) => {
                     normalize_inner(theory, &CoreTerm::scale(c, x))

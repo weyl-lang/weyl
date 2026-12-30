@@ -555,6 +555,10 @@ fn apply_hadamard(model: &mut SirModel) {
     };
 }
 
+fn supports_hadamard(model: &SirModel) -> bool {
+    model.fermi.is_empty() && model.cylinder.is_none() && !model.terms.is_empty()
+}
+
 pub fn physical_model(mut model: SirModel) -> SirModel {
     if model.duality.is_some() {
         apply_hadamard(&mut model);
@@ -586,7 +590,7 @@ impl SirRule {
             .terms
             .splice(index..index, self.replacement.clone());
         if let Some(Duality::Hadamard) = self.duality {
-            if !source.fermi.is_empty() {
+            if !supports_hadamard(source) {
                 return Err("Hadamard duality requires a spin model".into());
             }
             apply_hadamard(&mut candidate);

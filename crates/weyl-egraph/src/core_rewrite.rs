@@ -671,6 +671,28 @@ impl Applier<CoreLang, CoreTypeAnalysis> for TensorIdApplier {
     }
 }
 
+struct TypedZero;
+
+impl Applier<CoreLang, CoreTypeAnalysis> for TypedZero {
+    fn apply_one(
+        &self,
+        egraph: &mut TypedEGraph,
+        eclass: Id,
+        subst: &Subst,
+        searcher_ast: Option<&PatternAst<CoreLang>>,
+        rule_name: Symbol,
+    ) -> Vec<Id> {
+        let Some((dom, cod)) = &egraph[eclass].data else {
+            return vec![];
+        };
+        let mut target = PatternAst::default();
+        let d = target.add(ENodeOrVar::ENode(CoreLang::Atom(encode_obj(dom))));
+        let c = target.add(ENodeOrVar::ENode(CoreLang::Atom(encode_obj(cod))));
+        target.add(ENodeOrVar::ENode(CoreLang::Zero([d, c])));
+        union_with_explanation(egraph, eclass, searcher_ast, &target, subst, rule_name)
+    }
+}
+
 struct CombineScales {
     product: bool,
     c1: Var,
@@ -935,7 +957,52 @@ fn builtin_structural_rewrites<'a>(
             "(comp ?a (add ?b ?c))",
             "(add (comp ?a ?b) (comp ?a ?c))",
         ),
+        rw(
+            "core:tensor-distrib-l",
+            "(tensor (add ?a ?b) ?c)",
+            "(add (tensor ?a ?c) (tensor ?b ?c))",
+        ),
+        rw(
+            "core:tensor-distrib-r",
+            "(tensor ?a (add ?b ?c))",
+            "(add (tensor ?a ?b) (tensor ?a ?c))",
+        ),
+        rw(
+            "core:trace-distrib",
+            "(trace ?t (add ?a ?b))",
+            "(add (trace ?t ?a) (trace ?t ?b))",
+        ),
+        rw("core:add-zero", "(add ?f (zero ?d ?c))", "?f"),
     ];
+    for (name, lhs) in [
+        ("core:comp-zero-l", "(comp (zero ?a ?b) ?f)"),
+        ("core:comp-zero-r", "(comp ?f (zero ?a ?b))"),
+        ("core:tensor-zero-l", "(tensor (zero ?a ?b) ?f)"),
+        ("core:tensor-zero-r", "(tensor ?f (zero ?a ?b))"),
+        ("core:adj-zero", "(adj (zero ?a ?b))"),
+        ("core:trace-zero", "(trace ?t (zero ?a ?b))"),
+        ("core:scale-zero", "(scale ?c (zero ?a ?b))"),
+    ] {
+        rules.push(Rewrite::new(name, pat(lhs), TypedZero).unwrap());
+    }
+    let object: Var = "?a".parse().unwrap();
+    let dual: Var = "?d".parse().unwrap();
+    rules.push(
+        Rewrite::new(
+            "core:snake-l",
+            pat("(comp (tensor (id ?d) (coeval ?a)) (tensor (eval ?a) (id ?d)))"),
+            egg::ConditionalApplier {
+                condition: move |graph: &mut TypedEGraph, _: Id, subst: &Subst| {
+                    find_obj_in_class(graph, subst[object]).is_some_and(|a| {
+                        find_obj_in_class(graph, subst[dual])
+                            == Some(Obj::dual(a).normalize_monoidal())
+                    })
+                },
+                applier: pat("(id ?d)"),
+            },
+        )
+        .unwrap(),
+    );
 
     // Unit object tensor identities: `id(I) * f = f` and `f * id(I) = f`.
     let unit_id_pat = term_to_pattern(&CoreTerm::Id(Obj::Unit), &BTreeSet::new()).unwrap();
@@ -1885,14 +1952,30 @@ fn apply_core_transform(
             }
         }
         TransformKind::Gauge { group } => {
-            let Some(real) = module.global_realizations.iter().find(|r| {
+            if let Some(weyl_core::Carrier::Bulk(weyl_core::Bulk::Double { group: actual, .. })) =
+                &target_theory.carrier
+                && actual != group
+            {
+                return Err(format!(
+                    "gauge transform `{}` requests {group}, but the target double is of {actual}",
+                    tr.name
+                ));
+            }
+            let mut candidates = module.global_realizations.iter().filter(|r| {
                 r.source_theory == tr.input_theory && r.target_theory == tr.output_theory
-            }) else {
+            });
+            let Some(real) = candidates.next() else {
                 return Err(format!(
                     "gauge transform `{}` ({group}) requires a declared realization `{}` -> `{}`",
                     tr.name, tr.input_theory, tr.output_theory
                 ));
             };
+            if candidates.next().is_some() {
+                return Err(format!(
+                    "ambiguous gauge realization for {group} in `{}`",
+                    tr.name
+                ));
+            }
             let (next, _) =
                 apply_checked_realization(module, active_theory_name, real, term, host.prover)?;
             Ok((
