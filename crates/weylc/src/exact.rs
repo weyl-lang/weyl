@@ -87,23 +87,30 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
     let has_core_work = module.core.has_declared_items();
     use weyl_hir::ModelFamily;
     let mut out = ExactProgram {
-        pure: !has_core_work,
+        pure: !has_core_work
+            && !declared.statements().any(|(item, _)| {
+                matches!(
+                    item,
+                    Item::Expand(_)
+                        | Item::Estimate(_)
+                        | Item::Infer(_)
+                        | Item::Compare(_)
+                        | Item::Require(_)
+                )
+            }),
         ..Default::default()
     };
     match &module.family {
         ModelFamily::Tensor(model) if model.active => {
             out.tensor = crate::tensor_model::analyze(module);
             out.diagnostics = out.tensor.diagnostics.clone();
-            return out;
         }
         ModelFamily::Cohomology(model) if model.active => {
             out.cohomology = (**model).clone();
-            return out;
         }
         ModelFamily::StringNet(model) if model.active => {
             out.string_net = crate::string_net_model::analyze(module);
             out.diagnostics = out.string_net.diagnostics.clone();
-            return out;
         }
         ModelFamily::Gauge(model) => out.gauge = crate::gauge_model::GaugeProgram(model.clone()),
         // Inactive families still permit ordinary theorem and solve statements.
@@ -185,9 +192,6 @@ pub(crate) fn analyze_module(declared: &HirModule, module: &HirModule) -> ExactP
         }
     }
 
-    if out.gauge.active {
-        out.pure = true;
-    }
     let explain = |e: &LowerError, other: &[String], span: Span, what: &str| -> Diagnostic {
         match &e.unbound {
             Some(name) if other.contains(name) => error(

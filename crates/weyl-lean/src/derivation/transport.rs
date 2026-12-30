@@ -256,6 +256,13 @@ fn plan(
                         ));
                     }
                 };
+                if matches!(transform.kind, TransformKind::Dual { .. }) && !route.gen_map.is_empty()
+                {
+                    open.push(format!(
+                        "the generator images of {} implement the braided lift for {name}",
+                        route.name
+                    ));
+                }
                 if transform.input_theory != route.source_theory
                     || transform.output_theory != route.target_theory
                 {

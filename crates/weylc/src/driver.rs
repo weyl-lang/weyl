@@ -273,6 +273,18 @@ fn has_symtft(core: &weyl_core::CoreModule) -> bool {
 }
 
 impl CheckOutput {
+    /// Exact evidence cannot discharge claims left open by elaboration.
+    pub fn exact_verification(&self, report: &crate::exact::ExactReport) -> &'static str {
+        let elaboration = if self.artifacts.open_lean_obligations.is_empty()
+            && self.artifacts.undecided_claims.is_empty()
+        {
+            "not_requested"
+        } else {
+            "inconclusive"
+        };
+        combined_verification(report.verification(), elaboration)
+    }
+
     pub fn has_errors(&self) -> bool {
         self.diagnostics.iter().any(Diagnostic::is_error)
     }
@@ -633,7 +645,10 @@ impl PipelineReport {
             .peekable();
         let requested = checks.peek().is_some() || !self.verdicts.is_empty();
         let unproved = checks.any(|lean| !lean.is_complete());
-        if unproved {
+        if unproved
+            || !self.elaboration.open_lean_obligations.is_empty()
+            || !self.elaboration.undecided_claims.is_empty()
+        {
             "inconclusive"
         } else if self.obstructed() {
             "failed"
@@ -644,6 +659,16 @@ impl PipelineReport {
         } else {
             "pass"
         }
+    }
+}
+
+/// Combine independent verification results without discarding an open obligation.
+pub fn combined_verification(exact: &str, pipeline: &str) -> &'static str {
+    match (exact, pipeline) {
+        ("failed", _) | (_, "failed") => "failed",
+        ("not_requested", "not_requested") => "not_requested",
+        ("pass", "pass" | "not_requested") | ("not_requested", "pass") => "pass",
+        _ => "inconclusive",
     }
 }
 
@@ -729,7 +754,7 @@ impl CompileSession {
     fn finish_check(&self, parsed: &Parse, elab: weyl_hir::ElaborateResult) -> CheckOutput {
         let weyl_hir::ElaborateResult {
             module,
-            artifacts,
+            mut artifacts,
             diagnostics: elab_diagnostics,
             ..
         } = elab;
@@ -737,6 +762,22 @@ impl CompileSession {
         let declared = weyl_hir::elaborate::declarations(&parsed.syntax(), self.file_id).module;
         let mut exact = crate::exact::analyze_module(&declared, &module);
         diagnostics.extend(elab_diagnostics);
+        for transform in &module.core.global_transforms {
+            if let weyl_core::TransformKind::Dual {
+                realization: Some(name),
+            } = &transform.kind
+                && module.core.realizations().any(|r| {
+                    r.name == *name
+                        && r.source_theory == transform.input_theory
+                        && r.target_theory == transform.output_theory
+                        && !r.gen_map.is_empty()
+                })
+            {
+                artifacts.open_lean_obligations.push((transform.name.to_string().into(),format!(
+                    "the generator images of {name} still need to be identified with the categorical lift"
+                )));
+            }
+        }
         for (target, reason) in &artifacts.refuted_scaling {
             diagnostics.push(Diagnostic::error(
                 weyl_syntax::DiagCode::E0520,
@@ -865,6 +906,7 @@ impl CompileSession {
                 .string_net
                 .active
                 .then(|| crate::string_net_model::render(&exact.string_net)),
+            ModelFamily::Gauge(gauge) if !gauge.active => None,
             ModelFamily::Gauge(gauge) => {
                 let mut text = weyl_models::gauge_model::render(gauge);
                 if expand {
@@ -879,11 +921,7 @@ impl CompileSession {
         if let Some(rendered) = rendered {
             out.push_str("Unverified model data from Rust. Run `weylc run` for Lean checks.\n");
             out.push_str(&rendered);
-            if checked.hir.core.theories.is_empty()
-                && checked.hir.core.global_transforms.is_empty()
-                && checked.hir.core.global_derives.is_empty()
-                && checked.hir.core.global_realizations.is_empty()
-            {
+            if exact.pure {
                 return Ok(out);
             }
             if !checked.hir.core.theories.is_empty() {
@@ -1082,7 +1120,7 @@ impl CompileSession {
         self.run_checked_targets(checked, "r-000001", overrides, budget, None, (&[], None))
     }
 
-    fn run_checked_targets(
+    pub(crate) fn run_checked_targets(
         &self,
         checked: CheckOutput,
         run_id: &str,
@@ -1098,6 +1136,12 @@ impl CompileSession {
             .checked_symtft()
             .map_err(|message| vec![Diagnostic::error(weyl_syntax::DiagCode::E0372, message)])?;
         let (lowered, mut graph) = lower_to_sir(&checked.hir);
+        let scheduler = HeuristicScheduler::new();
+        for (pass, params) in overrides {
+            scheduler.validate_step(pass, params).map_err(|message| {
+                vec![Diagnostic::error(weyl_syntax::DiagCode::E0412, message)]
+            })?;
+        }
         let sir = sir.cloned().unwrap_or(lowered);
         let ids: Vec<_> = graph.nodes.iter().map(|(id, _)| id).collect();
         for id in ids {
@@ -1105,18 +1149,6 @@ impl CompileSession {
             if let Some(serde_json::Value::Object(extra)) = overrides.get(node.pass.as_str())
                 && let Some(params) = node.params.as_object_mut()
             {
-                // Combinations are source expressions. A direct PlanOverrides caller
-                // has the same empty parameter space as a scheduled MCP action.
-                if matches!(
-                    node.pass.as_str(),
-                    "series.combine" | "pcut.double" | "oracle.double"
-                ) && !extra.is_empty()
-                {
-                    return Err(vec![Diagnostic::error(
-                        weyl_syntax::DiagCode::E0412,
-                        format!("the inputs of {} are fixed by its definition", node.pass),
-                    )]);
-                }
                 for (k, v) in extra {
                     params.insert(k.clone(), v.clone());
                 }
@@ -1127,7 +1159,6 @@ impl CompileSession {
         cx.run_id = run_id.to_string();
         cx.data_root = self.data_root.clone();
         cx.data_files = self.data_files.clone();
-        let scheduler = HeuristicScheduler::new();
         scheduler.run_reusing(&mut graph, &mut cx, targets, previous)?;
 
         let declared_spreads = declared_parameter_spreads(&cx.hir);

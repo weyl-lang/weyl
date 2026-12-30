@@ -15,16 +15,7 @@ pub struct RunArgs {
     pub wall_minutes: Option<u64>,
 }
 
-/// Both layers contribute obligations to a mixed program. A successful
-/// derivation cannot discharge an independent assumption or incomplete solve.
-fn combined_verification(exact: &str, pipeline: &str) -> &'static str {
-    match (exact, pipeline) {
-        ("failed", _) | (_, "failed") => "failed",
-        ("not_requested", "not_requested") => "not_requested",
-        ("pass", "pass" | "not_requested") | ("not_requested", "pass") => "pass",
-        _ => "inconclusive",
-    }
-}
+use weylc::driver::combined_verification;
 
 pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     let mut session = CompileSession::from_file(&args.file)?;
@@ -46,7 +37,7 @@ pub fn execute(args: RunArgs) -> anyhow::Result<ExitCode> {
     if !checked.has_errors() && !checked.exact.is_empty() {
         let report = weylc::exact::execute(&checked.exact, true);
         exact_ok = report.ok();
-        exact_verification = report.verification();
+        exact_verification = checked.exact_verification(&report);
         let output = report.output();
         if args.json {
             exact = Some(serde_json::json!({

@@ -29,6 +29,46 @@ fn session() -> McpSession {
 }
 
 #[test]
+fn standalone_exact_evidence_cannot_hide_an_undecided_claim() {
+    let source = concat!(
+        include_str!("../../../examples/ising_chain_pcut.weyl"),
+        "
+claim x_c ≈ 1 within 3σ
+theorem identity:
+  for all G : finite group
+  claim for all g, h ∈ G: F[g, h] = F[g, h]
+  prove automatically within 1 min
+"
+    );
+    let doc = session()
+        .call_tool("weyl.run", &json!({"source":source}))
+        .unwrap();
+    assert_eq!(doc["exact"]["verification"], "inconclusive", "{doc}");
+    assert_eq!(doc["verification"], "inconclusive", "{doc}");
+    assert!(
+        doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "E0341"),
+        "{doc}"
+    );
+}
+
+#[test]
+fn standalone_run_cannot_override_a_declared_gate() {
+    let mut s = session();
+    let result = s.call_tool(
+        "weyl.run",
+        &json!({
+            "source":format!("{TORIC}\nrequire uncertainty of x_c < 0\n"),
+            "overrides":{"gate.uncertainty":{"threshold":1000.0}}
+        }),
+    );
+    assert!(result.unwrap_err().to_string().contains("gate.uncertainty"));
+}
+
+#[test]
 fn graph_inspection_reports_check_warnings() {
     let source = "theory DS {
     carrier drinfeld_twisted(Z2, 1)

@@ -298,16 +298,18 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
             let mut compiler =
                 CompileSession::from_source(name.as_deref().unwrap_or("input.weyl"), &source);
             compiler.data_files = bundle_data_files(&data_files)?;
-            let (_, graph) = match compiler.lower_sir() {
-                Ok(lowered) => lowered,
-                Err(errors) => {
-                    return Ok(result_document(
-                        "standalone",
-                        &Err(errors),
-                        ResultFormat::V2,
-                    ));
-                }
-            };
+            let checked = compiler.check();
+            if checked.has_errors() {
+                return Ok(result_document(
+                    "standalone",
+                    &Err(checked.diagnostics),
+                    ResultFormat::V2,
+                ));
+            }
+            let (_, graph) = weyl_hir::lower_to_sir(&checked.hir);
+            for (pass, params) in &overrides {
+                HeuristicScheduler::new().validate_step(pass, params)?;
+            }
             for name in targets.iter().chain(overrides.keys()) {
                 if !graph.nodes.iter().any(|(_, n)| {
                     name == n.pass.as_str() || (targets.contains(name) && name == n.label.as_str())
@@ -315,9 +317,40 @@ fn execute(name: &str, args: &Value, budget: SessionBudget) -> Result<Value, Str
                     return Err(format!("unknown pass or target {name}"));
                 }
             }
-            let result =
-                compiler.run_targets("standalone", &overrides, budget, None, &targets, None);
+            let exact =
+                (!checked.exact.is_empty()).then(|| crate::exact::execute(&checked.exact, true));
+            let exact_verification = exact
+                .as_ref()
+                .map_or("not_requested", |report| checked.exact_verification(report));
+            let mut diagnostics = checked.diagnostics.clone();
+            if let Some(report) = &exact {
+                diagnostics.extend(report.diagnostics.iter().cloned());
+            }
+            let result = compiler
+                .run_checked_targets(
+                    checked,
+                    "standalone",
+                    &overrides,
+                    budget,
+                    None,
+                    (&targets, None),
+                )
+                .and_then(PipelineReport::checked_by_lean);
             let mut doc = result_document("standalone", &result, ResultFormat::V2);
+            if let Err(errors) = &result {
+                diagnostics.extend(errors.iter().cloned());
+            }
+            doc["diagnostics"] = json!(diagnostics);
+            doc["verification"] = json!(crate::driver::combined_verification(
+                exact_verification,
+                result.as_ref().map_or("failed", |r| r.verification())
+            ));
+            if let Some(report) = exact {
+                doc["exact"] = json!({"ok":report.ok(),"output":report.output(),"lean":report.lean(),"verification":exact_verification});
+                if !report.ok() {
+                    doc["status"] = json!("failed");
+                }
+            }
             if let Ok(report) = result {
                 let obligations: Vec<_> = report
                     .telemetry
