@@ -745,6 +745,9 @@ pub fn check(
     let mut results = vec![];
     let q = model.and_then(|m| (m.group.order as usize).checked_div(m.subgroup.len()));
     let mut run = || -> Result<(), String> {
+        if p.circumference < 2 {
+            return Err("edge ED requires at least one ring of circumference >= 2".into());
+        }
         let m = model.ok_or("missing cylinder")?;
         let q = q.ok_or("missing subgroup")?;
         let pinned = m.subgroup.len() > 1;
@@ -882,6 +885,28 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_cylinder_range_has_no_coverage() {
+        for circumference in [0, 1] {
+            let report = check(
+                None,
+                DoubleRequest {
+                    density: "e",
+                    dispersion: "w",
+                    gap: "gap",
+                    pure_order: 2,
+                    total_order: 2,
+                    circumference,
+                },
+                |_, _| unreachable!(),
+                &[],
+            );
+            assert!(
+                matches!(report.verdict, Verdict::Inconclusive {ref reason, ..} if reason.contains("circumference"))
+            );
+            assert!(report.coverage.mixed.is_none());
+        }
+    }
     #[test]
     fn potts_self_duality() {
         for q in [2, 3, 6] {

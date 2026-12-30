@@ -605,7 +605,9 @@ pub fn check_sw_energies(
         .map(|(i, r)| {
             let mut outcome =
                 crate::protocol::judge_residuals(&format!("SW level {i}"), &ray, order, None, r);
-            if !model["boson_cutoff"].is_null() {
+            if !model["boson_cutoff"].is_null()
+                && !matches!(outcome.status, crate::protocol::RayStatus::Fail)
+            {
                 outcome.status = crate::protocol::RayStatus::Inconclusive;
                 outcome.first_bad_order = None;
                 outcome.note = format!(

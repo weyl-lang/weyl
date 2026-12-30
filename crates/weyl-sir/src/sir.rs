@@ -308,6 +308,41 @@ impl<C> FermiSwModel<C> {
     pub fn physical_terms<D: Coefficient>(&self, op: &MixedPoly<D>) -> Vec<FermiTerm<D>> {
         let mut terms = mixed_terms(op);
         if !self.physical.is_empty() {
+            // An absent spin factor is the identity, not a spin-down
+            // projector. Resolve spectator bits of each changing local
+            // level before restricting its incoming and outgoing indices.
+            for (&first, &dimension) in &self.physical {
+                if dimension > 1 && dimension.is_power_of_two() {
+                    continue;
+                }
+                let bits = dimension.next_power_of_two().trailing_zeros().max(1);
+                let block = first..first + bits;
+                for spin in block.clone() {
+                    for i in 0..terms.len() {
+                        let t = &mut terms[i];
+                        if !t
+                            .spin
+                            .iter()
+                            .any(|s| block.contains(&s.spin) && s.shift != 0)
+                            || t.spin.iter().any(|s| s.spin == spin)
+                        {
+                            continue;
+                        }
+                        let at = t.spin.partition_point(|s| s.spin < spin);
+                        t.spin.insert(
+                            at,
+                            SpinPower {
+                                spin,
+                                shift: 0,
+                                m2: -1,
+                            },
+                        );
+                        let mut up = t.clone();
+                        up.spin[at].m2 = 1;
+                        terms.push(up);
+                    }
+                }
+            }
             terms.retain(|t| {
                 [0, 1].into_iter().all(|step| {
                     self.is_physical(|k| {
@@ -317,6 +352,40 @@ impl<C> FermiSwModel<C> {
                     })
                 })
             });
+            // Restore the canonical spin basis Π↓ = 1 − Π↑. Combine
+            // coincident words before exposing coefficients to consumers.
+            let mut canonical = BTreeMap::new();
+            while let Some(mut term) = terms.pop() {
+                if let Some(at) = term.spin.iter().position(|s| {
+                    s.shift == 0
+                        && s.m2 == -1
+                        && self
+                            .spins
+                            .get(s.spin as usize)
+                            .is_some_and(|spin| spin.two_s == 1)
+                }) {
+                    term.spin[at].m2 = 1;
+                    let mut up = term.clone();
+                    up.coeff = term.coeff.negated();
+                    term.spin.remove(at);
+                    terms.extend([term, up]);
+                } else {
+                    let key = (term.create, term.annihilate, term.bose, term.spin);
+                    let c = canonical.entry(key).or_insert_with(D::zero);
+                    *c = c.plus(&term.coeff);
+                }
+            }
+            return canonical
+                .into_iter()
+                .filter(|(_, c)| !c.is_zero())
+                .map(|((create, annihilate, bose, spin), coeff)| FermiTerm {
+                    create,
+                    annihilate,
+                    bose,
+                    spin,
+                    coeff,
+                })
+                .collect();
         }
         terms
     }

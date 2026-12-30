@@ -726,6 +726,11 @@ def solve_sw(doc, argv, version):
             scale += float(abs(part).sum(axis=1).max())
             matrix += part
         if keep is not None:
+            outside = np.ones(dim, dtype=bool)
+            outside[keep] = False
+            leakage = matrix[outside, :][:, keep]
+            if leakage.nnz and abs(leakage.data).max() > 64 * np.finfo(float).eps * scale:
+                reject("SW coefficient leaves the physical encoding")
             matrix = matrix[keep, :][:, keep]
         return matrix, scale
 

@@ -44,6 +44,15 @@ pub(crate) fn record(
         let (_, n, point) = request(&cx.hir, args)?;
         let value = Manifold::build(model, eff, n, point, error.clone())
             .map_err(|e| format!("{}: {e}", def.name))?;
+        match (model, eff) {
+            (SwModel::Numeric(m), weyl_hir::sir::SwEffective::Numeric(e)) => {
+                verify_projection(&value, &m.h0, &e.terms, |c| F::constant(c.clone()))?
+            }
+            (SwModel::Symbolic(m), weyl_hir::sir::SwEffective::Symbolic(e)) => {
+                verify_projection(&value, &m.data.h0, &e.data.terms, Clone::clone)?
+            }
+            _ => return Err("spin manifold and expansion use different fields".into()),
+        }
         projected.push((def.name.clone(), value));
     }
     if model.numeric().is_ok_and(crate::sw_exchange::candidate) {
@@ -75,6 +84,33 @@ pub(crate) fn record(
         }
     }
     cx.artifacts.extend_spin_manifolds(projected);
+    Ok(())
+}
+
+fn verify_projection<T>(
+    value: &Manifold,
+    h0: &[weyl_hir::sir::FermiTerm<T>],
+    terms: &weyl_hir::sir::SwTermSeries<T>,
+    lift: impl Fn(&T) -> F,
+) -> Result<(), String> {
+    if value.terms.len() != terms.len() + 1
+        || value.basis.values().flatten().map(Vec::len).sum::<usize>() != value.dimension
+    {
+        return Err("incomplete spin manifold".into());
+    }
+    let zero = vec![0; value.variables.len()];
+    for ((e, op), order) in std::iter::once((&zero, h0))
+        .chain(terms.iter().map(|(e, t)| (e, t.as_slice())))
+        .zip(&value.terms)
+    {
+        if e != &order.exponent || order.blocks.len() != value.basis.len() {
+            return Err("inconsistent spin block index".into());
+        }
+        for (&j, ladders) in &value.basis {
+            let block = order.blocks.get(&j).ok_or("missing spin block")?;
+            weyl_oracle::sw::verify_spin_block(op, ladders, block, &lift, value.particles, j)?;
+        }
+    }
     Ok(())
 }
 

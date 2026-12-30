@@ -42,6 +42,7 @@ mod footprint;
 mod lattice;
 pub use lattice::check_lattice_assembly;
 mod manifold;
+mod probes;
 
 pub use bound::{SwTruncationBound, certified_remainder_bound, verify_canonical_sw_on_ground};
 pub use footprint::{FootprintReport, check_sw_footprint};
@@ -370,7 +371,7 @@ fn residue(q: &Rational, p: u64) -> Option<u64> {
 
 /// `term |state⟩ = sign · |image⟩` in the occupation basis, with
 /// `|n⟩ = Π_{m ascending} (c†_m)^{n_m} |0⟩`; `None` if the term annihilates the state.
-fn act(term: &FermiTerm, state: u64) -> Option<(u64, bool)> {
+fn act<C>(term: &FermiTerm<C>, state: u64) -> Option<(u64, bool)> {
     let mut s = state;
     let mut negative = false;
     for &m in term.annihilate.iter().rev() {
@@ -388,6 +389,60 @@ fn act(term: &FermiTerm, state: u64) -> Option<(u64, bool)> {
         s |= 1u64 << m;
     }
     Some((s, negative))
+}
+
+/// Independent action on raw occupation numbers, without normal ordering or
+/// the SU(2) decomposition used to construct the multiplicity matrices.
+pub fn verify_spin_block<C>(
+    op: &[FermiTerm<C>],
+    ladders: &[Vec<std::collections::BTreeMap<u64, weyl_canonical::CRational>>],
+    block: &[Vec<weyl_canonical::SymRatFunc>],
+    lift: impl Fn(&C) -> weyl_canonical::SymRatFunc,
+    particles: u32,
+    twice_spin: u32,
+) -> Result<(), String> {
+    use weyl_canonical::SymRatFunc as F;
+    if ladders.is_empty()
+        || block.len() != ladders.len()
+        || block.iter().any(|r| r.len() != ladders.len())
+        || ladders.iter().any(|l| l.len() != twice_spin as usize + 1)
+        || op.iter().any(|t| {
+            !t.bose.is_empty()
+                || !t.spin.is_empty()
+                || t.create.iter().chain(&t.annihilate).any(|&i| i >= 64)
+        })
+    {
+        return Err("invalid spin-block shape or fermionic support".into());
+    }
+    for (col, ladder) in ladders.iter().enumerate() {
+        for (k, ket) in ladder.iter().enumerate() {
+            let mut residual = std::collections::BTreeMap::new();
+            if ket.is_empty() || ket.keys().any(|s| s.count_ones() != particles) {
+                return Err("missing or wrong-charge spin state".into());
+            }
+            for (&state, c) in ket {
+                for t in op {
+                    if let Some((dest, negative)) = act(t, state) {
+                        let z = lift(&t.coeff).scale(c);
+                        let r = residual.entry(dest).or_insert_with(F::zero);
+                        *r = if negative { r.sub(&z) } else { r.add(&z) };
+                    }
+                }
+            }
+            for (row, target) in ladders.iter().enumerate() {
+                for (&state, c) in &target[k] {
+                    let r = residual.entry(state).or_insert_with(F::zero);
+                    *r = r.sub(&block[row][col].scale(c));
+                }
+            }
+            if let Some((&state, _)) = residual.iter().find(|(_, x)| !x.is_zero()) {
+                return Err(format!(
+                    "spin block disagrees with Fock action at 2S={twice_spin}, column {col}, depth {k}, state {state:#b}"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `E_{shift, m} |j)` on one spin `S = two_s / 2`, with `j = S − m` the number of
@@ -460,9 +515,8 @@ impl<'a> Layout<'a> {
             }
             s = s & !(((1u64 << width) - 1) << offset) | u64::from(image) << offset;
         }
-        if !self.model.is_physical(|k| self.digit(s, k) == 0) {
-            return None;
-        }
+        // Keep images outside the encoding until block_matrix has summed the
+        // entire coefficient. Individual terms may cancel there.
         let (image, negative) = act(term, s)?;
         Some((image, if negative { (p - c) % p } else { c }))
     }
@@ -676,10 +730,17 @@ impl FockAction {
 
     /// `g |s⟩ = (g c†_{m₁}) ⋯ (g c†_{m_k}) |0⟩`, applied right to left.
     fn image(&self, state: u64, p: u64) -> Sparse {
-        let mut v: Sparse = vec![(0, 1)];
-        for m in (0..64u32).rev().filter(|m| state >> m & 1 == 1) {
+        // Only the low fermionic bits transform. The spin weights are spectators.
+        let mask = u64::MAX
+            .checked_shl(self.creators.len() as u32)
+            .unwrap_or(0);
+        let mut v: Sparse = vec![(state & mask, 1)];
+        for m in (0..self.creators.len())
+            .rev()
+            .filter(|m| state >> m & 1 == 1)
+        {
             let mut next = Sparse::new();
-            for &(n, c) in &self.creators[m as usize] {
+            for &(n, c) in &self.creators[m] {
                 for (s, x) in apply_term(&single(vec![n], vec![]), c, &v, p) {
                     push(&mut next, s, x, p);
                 }
@@ -871,7 +932,9 @@ fn blocks(model: &FermiSwModel, layout: &Layout) -> Vec<Vec<u64>> {
     let support = PRIMES_63[0];
     for term in all_terms {
         for state in (0..dim as u64).filter(|s| layout.valid(*s)) {
-            if let Some((image, _)) = layout.act(term, state, support) {
+            if let Some((image, _)) = layout.act(term, state, support)
+                && layout.valid(image)
+            {
                 let (a, b) = (
                     find(&mut parent, state as u32),
                     find(&mut parent, image as u32),
@@ -1097,7 +1160,19 @@ pub fn check_sw_spectrum(
         .h0
         .iter()
         .chain(perturbation_terms(model).flat_map(|(_, terms)| terms))
-        .chain(effective.terms.iter().flat_map(|(_, terms)| terms));
+        .chain(effective.terms.iter().flat_map(|(_, terms)| terms))
+        .chain(
+            model
+                .dressed_probes
+                .iter()
+                .flat_map(|(_, s)| s.iter().flat_map(|(_, t)| t)),
+        )
+        .chain(
+            effective
+                .dressed
+                .values()
+                .flat_map(|s| s.iter().flat_map(|(_, t)| t)),
+        );
     if let Some(term) = layout.misfit(every_term) {
         let operator = term.format_operator(&model.modes, &model.bose_modes, &model.spins);
         return (
@@ -1247,6 +1322,17 @@ pub fn check_sw_spectrum(
                 Verdict::Inconclusive {
                     cause: crate::InconclusiveCause::SymmetryCoverage,
                     reason: "the local manifold calculation checks unweighted spectra only".into(),
+                },
+                report,
+            );
+        }
+        if verdict.is_pass() && (!model.dressed_probes.is_empty() || !effective.dressed.is_empty())
+        {
+            return (
+                Verdict::Inconclusive {
+                    cause: crate::InconclusiveCause::ManifoldDimension,
+                    reason: "the manifold spectrum alone does not verify dressed observables"
+                        .into(),
                 },
                 report,
             );
@@ -1565,6 +1651,10 @@ pub fn check_sw_spectrum(
             report,
         );
     }
+    if let Err(verdict) = probes::check(&layout, effective, &var_perm, &rays, &primes, &mut report)
+    {
+        return (verdict, report);
+    }
     (Verdict::Pass, report)
 }
 
@@ -1621,6 +1711,28 @@ mod tests {
             generator_poles: Vec::new(),
             cell: None,
         }
+    }
+
+    #[test]
+    fn dressing_is_checked_even_when_the_spectrum_is_unchanged() {
+        let hop = vec![term(1, &[0], &[1]), term(1, &[1], &[0])];
+        let mut m = model(2, hop.clone());
+        m.h0 = vec![term(1, &[0], &[0])];
+        let number = vec![(vec![0], m.h0.clone())];
+        m.dressed_probes.push(("N".into(), number.clone()));
+        let mut h = effective(&m, vec![]);
+        h.dressed.insert("N".into(), number);
+        assert!(matches!(check_sw_spectrum(&m, &h).0, Verdict::Fail(_)));
+        h.dressed.get_mut("N").unwrap().push((
+            vec![1],
+            hop.into_iter()
+                .map(|mut t| {
+                    t.coeff = -t.coeff;
+                    t
+                })
+                .collect(),
+        ));
+        assert!(check_sw_spectrum(&m, &h).0.is_pass());
     }
 
     #[test]

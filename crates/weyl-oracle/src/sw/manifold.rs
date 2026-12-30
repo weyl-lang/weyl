@@ -399,6 +399,7 @@ fn check_one(
     for (exponent, terms) in super::perturbation_terms(cx.model) {
         exponents.push(exponent);
         let mut cols = vec![Vec::new(); all.len()];
+        let mut leaked = HashMap::new();
         for t in terms {
             let Some(c) = coefficient(t, p, i_unit) else {
                 return Outcome::BadPrime;
@@ -411,11 +412,31 @@ fn check_one(
                     continue;
                 };
                 let Some(&row) = index.get(&image) else {
+                    if !cx.model.is_physical(|k| image.s[k] == 0) {
+                        let x = mul(c, k.residue(p), p);
+                        let slot = leaked.entry((col, image)).or_insert(0);
+                        *slot = add(*slot, if negative { (p - x) % p } else { x }, p);
+                    }
                     continue;
                 };
                 let x = mul(c, k.residue(p), p);
                 cols[col].push((row, if negative { (p - x) % p } else { x }));
             }
+        }
+        if let Some(((col, _), _)) = leaked.into_iter().filter(|(_, x)| *x != 0).min() {
+            return Outcome::Fail(fail(
+                name,
+                "a perturbation leaves the physical encoding".into(),
+                None,
+                OracleCounterexample::SwBlockViolation {
+                    violation: "perturbation_leaves_block".into(),
+                    monomial: None,
+                    order: None,
+                    block_dim: nd,
+                    state_bits: Some(all[col].describe(cx.model)),
+                    prime: p,
+                },
+            ));
         }
         v_cols.push(cols);
     }
@@ -438,9 +459,6 @@ fn check_one(
                     continue;
                 };
                 let x = mul(c, k.residue(p), p);
-                if !cx.model.is_physical(|k| image.s[k] == 0) {
-                    continue;
-                }
                 let x = if negative { (p - x) % p } else { x };
                 match index.get(&image) {
                     Some(&row) if row < nd => m[row * nd + col] = add(m[row * nd + col], x, p),
@@ -454,7 +472,9 @@ fn check_one(
         if let Some(((col, image), _)) = outside.into_iter().filter(|(_, x)| *x != 0).min() {
             let s = &d[col];
             let monomial = cx.effective.format_monomial(exponent);
-            let (violation, why) = if energy(&image) == e {
+            let (violation, why) = if !cx.model.is_physical(|k| image.s[k] == 0) {
+                ("effective_leaves_block", "leaves the physical encoding")
+            } else if energy(&image) == e {
                 (
                     "effective_leaves_block",
                     "couples states that H does not connect at this order",
@@ -519,7 +539,7 @@ fn check_one(
         let mut dressed = vec![vec![0u64; nd * nd]; order + 1];
         dressed[0] = identity_e.clone();
         for (degree, exponent, m) in &eff {
-            if *degree > order || *degree == 0 {
+            if *degree > order {
                 continue;
             }
             let weight = exponent
