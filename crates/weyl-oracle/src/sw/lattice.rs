@@ -1,7 +1,7 @@
 //! Independent linked-cluster check on a finite patch around cell zero.
 //!
-//! For on-site H₀ and pair interactions, an order n connected contribution
-//! spans at most n edges. Lift the periodic input edges by minimum image.
+//! Grow connected supports by total perturbative degree, closing each
+//! under H₀ at zero cost. Lift periodic interactions by minimum image.
 //! The ball of radius n therefore contains every contributing cluster meeting
 //! zero. Translation invariance lets us compare just the coefficients whose
 //! first occupied cell is zero, and the scalar density. This is the same
@@ -67,7 +67,7 @@ impl Word {
             .collect()
     }
 
-    fn map_sites(&mut self, f: impl Fn(Site) -> Site) {
+    fn map_sites(&mut self, mut f: impl FnMut(Site) -> Site) {
         for m in self
             .create
             .iter_mut()
@@ -121,9 +121,8 @@ fn widths(m: &FermiSwModel, sites: u32) -> Option<Widths> {
     (sites > 0 && counts.iter().all(|n| n.is_multiple_of(sites))).then(|| counts.map(|n| n / sites))
 }
 
-// Edge labels are the whole operator on the ordered endpoints, with
-// endpoint numbers 0 and 1. A loop holds the one-site terms, including H₀.
-type Graph = BTreeMap<(Site, Site), Operator>;
+// Each anchor stores all incident monomials in relative cell coordinates.
+type Graph = BTreeMap<Site, Operator>;
 
 fn graph(
     m: &FermiSwModel,
@@ -157,32 +156,42 @@ fn graph(
                 }
                 continue;
             }
-            if sites.len() > 2 || (bare && sites.len() > 1) {
-                return None;
-            }
-            for &a in &sites {
-                let b = sites.iter().copied().find(|&s| s != a).unwrap_or(a);
+            for &(x, y, a) in &sites {
+                let mut offsets = BTreeMap::new();
+                for &(u, v, b) in &sites {
+                    let mut d = (u - x, v - y, b);
+                    if let Some(l) = lattice {
+                        d = (delta(d.0, l.dims.0)?, delta(d.1, l.dims.1)?, b);
+                    }
+                    offsets.insert((u, v, b), d);
+                }
+                if let Some(l) = lattice {
+                    for &(u, v, _) in offsets.values() {
+                        if offsets.values().any(|&(i, j, _)| {
+                            2 * (i - u).abs() >= i64::from(l.dims.0)
+                                || 2 * (j - v).abs() >= i64::from(l.dims.1)
+                        }) {
+                            return None;
+                        }
+                    }
+                }
                 let mut label = word.clone();
-                label.map_sites(|p| (0, 0, u32::from(p != a)));
-                label.add(graph.entry((a, b)).or_default(), &powers, t.coeff.clone());
+                label.map_sites(|p| offsets[&p]);
+                label.add(
+                    graph.entry((x, y, a)).or_default(),
+                    &powers,
+                    t.coeff.clone(),
+                );
             }
         }
     }
     let Some(l) = lattice else { return Some(graph) };
     // Every displacement must occur with identical directed labels in
     // every cell. A half-period displacement has no unique lift.
-    let delta = |d: i64, n: u32| {
-        let n = i64::from(n);
-        let v = d.rem_euclid(n);
-        (2 * v != n).then_some(if 2 * v > n { v - n } else { v })
-    };
     let mut patch = Graph::new();
     let total = graph.len();
-    for (((x, y, a), (u, v, b)), op) in graph {
-        let key = (
-            (0, 0, a),
-            (delta(u - x, l.dims.0)?, delta(v - y, l.dims.1)?, b),
-        );
+    for ((_, _, a), op) in graph {
+        let key = (0, 0, a);
         if let Some(prev) = patch.insert(key, op)
             && prev != patch[&key]
         {
@@ -192,8 +201,31 @@ fn graph(
     (total == patch.len() * l.dims.0 as usize * l.dims.1 as usize).then_some(patch)
 }
 
-fn edge(host: &Graph, a: Site, b: Site) -> Option<&Operator> {
-    host.get(&((0, 0, a.2), (b.0 - a.0, b.1 - a.1, b.2)))
+fn delta(d: i64, n: u32) -> Option<i64> {
+    let n = i64::from(n);
+    if n == 0 {
+        return None;
+    }
+    let v = d.rem_euclid(n);
+    (2 * v != n).then_some(if 2 * v > n { v - n } else { v })
+}
+
+fn induced(graph: &Graph, image: &[Site]) -> Operator {
+    let mut op = Operator::new();
+    let &(x, y, a) = image.last().unwrap();
+    for ((e, w), c) in graph.get(&(0, 0, a)).into_iter().flatten() {
+        let mut word = w.clone();
+        let mut complete = true;
+        word.map_sites(|(dx, dy, b)| {
+            let j = image.iter().position(|s| *s == (x + dx, y + dy, b));
+            complete &= j.is_some();
+            (0, 0, j.unwrap_or_default() as u32)
+        });
+        if complete {
+            word.add(&mut op, e, c.clone());
+        }
+    }
+    op
 }
 
 // Backtrack over site bijections, rejecting a partial map at its first
@@ -208,25 +240,24 @@ fn embed(
     if image.len() == sites.len() {
         return Ok(true);
     }
-    let i = (0, 0, image.len() as u32);
+    let expected = induced(
+        local,
+        &(0..=image.len() as u32)
+            .map(|i| (0, 0, i))
+            .collect::<Vec<_>>(),
+    );
     for &p in sites {
         *budget = budget
             .checked_sub(1)
             .ok_or(InconclusiveCause::ResourceLimit)?;
-        if image.contains(&p) || edge(host, p, p) != local.get(&(i, i)) {
+        if image.contains(&p) {
             continue;
         }
-        if image
-            .iter()
-            .enumerate()
-            .all(|(j, &q)| edge(host, p, q) == local.get(&(i, (0, 0, j as u32))))
-        {
-            image.push(p);
-            if embed(host, sites, local, image, budget)? {
-                return Ok(true);
-            }
-            image.pop();
+        image.push(p);
+        if induced(host, image) == expected && embed(host, sites, local, image, budget)? {
+            return Ok(true);
         }
+        image.pop();
     }
     Ok(false)
 }
@@ -236,30 +267,44 @@ fn embed(
 /// weight one after counting all its supersets, including repeated translates.
 fn multiplicities(host: &Graph, per_cell: u32, order: u32) -> Option<BTreeMap<Vec<Site>, i64>> {
     let mut counts = BTreeMap::new();
-    let mut level: BTreeSet<_> = (0..per_cell).map(|s| vec![(0, 0, s)]).collect();
-    for _ in 0..order {
-        let mut next = BTreeSet::new();
-        for set in level {
-            for &(x, y, s) in &set {
-                for &((_, _, a), (dx, dy, b)) in host.keys() {
+    let mut queue: BTreeSet<_> = (0..per_cell).map(|s| (0u32, vec![(0, 0, s)])).collect();
+    let mut seen = BTreeSet::new();
+    while let Some((cost, set)) = queue.pop_first() {
+        if !seen.insert(set.clone()) {
+            continue;
+        }
+        let mut closed = true;
+        'grow: for &(x, y, s) in &set {
+            for (powers, word) in host.get(&(0, 0, s)).into_iter().flat_map(|op| op.keys()) {
+                let step = degree(powers);
+                if step > order - cost {
+                    continue;
+                }
+                let mut grown = set.clone();
+                for (dx, dy, b) in word.sites() {
                     let p = (x + dx, y + dy, b);
-                    if a != s || set.contains(&p) {
-                        continue;
-                    }
-                    let mut grown = set.clone();
-                    grown.push(p);
-                    origin(&mut grown);
-                    next.insert(grown);
-                    if counts.len() + next.len() > 4096 {
-                        return None;
+                    if !grown.contains(&p) {
+                        grown.push(p);
                     }
                 }
+                if grown.len() == set.len() {
+                    continue;
+                }
+                if grown.len() > 16 || queue.len() + seen.len() > 8192 {
+                    return None;
+                }
+                origin(&mut grown);
+                queue.insert((cost + step, grown));
+                if step == 0 {
+                    closed = false;
+                    break 'grow;
+                }
             }
-            counts.insert(set, 1);
         }
-        level = next;
+        if closed {
+            counts.insert(set, 1i64);
+        }
     }
-    counts.extend(level.into_iter().map(|s| (s, 1)));
     let mut sets: Vec<_> = counts.keys().cloned().collect();
     sets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for set in sets {
@@ -276,7 +321,7 @@ fn multiplicities(host: &Graph, per_cell: u32, order: u32) -> Option<BTreeMap<Ve
                 .collect();
             origin(&mut part);
             if let Some(k) = counts.get_mut(&part) {
-                *k -= n;
+                *k = k.checked_sub(n)?;
             }
         }
     }
@@ -299,9 +344,6 @@ fn compare(
         .ok_or(ResourceLimit)?;
     if order > 8 || sites > 4096 || l.per_cell > 32 || clusters.len() > 4096 {
         return Err(ResourceLimit);
-    }
-    if !m.higher.is_empty() {
-        return Err(Unsupported);
     }
     let w = widths(m, sites).ok_or(Unsupported)?;
     // A finite local space may use several spin bits and exclude some
@@ -340,7 +382,6 @@ fn compare(
             || h.order < order
             || h.vars != published.vars
             || model.kind != m.kind
-            || !model.higher.is_empty()
             || !model.perturbations.iter().map(|p| &p.0).eq(&published.vars)
         {
             return Err(MissingInput);
@@ -356,9 +397,16 @@ fn compare(
         if n == 0 {
             continue;
         }
-        if set.len() == 1
-            && !edge(&host, set[0], set[0]).is_some_and(|op| op.keys().any(|(e, _)| degree(e) > 0))
-        {
+        if !set.iter().any(|&(x, y, a)| {
+            host.get(&(0, 0, a)).is_some_and(|op| {
+                op.keys().any(|(e, w)| {
+                    (1..=order).contains(&degree(e))
+                        && w.sites()
+                            .iter()
+                            .all(|&(dx, dy, b)| set.contains(&(x + dx, y + dy, b)))
+                })
+            })
+        }) {
             continue;
         }
         let mut image = Vec::new();
@@ -445,7 +493,7 @@ pub fn check_lattice_assembly(
                     InconclusiveCause::MissingInput =>
                         "missing matching finite cluster or cell data",
                     _ =>
-                        "expected uniform sites, on-site H₀ and linear one- or two-site interactions with unambiguous periodic displacements",
+                        "expected uniform sites and interactions with unambiguous periodic displacements",
                 }
             ),
         },
