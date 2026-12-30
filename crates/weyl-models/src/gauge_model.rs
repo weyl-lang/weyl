@@ -2762,7 +2762,50 @@ impl GaugeProgram {
         let name = head.to_string();
         let lattice = self.names.lattice.clone().unwrap_or_default();
         let group = self.names.group.clone();
-        let mut lines = Vec::new();
+        let mut definitions = Vec::new();
+        let mut emit = |base: &str,
+                        param: Option<&String>,
+                        cell: Option<(&str, CellKind)>,
+                        boundary_only,
+                        body,
+                        text: String| {
+            let def = Def {
+                base: base.into(),
+                sup: param.cloned().map_or(DefSup::None, DefSup::Param),
+                cell: cell.map(|(v, k)| (v.to_string(), k)),
+                boundary_only,
+                body,
+                span,
+            };
+            definitions.push((def, text));
+        };
+        let reference = |base: &str, sub: &str, arg: Option<&String>| Expr::Ref {
+            base: base.into(),
+            sub: Some(sub.into()),
+            sup: arg.map(|a| Sup::Arg(GroupTerm::var(a))),
+        };
+        let sum = |binder, body| Expr::Sum {
+            binders: vec![binder],
+            body: Box::new(body),
+        };
+        let elements = |var: &str, domain: &str| Binder::Element {
+            var: var.into(),
+            domain: domain.into(),
+        };
+        let cells = |var: &str, on_boundary| Binder::Cell {
+            var: var.into(),
+            on_boundary,
+        };
+        let average = |domain: &str, element: &String, vertex: &str| {
+            Expr::Mul(vec![
+                Expr::InvCard(domain.into()),
+                sum(
+                    elements(element, domain),
+                    reference(vertex, "v", Some(element)),
+                ),
+            ])
+        };
+        let v = Some(("v", CellKind::Vertex));
         let fresh = |base: &str| {
             let mut id = format!("{name}{base}");
             while reserved.contains(&id)
@@ -2817,34 +2860,72 @@ impl GaugeProgram {
                 .boundary
                 .as_ref()
                 .map_or("v".to_owned(), |b| format!("{{v ∉ {b}}}"));
-            lines.extend([
-                (
-                    format!("{left}^{element}"),
-                    format!("Σ_{{{label} ∈ {group}}} |{element} {label}⟩⟨{label}|"),
-                ),
-                (
-                    format!("{right}^{element}"),
-                    format!("Σ_{{{label} ∈ {group}}} |{label} {element}⁻¹⟩⟨{label}|"),
-                ),
-                (
-                    format!("{vertex}_v^{element}"),
-                    format!(
-                        "∏_{{l out of v}} {left}^{element}_l · ∏_{{l into v}} {right}^{element}_l"
+            let g = GroupTerm::var(&element);
+            let h = GroupTerm::var(&label);
+            let translation = |image| sum(elements(&label, &group), Expr::KetBra(image, h.clone()));
+            emit(
+                &left,
+                Some(&element),
+                None,
+                false,
+                translation(g.clone().times(h.clone())),
+                format!("Σ_{{{label} ∈ {group}}} |{element} {label}⟩⟨{label}|"),
+            );
+            emit(
+                &right,
+                Some(&element),
+                None,
+                false,
+                translation(h.clone().times(g.inv())),
+                format!("Σ_{{{label} ∈ {group}}} |{label} {element}⁻¹⟩⟨{label}|"),
+            );
+            let prod = |base: &str, outgoing| Expr::Prod {
+                var: "l".into(),
+                outgoing,
+                of: "v".into(),
+                body: Box::new(reference(base, "l", Some(&element))),
+            };
+            emit(
+                &vertex,
+                Some(&element),
+                v,
+                false,
+                Expr::Mul(vec![prod(&left, true), prod(&right, false)]),
+                format!("∏_{{l out of v}} {left}^{element}_l · ∏_{{l into v}} {right}^{element}_l"),
+            );
+            emit(
+                &star,
+                None,
+                v,
+                false,
+                average(&group, &element, &vertex),
+                format!("1/|{group}| Σ_{{{element} ∈ {group}}} {vertex}_v^{element}"),
+            );
+            emit(
+                &flux,
+                None,
+                Some(("p", CellKind::Plaquette)),
+                false,
+                Expr::Holonomy("p".into()),
+                "projector onto holonomy(∂p) = 1".into(),
+            );
+            emit(
+                &name,
+                None,
+                None,
+                false,
+                Expr::Add(vec![
+                    (
+                        true,
+                        sum(
+                            cells("v", self.names.boundary.as_ref().map(|_| false)),
+                            reference(&star, "v", None),
+                        ),
                     ),
-                ),
-                (
-                    format!("{star}_v"),
-                    format!("1/|{group}| Σ_{{{element} ∈ {group}}} {vertex}_v^{element}"),
-                ),
-                (
-                    format!("{flux}_p"),
-                    "projector onto holonomy(∂p) = 1".into(),
-                ),
-                (
-                    name.clone(),
-                    format!("− Σ_{bulk_vertices} {star}_v − Σ_p {flux}_p"),
-                ),
-            ]);
+                    (true, sum(cells("p", None), reference(&flux, "p", None))),
+                ]),
+                format!("− Σ_{bulk_vertices} {star}_v − Σ_p {flux}_p"),
+            );
             action = Some(vertex);
         } else if let Some(body) = body
             && let Some(parsed) = boundary_construction(body)
@@ -2879,12 +2960,55 @@ impl GaugeProgram {
             let delta = fresh("Delta");
             let edge = fresh("Edge");
             let element = fresh("Element");
-            lines.extend([
-                (format!("{star}_v"),format!("1/|{subgroup}| Σ_{{{element} ∈ {subgroup}}} {vertex}_v^{element} for v ∈ vertices({boundary})")),
-                (format!("{delta}^{element}"),format!("|{element}⟩⟨{element}|")),
-                (format!("{edge}_l"),format!("Σ_{{{element} ∈ {subgroup}}} {delta}^{element}_l for l ∈ edges({boundary})")),
-                (name.clone(),format!("Σ_{{v ∈ {boundary}}} {star}_v + Σ_{{l ∈ {boundary}}} {edge}_l")),
-            ]);
+            emit(
+                &star,
+                None,
+                v,
+                true,
+                average(subgroup, &element, vertex),
+                format!(
+                    "1/|{subgroup}| Σ_{{{element} ∈ {subgroup}}} {vertex}_v^{element} for v ∈ vertices({boundary})"
+                ),
+            );
+            let g = GroupTerm::var(&element);
+            emit(
+                &delta,
+                Some(&element),
+                None,
+                false,
+                Expr::KetBra(g.clone(), g),
+                format!("|{element}⟩⟨{element}|"),
+            );
+            emit(
+                &edge,
+                None,
+                Some(("l", CellKind::Edge)),
+                true,
+                sum(
+                    elements(&element, subgroup),
+                    reference(&delta, "l", Some(&element)),
+                ),
+                format!(
+                    "Σ_{{{element} ∈ {subgroup}}} {delta}^{element}_l for l ∈ edges({boundary})"
+                ),
+            );
+            emit(
+                &name,
+                None,
+                None,
+                false,
+                Expr::Add(vec![
+                    (
+                        false,
+                        sum(cells("v", Some(true)), reference(&star, "v", None)),
+                    ),
+                    (
+                        false,
+                        sum(cells("l", Some(true)), reference(&edge, "l", None)),
+                    ),
+                ]),
+                format!("Σ_{{v ∈ {boundary}}} {star}_v + Σ_{{l ∈ {boundary}}} {edge}_l"),
+            );
             verify_boundary = Some((subgroup.to_owned(), vertex.clone()));
         } else {
             return self
@@ -2892,40 +3016,17 @@ impl GaugeProgram {
                 .map(|_| ())
                 .map_err(err);
         }
-        let expansion = lines
+        let expansion = definitions
             .iter()
-            .map(|(lhs, rhs)| format!("define {lhs} ≔ {rhs}"))
+            .map(|(def, rhs)| format!("define {} ≔ {rhs}", def.head()))
             .collect::<Vec<_>>()
             .join("\n");
-        let generated = weyl_syntax::parse(&expansion, span.file);
         let start = self.defs.len();
-        let mut read = 0;
-        for core in generated
-            .syntax()
-            .children()
-            .iter()
-            .filter_map(weyl_syntax::ast::statement::definition)
-        {
-            let defined = match core.heads.as_slice() {
-                [head] => self.define_core(
-                    &head.term,
-                    &crate::hir::definition_form(&core.body),
-                    core.family.as_ref().map(crate::hir::family_index).as_ref(),
-                    span,
-                ),
-                _ => Err("a core definition defines one name".to_string()),
-            };
-            if let Err(e) = defined {
+        for (def, _) in definitions {
+            if let Err(e) = self.insert_def(def) {
                 self.defs.truncate(start);
                 return Err(err(e));
             }
-            read += 1;
-        }
-        if read != lines.len() {
-            self.defs.truncate(start);
-            return Err(err(format!(
-                "the core terms of `{name}` do not read as definitions"
-            )));
         }
         if let Some(vertex) = action {
             let symmetry = weyl_types::ModelGroup::Named {
@@ -3047,15 +3148,18 @@ impl GaugeProgram {
                 body,
                 span,
             };
-            let mut elems: Vec<String> = match &def.sup {
-                DefSup::Param(p) => vec![p.clone()],
-                _ => Vec::new(),
-            };
-            let mut cells: Vec<(String, CellKind)> = def.cell.iter().cloned().collect();
-            self.resolve(&def.body, &mut elems, &mut cells, def.cell.is_none())?;
             Ok(def)
         })();
-        let def = parsed?;
+        self.insert_def(parsed?)
+    }
+
+    fn insert_def(&mut self, def: Def) -> Result<usize, String> {
+        let mut elems: Vec<String> = match &def.sup {
+            DefSup::Param(p) => vec![p.clone()],
+            _ => Vec::new(),
+        };
+        let mut cells: Vec<(String, CellKind)> = def.cell.iter().cloned().collect();
+        self.resolve(&def.body, &mut elems, &mut cells, def.cell.is_none())?;
         if self.defs.iter().any(|d| {
             d.base == def.base
                 && (d.sup == def.sup
