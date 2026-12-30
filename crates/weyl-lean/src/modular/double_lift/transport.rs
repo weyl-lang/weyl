@@ -56,20 +56,30 @@ fn fourier(
     split: &Splitting,
     from: (usize, &VerifiedLagrangian),
     to: (usize, &VerifiedLagrangian),
-) -> Option<()> {
+) -> Result<Option<()>, String> {
     let size = group.order as usize;
     let n = split.n;
     let (a, src) = from;
     let (b, dst) = to;
-    let (h, psi) = src.subgroup_witness.as_ref()?;
-    let (k, theta) = dst.subgroup_witness.as_ref()?;
+    let (h, psi) = src
+        .subgroup_witness
+        .as_ref()
+        .ok_or("missing source witness")?;
+    let (k, theta) = dst
+        .subgroup_witness
+        .as_ref()
+        .ok_or("missing target witness")?;
     let partial::Intertwiner {
         level,
         forward,
         backward,
-    } = partial::intertwiner(group, split, (h, psi), (k, theta))?;
-    emit_basis(source, "src", a, group, h, &basis(group, h))?;
-    emit_basis(source, "dst", b, group, k, &basis(group, k))?;
+    } = match partial::intertwiner(group, split, (h, psi), (k, theta)) {
+        weyl_topo::lift::Search::Found(value) => value,
+        weyl_topo::lift::Search::Skipped(reason) => return Err(reason.to_string()),
+        weyl_topo::lift::Search::Exhausted => return Ok(None),
+    };
+    emit_basis(source, "src", a, group, h, &basis(group, h)).ok_or("invalid source basis")?;
+    emit_basis(source, "dst", b, group, k, &basis(group, k)).ok_or("invalid destination basis")?;
     source.push_str("namespace Level\n");
     complex_root(source, n * level);
     source.push_str("end Level\n");
@@ -104,7 +114,7 @@ theorem transport : Nonempty (Mon.mk Induced{b}.data.A.X ≅
     Level.relation"#
     )
     .unwrap();
-    Some(())
+    Ok(Some(()))
 }
 
 fn automorphism(
@@ -290,7 +300,7 @@ theorem columns : ∀ i, Induced{a}.v i = Induced{b}.v (image i) := by decide +k
             .unwrap();
             let ok = match self.change {
                 Change::Relabel(f) => automorphism(&mut extra, group, f, category.n, from, to),
-                Change::Fourier(split) => fourier(&mut extra, group, split, from, to),
+                Change::Fourier(split) => fourier(&mut extra, group, split, from, to)?,
                 Change::Twist(omega) => twist(&mut extra, group, omega, category.n, from, to),
             };
             if ok.is_none() {

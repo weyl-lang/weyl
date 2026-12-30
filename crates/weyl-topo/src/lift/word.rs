@@ -113,15 +113,14 @@ fn discover_with_limit(
             word: vec![0],
         });
     }
-    let fourier = partial::splittings(&d.group, d.n)
-        .into_iter()
-        .filter_map(|split| {
-            let image = split.image(d, chars)?;
-            Some(Step {
-                change: Change::Fourier(split),
-                image,
-            })
-        });
+    let (splittings, pairing_limit) = partial::splittings(&d.group, d.n);
+    let fourier = splittings.into_iter().filter_map(|split| {
+        let image = split.image(d, chars)?;
+        Some(Step {
+            change: Change::Fourier(split),
+            image,
+        })
+    });
     let twists = c.lagrangians.iter().filter_map(|a| {
         let (h, psi) = a.subgroup_witness.as_ref()?;
         let (twist, image) = d.cocycle_image(h, psi)?;
@@ -132,7 +131,7 @@ fn discover_with_limit(
     });
     let mut generators: Vec<Step> = fourier.chain(twists).collect();
     if generators.is_empty() {
-        return Search::Exhausted;
+        return Search::missing(pairing_limit);
     }
     let skipped = match relabellings_with_limit(d, chars, limit) {
         Search::Found(m) => {
@@ -145,7 +144,7 @@ fn discover_with_limit(
     let word = match shortest_word(&generators, p) {
         Search::Found(w) => w,
         Search::Skipped(r) => return Search::Skipped(r),
-        Search::Exhausted => return Search::missing(skipped),
+        Search::Exhausted => return Search::missing(skipped.or(pairing_limit)),
     };
     let mut used = word.clone();
     used.sort_unstable();
@@ -204,7 +203,7 @@ mod tests {
             unreachable!()
         };
         let chars = d.creating_rows();
-        let mut p = partial::splittings(&d.group, d.n)[0]
+        let mut p = partial::splittings(&d.group, d.n).0[0]
             .image(d, &chars)
             .unwrap();
         let Search::Found(lift) = discover_with_limit(&c, d, &chars, &p, 1) else {

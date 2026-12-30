@@ -182,7 +182,8 @@ fn relabelled_modular_tables_disagree_with_the_input_witnesses() {
         }
         let result = check_category(&category, &[]);
         assert!(
-            matches!(result, Err(Failure::Refuted(_))),
+            // The category was generated from the origin, not submitted as a claim.
+            matches!(result, Err(Failure::NotRun(ref reason)) if reason.contains("is false")),
             "{}: {result:?}",
             category.name
         );

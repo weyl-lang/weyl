@@ -860,6 +860,7 @@ fn verify_file(project: &LeanProject, file: &Certificate) -> Result<(), Failure>
 /// Construction certificates never enter either list.
 #[derive(Default)]
 struct Checks {
+    consequences: Vec<(String, String)>,
     witnesses: Vec<(String, String)>,
     submitted: Vec<(String, String)>,
 }
@@ -874,6 +875,10 @@ impl Checks {
     fn emit_witnesses(&self, source: &mut String, names: &mut Vec<String>) {
         for (name, goal) in &self.witnesses {
             decide(source, names, name.clone(), goal);
+        }
+        for (name, proof) in &self.consequences {
+            writeln!(source, "def {name} := {proof}\n#print axioms {name}").unwrap();
+            names.push(name.clone());
         }
     }
     fn emit(&self, source: &mut String, names: &mut Vec<String>) {
@@ -1010,9 +1015,10 @@ fn process_constructions(
 fn report_skips(checks: &mut [weyl_core::LeanCheck], skipped: Vec<(usize, SkipReason)>) {
     for (i, reason) in skipped {
         if !checks[i].open.is_empty() {
-            checks[i]
-                .open
-                .push(format!("symmetry search skipped: {reason}"));
+            checks[i].open.push(match reason {
+                SkipReason::Other(message) => message,
+                _ => format!("symmetry search skipped: {reason}"),
+            });
         }
     }
 }
@@ -1058,7 +1064,7 @@ fn prepare(
         source.push_str(include_str!("../../../lean/ExchangeCheck.lean"));
         let vectors = restriction::listed(category);
         writeln!(source, "def listed : List (Array Nat) := [{vectors}]").unwrap();
-        checks.submitted("listedValid".into(), "listed.all table.boundary");
+        checks.witness("listedValid".into(), "listed.all table.boundary");
         checks.submitted("noExchange".into(), "table.noExchange listed");
     }
     let mut branching_checks = false;
@@ -1239,7 +1245,7 @@ fn certify_metric(
         "import WeylLib.MetricGroup\nset_option maxHeartbeats 8000000\ndef phases : Array (Nat × Nat) := {phases}\ndef product : Array (Array Nat) := {product}\n"
     );
     let mut checks = Checks::default();
-    checks.submitted(
+    checks.witness(
         "metricGroup".into(),
         "WeylLib.MetricGroup.metric phases product",
     );

@@ -127,4 +127,30 @@ def Twist.trivializes (t : Twist) (sub : Array Nat) (den : Nat) (psi : Array Nat
         ((f b c + f a bc)*t.den) % (den*t.den) ==
           ((f ab c + f a b)*t.den + t.phase sub[a]! sub[b]! sub[c]!*den) % (den*t.den)
 
+theorem words_sound {n d : Nat} {f : List Nat → Bool} (h : words n d f = true)
+    (xs : List Nat) (len : xs.length = d) (small : ∀ x ∈ xs, x < n) : f xs = true := by
+  induction xs generalizing d f with
+  | nil => subst d; exact h
+  | cons x xs ih =>
+    subst d
+    simp only [List.length_cons, words, List.all_eq_true, List.mem_range] at h
+    exact ih (h x (small x List.mem_cons_self)) rfl
+      (fun y hy => small y (List.mem_cons_of_mem x hy))
+
+/-- The degree-three checker entails the pentagon on raw numerator entries. -/
+theorem Twist.pentagon (t : Twist) (h : t.valid = true) :
+    ∀ a < t.n, ∀ b < t.n, ∀ c < t.n, ∀ d < t.n,
+      (t.phase b c d + t.phase a (t.mul b c) d + t.phase a b c) % t.den =
+      (t.phase (t.mul a b) c d + t.phase a b (t.mul c d)) % t.den := by
+  simp only [valid, closed, Bool.and_eq_true, allFour, List.all_eq_true,
+    List.mem_range, barThree, beq_iff_eq] at h
+  have range := (Bool.and_eq_true _ _).mp h.1.2 |>.1
+  intro a ha b hb c hc d hd
+  have e := h.2 a ha b hb c hc d hd
+  simp only [t.digit_eq range] at e
+  have lookup (i : Nat) : t.values[i]! = t.values[i]?.getD 0 := by
+    rw [getElem!_def]
+    cases t.values[i]? <;> rfl
+  simpa only [phase, lookup] using e
+
 end ModularCheck

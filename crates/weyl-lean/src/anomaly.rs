@@ -72,5 +72,7 @@ pub fn check(
             omega.degree
         ),
     );
+    source.push_str("def anomalyLaws := ModularCheck.Twist.pullback_sound anomalyPullback\n#print axioms anomalyLaws\n");
+    names.push("anomalyLaws".into());
     LeanProject::discover().certify(&source, &names)
 }

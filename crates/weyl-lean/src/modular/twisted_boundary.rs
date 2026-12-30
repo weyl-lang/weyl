@@ -218,7 +218,7 @@ fn non_pointed<P: Emit>(
     let symmetry_only = !claims.is_empty()
         && claims
             .iter()
-            .all(|c| matches!(c, ModularClaim::Symmetry(_) | ModularClaim::NotSymmetry(_)));
+            .all(|c| matches!(c, ModularClaim::Symmetry(_)));
     source.push_str("set_option Elab.async false\n");
     let bulk = P::realize(&mut source, d, symmetry_only);
     let (mut names, mut facts) =
@@ -324,6 +324,13 @@ fn boundaries(
                     format!("Subgroup{i}.modules"),
                     crate::modular::Context::Subgroup,
                 );
+            } else {
+                facts.skipped.push((
+                    i,
+                    super::SkipReason::Other(
+                        "non-electric twisted boundary has no subgroup module witness".into(),
+                    ),
+                ));
             }
             continue;
         }

@@ -1,5 +1,6 @@
 //! Partial Fourier duality of an untwisted double along a split abelian normal subgroup
 //! with an invariant nondegenerate symmetric pairing.
+use super::{Search, SkipReason};
 use crate::{Cocycle, RibbonElement, double::DoubleCharacters};
 use weyl_group::FinGroup;
 use weyl_num::{Cyclotomic, Rational};
@@ -77,9 +78,10 @@ fn powers(n: u32, scale: &Rational) -> Vec<Cyclotomic> {
 /// One pairing for every proper abelian normal subgroup that has a complement. Another
 /// complement, or another pairing of the same subgroup and complement, differs by an
 /// automorphism of the group, which the word search supplies.
-pub fn splittings(g: &FinGroup, n: u32) -> Vec<Splitting> {
+pub fn splittings(g: &FinGroup, n: u32) -> (Vec<Splitting>, Option<SkipReason>) {
     let subgroups = g.subgroups();
-    subgroups
+    let mut skipped = None;
+    let found = subgroups
         .iter()
         .filter(|a| {
             a.len() > 1
@@ -100,18 +102,19 @@ pub fn splittings(g: &FinGroup, n: u32) -> Vec<Splitting> {
                 }
             }
             Some(Splitting {
-                exponents: pairing(g, a, n)?,
+                exponents: pairing(g, a, n, &mut skipped)?,
                 proj,
                 n,
                 kernel: a.clone(),
             })
         })
-        .collect()
+        .collect();
+    (found, skipped)
 }
 
 /// A nondegenerate symmetric bicharacter of `a` that conjugation by `g` preserves, found
 /// among its values on generators.
-fn pairing(g: &FinGroup, a: &[u32], n: u32) -> Option<Vec<u32>> {
+fn pairing(g: &FinGroup, a: &[u32], n: u32, skipped: &mut Option<SkipReason>) -> Option<Vec<u32>> {
     let size = g.order as usize;
     let mut generators: Vec<u32> = Vec::new();
     while let Some(x) = a
@@ -147,8 +150,8 @@ fn pairing(g: &FinGroup, a: &[u32], n: u32) -> Option<Vec<u32>> {
         .collect();
     let count = entries
         .iter()
-        .try_fold(1u64, |c, e| c.checked_mul(u64::from(e.2)))?;
-    (0..count.min(MAX_PAIRINGS)).find_map(|mut code| {
+        .fold(1u64, |c, e| c.saturating_mul(u64::from(e.2)));
+    let found = (0..count.min(MAX_PAIRINGS)).find_map(|mut code| {
         let mut matrix = vec![0u32; rank * rank];
         for &(i, j, order) in &entries {
             let value = (code % u64::from(order)) as u32 * (n / order);
@@ -179,7 +182,11 @@ fn pairing(g: &FinGroup, a: &[u32], n: u32) -> Option<Vec<u32>> {
                 })
             });
         valid.then_some(table)
-    })
+    });
+    if found.is_none() && count > MAX_PAIRINGS {
+        *skipped = Some(SkipReason::PairingLimit(MAX_PAIRINGS));
+    }
+    found
 }
 
 /// The number of values a bicharacter can take on two elements.
@@ -385,9 +392,9 @@ pub fn intertwiner(
     split: &Splitting,
     (h, psi): (&[u32], &Cocycle),
     (k, theta): (&[u32], &Cocycle),
-) -> Option<Intertwiner> {
-    (1..=MAX_LEVEL).find_map(|level| {
-        let n = split.n * level;
+) -> Search<Intertwiner> {
+    let found = (1..=MAX_LEVEL).find_map(|level| {
+        let n = split.n.checked_mul(level)?;
         let fine = Splitting {
             exponents: split.exponents.iter().map(|e| e * level).collect(),
             n,
@@ -401,7 +408,11 @@ pub fn intertwiner(
             forward,
             backward,
         })
-    })
+    });
+    found.map_or(
+        Search::Skipped(SkipReason::IntertwinerLevelLimit(MAX_LEVEL)),
+        Search::Found,
+    )
 }
 
 fn matrices(
@@ -651,10 +662,9 @@ mod tests {
             (FinGroup::dihedral(4), vec![4, 4, 4]),
             (FinGroup::quaternion(), vec![]),
         ] {
-            let mut sizes: Vec<_> = splittings(&group, group.exponent())
-                .iter()
-                .map(|s| s.kernel.len())
-                .collect();
+            let (found, skipped) = splittings(&group, group.exponent());
+            assert_eq!(skipped, None);
+            let mut sizes: Vec<_> = found.iter().map(|s| s.kernel.len()).collect();
             sizes.sort_unstable();
             assert_eq!(sizes, expected, "{}", group.name);
         }

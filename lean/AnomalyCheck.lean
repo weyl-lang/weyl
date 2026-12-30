@@ -39,4 +39,14 @@ def Twist.pullback (ir uv pulled p : Twist) (d : Nat) (φ : Array Nat) : Bool :=
   pulled.den == ir.den && pulled.equivalent uv p d && pulled.normal d &&
   words uv.n d fun xs => pulled.atWord xs == ir.atWord (xs.map fun x => φ[x]!)
 
+theorem Twist.pullback_sound {ir uv pulled p : Twist} {d : Nat} {φ : Array Nat}
+    (h : ir.pullback uv pulled p d φ = true) :
+    (∀ x < uv.n, ∀ y < uv.n, φ[uv.mul x y]! = ir.mul φ[x]! φ[y]!) ∧
+    (∀ xs : List Nat, xs.length = d → (∀ x ∈ xs, x < uv.n) →
+      pulled.atWord xs = ir.atWord (xs.map fun x => φ[x]!)) := by
+  simp only [pullback, Bool.and_eq_true, List.all_eq_true, List.mem_range, beq_iff_eq] at h
+  refine ⟨h.1.1.1.1.2, ?_⟩
+  intro xs len small
+  exact beq_iff_eq.mp (words_sound h.2 xs len small)
+
 end ModularCheck

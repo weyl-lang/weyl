@@ -877,13 +877,17 @@ pub(super) fn proofs(
     let ModularOrigin::Chiral(data) = &category.origin else {
         return Ok(vec![]);
     };
-    if claims.is_empty()
-        || data.has_multiplicities()
-        || data.simples() == 0
-        || data.simples() > 4
-        || (0..data.simples()).any(|a| data.dual(a) != a)
-    {
+    if claims.is_empty() {
         return Ok(vec![]);
+    }
+    if data.has_multiplicities() || data.simples() == 0 {
+        return Err("the chiral certificate requires nonempty multiplicity-free channels".into());
+    }
+    if (0..data.simples()).any(|a| data.dual(a) != a) {
+        return Err("the diagonal chiral certificate requires self-dual simple objects".into());
+    }
+    if data.simples().checked_pow(6).is_none_or(|n| n > 1_000_000) {
+        return Err("chiral associator table exceeds the million-entry certificate budget".into());
     }
     let r = data.simples();
     if category.dims.len() != r * r || category.t.len() != r * r {

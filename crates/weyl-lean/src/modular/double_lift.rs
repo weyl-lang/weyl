@@ -451,6 +451,7 @@ mod tests {
             Some(d.cocycle_image(h, psi)?.1)
         });
         let generators: Vec<_> = partial::splittings(&d.group, d.n)
+            .0
             .iter()
             .map(|s| {
                 s.image(d, chars)
@@ -512,13 +513,15 @@ mod tests {
             };
             let w = witnesses(&c);
             let chars = &w.double_characters().unwrap().ribbons;
-            for split in partial::splittings(&d.group, d.n) {
+            for split in partial::splittings(&d.group, d.n).0 {
                 let image = split.image(d, chars).unwrap();
                 for (a, b) in c.boundary_action(&image).into_iter().enumerate() {
                     let (h, psi) = c.lagrangians[a].subgroup_witness.as_ref().unwrap();
                     let (k, theta) = c.lagrangians[b].subgroup_witness.as_ref().unwrap();
                     assert!(
-                        partial::intertwiner(&d.group, &split, (h, psi), (k, theta)).is_some(),
+                        partial::intertwiner(&d.group, &split, (h, psi), (k, theta))
+                            .found()
+                            .is_some(),
                         "{}: A = {:?}, {h:?} to {k:?}",
                         c.name,
                         split.kernel
@@ -678,6 +681,7 @@ end"#
         let w = witnesses(&c);
         let chars = &w.double_characters().unwrap().ribbons;
         let p = partial::splittings(&d.group, d.n)
+            .0
             .iter()
             .filter(|s| s.kernel.iter().all(|&x| d.group.element_order(x) <= 2))
             .map(|s| s.image(d, chars).unwrap())

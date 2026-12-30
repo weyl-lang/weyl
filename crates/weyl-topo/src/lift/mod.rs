@@ -19,6 +19,8 @@ use weyl_num::Cyclotomic;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
+    PairingLimit(u64),
+    IntertwinerLevelLimit(u32),
     AutomorphismLimit(usize),
     CocycleLimit(usize),
     RootExtensionUnsupported { step: u32 },
@@ -29,6 +31,10 @@ pub enum SkipReason {
 impl std::fmt::Display for SkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::PairingLimit(n) => write!(f, "pairing search limited to {n} matrices"),
+            Self::IntertwinerLevelLimit(n) => {
+                write!(f, "intertwiner search limited to root level {n}")
+            }
             Self::AutomorphismLimit(n) => write!(f, "automorphism limit of {n} exceeded"),
             Self::CocycleLimit(n) => write!(f, "cocycle class limit of {n} exceeded"),
             Self::RootExtensionUnsupported { step } => {
