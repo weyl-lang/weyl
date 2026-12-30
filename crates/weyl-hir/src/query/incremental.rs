@@ -425,7 +425,11 @@ impl IncrementalDb {
             }
         }
         if elab.has_transient_host_result {
-            graph.previous = None;
+            *graph = Default::default();
+            self.check_memo.borrow_mut().retain(|(f, _), _| *f != file);
+            self.syndrome_memo
+                .borrow_mut()
+                .retain(|(f, _, _), _| *f != file);
             self.elab_memo.borrow_mut().remove(&file);
             return elab;
         }

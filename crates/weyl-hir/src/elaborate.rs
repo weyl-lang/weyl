@@ -73,6 +73,7 @@ pub struct ElaborationArtifacts {
     /// Keep the producing model so downstream passes can validate reuse.
     pub expansions: BTreeMap<SmolStr, (crate::sir::SwModel, ElaboratedExpansion)>,
     pub open_lean_obligations: Vec<(SmolStr, String)>,
+    pub undecided_claims: Vec<(Span, String)>,
     pub refuted_scaling: Vec<(SmolStr, String)>,
 }
 
@@ -211,18 +212,32 @@ pub(crate) fn elaborate_incremental(
     };
     let (mut result, expansion) =
         elaborate_family(root, file, declared, host, graph.as_deref_mut());
+    let before_core = result.diagnostics.len();
     crate::core_lower::elaborate_core_items(
-        root,
+        expansion
+            .as_ref()
+            .and_then(|e| e.macro_root.as_ref())
+            .unwrap_or(root),
         file,
         &mut result.module,
         &mut result.diagnostics,
         &host,
     );
-    if let Some(g) = graph {
-        match &expansion {
-            Some(expansion) => g.commit(&result.module, false, |span| expansion.remap(span)),
-            None => g.commit(&result.module, true, |span| span),
+    if let Some(expansion) = &expansion {
+        let spans = &mut result.module.spans;
+        for span in spans.items.values_mut().chain(spans.exprs.values_mut()) {
+            *span = expansion.remap(*span);
         }
+        let core = result.diagnostics.split_off(before_core);
+        result
+            .diagnostics
+            .extend(core.into_iter().map(|d| expansion.remap_diagnostic(d)));
+        for (span, _) in &mut result.artifacts.undecided_claims {
+            *span = expansion.remap(*span);
+        }
+    }
+    if let Some(g) = graph {
+        g.commit(&result.module, expansion.is_none(), |span| span);
     }
     result
 }
@@ -324,10 +339,9 @@ fn elaborate_hamiltonian(
     // `integrate out` is pCUT where the unperturbed part meets its preconditions and SW
     // otherwise. The preconditions are typing judgements, so the expansion is typed with
     // pCUT first and checked again with SW for the definitions the checker refused.
-    let source = root.text();
     let mut without_pcut = BTreeSet::new();
     let (expansion, mut result) = loop {
-        let mut expansion = crate::expand_model::expand(&source, file, declared, &without_pcut);
+        let mut expansion = crate::expand_model::expand(root, file, declared, &without_pcut);
         let mut elab = Elaborator::check_expansion(root, file, host, &mut expansion, &without_pcut);
         // Retry only when the ordinary checker refused a new pCUT definition.
         let refused = without_pcut.len();

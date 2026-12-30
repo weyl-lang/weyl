@@ -35,7 +35,12 @@ impl Parse {
 
 /// Parse a Weyl source string into a lossless CST and syntax diagnostics.
 pub fn parse(src: &str, file: FileId) -> Parse {
-    let tokens = lex(src);
+    parse_tokens(lex(src), file)
+}
+
+/// Parse an expanded token stream without reinterpreting adjacent tokens
+/// as a single identifier or a different operator.
+pub fn parse_tokens(tokens: Vec<LexToken<'_>>, file: FileId) -> Parse {
     let bars = BarIndex::new(&tokens);
     let mut parser = Parser {
         file,

@@ -390,7 +390,7 @@ define B ≔ gauge ℤ₂ in (paramagnet on vertices(Λ))
         let root = weyl_syntax::parse(source, file).syntax();
         let declared = declarations(&root, file).module;
         let sw = BTreeSet::new();
-        let plan = crate::expand_model::expand(source, file, &declared, &sw);
+        let plan = crate::expand_model::expand(&root, file, &declared, &sw);
         assert_eq!(plan.plan.expressions.len(), 1);
         for corrupt in [false, true] {
             let mut expansion = plan.clone();

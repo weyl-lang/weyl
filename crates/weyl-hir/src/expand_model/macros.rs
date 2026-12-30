@@ -28,7 +28,7 @@ struct MacroDef {
 }
 
 pub(super) struct MacroExpansion {
-    pub parsed: weyl_syntax::Parse,
+    pub root: weyl_syntax::SyntaxNode,
     pub source: String,
     pub chunks: Vec<Chunk>,
     pub constructs: Vec<Construct>,
@@ -148,10 +148,9 @@ fn is_momentum_function(
                 }
                 if j < tokens.len()
                     && tokens[j].kind == TokenKind::LParen
-                    && let Some((_, args)) = parse_call_args(body, &tokens, j)
+                    && let Some((_, args)) = parse_call_args(&tokens, j)
                     && args.iter().any(|arg| {
-                        lex(arg)
-                            .iter()
+                        arg.iter()
                             .any(|t| t.kind == TokenKind::Ident && t.text == param.as_str())
                     })
                 {
@@ -166,25 +165,24 @@ fn is_momentum_function(
 
 /// Given `tokens[lparen_idx].kind == LParen`, parse comma-separated arguments until the
 /// matching `RParen`, returning `(rparen_idx, args)`.
-fn parse_call_args(
-    text: &str,
-    tokens: &[LexToken<'_>],
+fn parse_call_args<'a, 'b>(
+    tokens: &'a [LexToken<'b>],
     lparen_idx: usize,
-) -> Option<(usize, Vec<String>)> {
+) -> Option<(usize, Vec<&'a [LexToken<'b>]>)> {
     let mut depth_paren = 0usize;
     let mut depth_brace = 0usize;
     let mut depth_bracket = 0usize;
     let mut args = Vec::new();
-    let mut arg_start = tokens[lparen_idx].end();
+    let mut arg_start = lparen_idx + 1;
     for (idx, tok) in tokens.iter().enumerate().skip(lparen_idx) {
         match tok.kind {
             TokenKind::LParen => depth_paren += 1,
             TokenKind::RParen => {
-                depth_paren -= 1;
+                depth_paren = depth_paren.checked_sub(1)?;
                 if depth_paren == 0 && depth_brace == 0 && depth_bracket == 0 {
-                    let slice = text[arg_start..tok.start].trim();
+                    let slice = trimmed(&tokens[arg_start..idx]);
                     if !slice.is_empty() || !args.is_empty() {
-                        args.push(slice.to_string());
+                        args.push(slice);
                     }
                     return Some((idx, args));
                 }
@@ -194,9 +192,8 @@ fn parse_call_args(
             TokenKind::LBracket => depth_bracket += 1,
             TokenKind::RBracket => depth_bracket = depth_bracket.saturating_sub(1),
             TokenKind::Comma if depth_paren == 1 && depth_brace == 0 && depth_bracket == 0 => {
-                let slice = text[arg_start..tok.start].trim();
-                args.push(slice.to_string());
-                arg_start = tok.end();
+                args.push(trimmed(&tokens[arg_start..idx]));
+                arg_start = idx + 1;
             }
             _ => {}
         }
@@ -416,19 +413,67 @@ fn parse_binder_scopes(tokens: &[LexToken<'_>]) -> Vec<BinderScope> {
     scopes
 }
 
-fn is_atomic_arg(arg: &str) -> bool {
-    let sig: Vec<_> = lex(arg)
-        .into_iter()
-        .filter(|t| !t.kind.is_trivia())
-        .collect();
+fn trimmed<'a, 'b>(mut tokens: &'a [LexToken<'b>]) -> &'a [LexToken<'b>] {
+    while tokens.first().is_some_and(|t| t.text.trim().is_empty()) {
+        tokens = &tokens[1..];
+    }
+    while tokens.last().is_some_and(|t| t.text.trim().is_empty()) {
+        tokens = &tokens[..tokens.len() - 1];
+    }
+    tokens
+}
+
+#[derive(Default)]
+struct Tokens(Vec<(TokenKind, weyl_syntax::TokenForm, SmolStr)>);
+impl Tokens {
+    fn extend(&mut self, tokens: &[LexToken<'_>]) {
+        self.0
+            .extend(tokens.iter().map(|t| (t.kind, t.form, t.text.into())));
+    }
+    fn wrapped(&mut self, tokens: &[LexToken<'_>], wrap: bool) {
+        if wrap {
+            self.0
+                .push((TokenKind::LParen, Default::default(), "(".into()));
+        }
+        self.extend(tokens);
+        if wrap {
+            self.0
+                .push((TokenKind::RParen, Default::default(), ")".into()));
+        }
+    }
+    fn view(&self) -> Vec<LexToken<'_>> {
+        let mut cursor = 0;
+        self.0
+            .iter()
+            .map(|(kind, form, text)| {
+                let start = cursor;
+                cursor += text.len();
+                LexToken {
+                    kind: *kind,
+                    form: *form,
+                    start,
+                    text,
+                }
+            })
+            .collect()
+    }
+    fn text(&self) -> String {
+        self.0.iter().map(|(_, _, s)| s.as_str()).collect()
+    }
+    fn len(&self) -> usize {
+        self.0.iter().map(|(_, _, s)| s.len()).sum()
+    }
+}
+fn is_atomic_arg(arg: &[LexToken<'_>]) -> bool {
+    let sig: Vec<_> = arg.iter().filter(|t| !t.kind.is_trivia()).collect();
     matches!(
         sig.as_slice(),
         [tok] if matches!(tok.kind, TokenKind::Ident | TokenKind::Number)
     )
 }
 
-fn collect_idents(text: &str, out: &mut BTreeSet<String>) {
-    for tok in lex(text) {
+fn collect_idents(tokens: &[LexToken<'_>], out: &mut BTreeSet<String>) {
+    for tok in tokens {
         if tok.kind == TokenKind::Ident {
             out.insert(tok.text.to_string());
         }
@@ -439,19 +484,19 @@ fn collect_idents(text: &str, out: &mut BTreeSet<String>) {
 /// Returns `None` without materializing an oversized string if `budget` would be exceeded.
 fn substitute_body(
     def: &MacroDef,
-    args: &[String],
+    args: &[Tokens],
     fresh_counter: &mut usize,
     budget: &mut usize,
-) -> Option<String> {
+) -> Option<Tokens> {
     let tokens = lex(&def.body);
     let scopes = parse_binder_scopes(&tokens);
 
     let mut arg_idents = BTreeSet::new();
     for a in args {
-        collect_idents(a, &mut arg_idents);
+        collect_idents(&a.view(), &mut arg_idents);
     }
     let mut used = arg_idents.clone();
-    collect_idents(&def.body, &mut used);
+    collect_idents(&tokens, &mut used);
 
     // For each scope, decide if any locally bound variable collides with an identifier in `args`
     // and therefore must be α-renamed to avoid capturing caller variables.
@@ -473,25 +518,18 @@ fn substitute_body(
         scope_renames.push(ren);
     }
 
-    let param_map: BTreeMap<&str, (&str, bool)> = def
+    let param_map: BTreeMap<_, _> = def
         .params
         .iter()
         .zip(args)
         .map(|(p, a)| {
-            let trimmed = a.trim();
-            (p.as_str(), (trimmed, is_atomic_arg(trimmed)))
+            let arg = a.view();
+            let wrap = !is_atomic_arg(&arg);
+            (p.as_str(), (arg, wrap, a.len() + 2 * usize::from(wrap)))
         })
         .collect();
 
-    let mut out = String::with_capacity(def.body.len().min(*budget));
-    let mut push_checked = |s: &str, budget: &mut usize| -> bool {
-        if s.len() > *budget {
-            return false;
-        }
-        *budget -= s.len();
-        out.push_str(s);
-        true
-    };
+    let mut out = Tokens::default();
     let mut prev_sig: Option<TokenKind> = None;
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.kind == TokenKind::Ident && prev_sig != Some(TokenKind::Dot) {
@@ -503,31 +541,26 @@ fn substitute_body(
                     && scope.names.iter().any(|n| n == tok.text)
                 {
                     let piece = ren.get(tok.text).map_or(tok.text, String::as_str);
-                    if !push_checked(piece, budget) {
-                        return None;
-                    }
+                    *budget = budget.checked_sub(piece.len())?;
+                    out.0.push((tok.kind, tok.form, piece.into()));
                     handled = true;
                     break;
                 }
             }
             if !handled {
-                if let Some(&(replacement, atomic)) = param_map.get(tok.text) {
-                    if atomic {
-                        if !push_checked(replacement, budget) {
-                            return None;
-                        }
-                    } else if !push_checked("(", budget)
-                        || !push_checked(replacement, budget)
-                        || !push_checked(")", budget)
-                    {
-                        return None;
-                    }
-                } else if !push_checked(tok.text, budget) {
-                    return None;
+                if let Some((replacement, wrap, len)) = param_map.get(tok.text) {
+                    *budget = budget.checked_sub(*len)?;
+                    out.wrapped(replacement, *wrap);
+                    handled = true;
                 }
             }
-        } else if !push_checked(tok.text, budget) {
-            return None;
+            if !handled {
+                *budget = budget.checked_sub(tok.text.len())?;
+                out.extend(std::slice::from_ref(tok));
+            }
+        } else {
+            *budget = budget.checked_sub(tok.text.len())?;
+            out.extend(std::slice::from_ref(tok));
         }
         if !tok.kind.is_trivia() {
             prev_sig = Some(tok.kind);
@@ -546,13 +579,14 @@ struct ExpandState<'a> {
 
 /// Expand all calls to `templates` inside `text`, bounding both recursion depth and
 /// cumulative expanded bytes.
-fn expand_text(
-    text: &str,
+fn expand_tokens(
+    tokens: &[LexToken<'_>],
     state: &mut ExpandState<'_>,
     depth: usize,
     origin: Span,
     wrap_result: bool,
-) -> (String, bool) {
+) -> (Tokens, bool) {
+    let mut out = Tokens::default();
     if depth > MAX_EXPANSION_DEPTH || state.visiting.len() > MAX_EXPANSION_DEPTH {
         state.diagnostics.push(
             Diagnostic::error(
@@ -563,18 +597,17 @@ fn expand_text(
             )
             .with_primary_label(origin, "expansion too deep"),
         );
-        return (text.to_string(), false);
+        out.extend(tokens);
+        return (out, false);
     }
-    let tokens = lex(text);
-    let mut out = String::with_capacity(text.len());
     let mut changed = false;
     let mut i = 0;
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.kind == TokenKind::Ident
             && let Some(def) = state.templates.get(tok.text)
-            && let Some(j) = call_paren(&tokens, i)
-            && let Some((end_idx, raw_args)) = parse_call_args(text, &tokens, j)
+            && let Some(j) = call_paren(tokens, i)
+            && let Some((end_idx, raw_args)) = parse_call_args(tokens, j)
         {
             if state.visiting.contains(&def.name) {
                 state.diagnostics.push(
@@ -587,7 +620,7 @@ fn expand_text(
                     )
                     .with_primary_label(origin, "recursive expansion"),
                 );
-                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                out.extend(&tokens[i..=end_idx]);
                 i = end_idx + 1;
                 continue;
             }
@@ -604,7 +637,7 @@ fn expand_text(
                     )
                     .with_primary_label(origin, "wrong number of arguments"),
                 );
-                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                out.extend(&tokens[i..=end_idx]);
                 i = end_idx + 1;
                 continue;
             }
@@ -613,7 +646,7 @@ fn expand_text(
             let mut expanded_args = Vec::with_capacity(raw_args.len());
             let mut exceeded = false;
             for a in &raw_args {
-                let (exp_a, _) = expand_text(a, state, depth + 1, origin, true);
+                let (exp_a, _) = expand_tokens(a, state, depth + 1, origin, true);
                 if exp_a.len() > state.budget {
                     exceeded = true;
                     break;
@@ -630,7 +663,7 @@ fn expand_text(
                             )
                             .with_primary_label(origin, "expansion too large"),
                         );
-                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                out.extend(&tokens[i..=end_idx]);
                 i = end_idx + 1;
                 continue;
             }
@@ -649,27 +682,25 @@ fn expand_text(
                             )
                             .with_primary_label(origin, "expansion too large"),
                         );
-                out.push_str(&text[tok.start..tokens[end_idx].end()]);
+                out.extend(&tokens[i..=end_idx]);
                 i = end_idx + 1;
                 continue;
             };
             state.visiting.push(def.name.clone());
-            let (expanded, _) = expand_text(&substituted, state, depth + 1, origin, true);
+            let (expanded, _) = expand_tokens(&substituted.view(), state, depth + 1, origin, true);
             state.visiting.pop();
             let whole_expr = tokens[..i].iter().all(|t| t.kind.is_trivia())
                 && tokens[end_idx + 1..].iter().all(|t| t.kind.is_trivia());
-            if wrap_result && !whole_expr && !is_atomic_arg(&expanded) {
-                out.push('(');
-                out.push_str(expanded.trim());
-                out.push(')');
-            } else {
-                out.push_str(expanded.trim());
-            }
+            let parts = expanded.view();
+            out.wrapped(
+                trimmed(&parts),
+                wrap_result && !whole_expr && !is_atomic_arg(&parts),
+            );
             changed = true;
             i = end_idx + 1;
             continue;
         }
-        out.push_str(tok.text);
+        out.extend(std::slice::from_ref(tok));
         i += 1;
     }
     (out, changed)
@@ -761,6 +792,7 @@ fn check_function_cycles(
 /// Expand all parameterized definitions in `source`, returning the core source, span map,
 /// provenance constructs, and any macro diagnostics.
 pub(super) fn expand_macros(
+    root: &weyl_syntax::SyntaxNode,
     source: &str,
     file: FileId,
     declared: &HirModule,
@@ -783,6 +815,7 @@ pub(super) fn expand_macros(
     let mut chunks = Vec::new();
     let mut constructs = Vec::new();
     let mut cursor = 0usize;
+    let mut generated = BTreeMap::new();
 
     let push_copied =
         |out: &mut String, chunks: &mut Vec<Chunk>, text: &str, from: u32, file: FileId| {
@@ -816,6 +849,9 @@ pub(super) fn expand_macros(
     for (item, span) in declared.statements() {
         let s = span.start as usize;
         let e = span.end as usize;
+        if e <= cursor {
+            continue;
+        }
         if s > cursor {
             push_copied(
                 &mut out,
@@ -840,12 +876,15 @@ pub(super) fn expand_macros(
                 expansion: "parameterized definition (expanded at call sites)".into(),
                 span,
             });
-            push_generated(
-                &mut out,
-                &mut chunks,
-                &format!("-- parameterized definition {}{trailing}", def.head_text),
-                span,
-            );
+            let mut omitted = Tokens::default();
+            omitted.0.push((
+                TokenKind::Comment,
+                Default::default(),
+                format!("-- parameterized definition {}", def.head_text).into(),
+            ));
+            omitted.extend(&lex(trailing));
+            push_generated(&mut out, &mut chunks, &omitted.text(), span);
+            generated.insert(span.start, omitted);
             cursor = e;
             continue;
         }
@@ -856,34 +895,37 @@ pub(super) fn expand_macros(
             let rhs_start = written.body.span.start as usize;
             let rhs_end = written.body.span.end as usize;
             let (exp_rhs, rhs_changed) =
-                expand_text(&source[rhs_start..rhs_end], &mut state, 0, span, true);
+                expand_tokens(&lex(&source[rhs_start..rhs_end]), &mut state, 0, span, true);
             if rhs_changed {
                 constructs.push(Construct {
                     name: decl.name.clone(),
                     kind: "define".into(),
                     source: source[rhs_start..rhs_end].trim().to_string(),
-                    expansion: exp_rhs.trim().to_string(),
+                    expansion: exp_rhs.text().trim().to_string(),
                     span,
                 });
-                let mut rebuilt = String::new();
-                rebuilt.push_str(&source[s..rhs_start]);
-                rebuilt.push_str(&exp_rhs);
-                rebuilt.push_str(&source[rhs_end..e]);
+                let mut rebuilt = Tokens::default();
+                rebuilt.extend(&lex(&source[s..rhs_start]));
+                rebuilt.0.extend(exp_rhs.0);
+                rebuilt.extend(&lex(&source[rhs_end..e]));
                 (rebuilt, true)
             } else {
-                (stmt_text.to_string(), false)
+                (Tokens::default(), false)
             }
         } else {
-            let (exp_body, body_changed) = expand_text(body_stmt, &mut state, 0, span, true);
+            let (mut exp_body, body_changed) =
+                expand_tokens(&lex(body_stmt), &mut state, 0, span, true);
             if body_changed {
-                (format!("{exp_body}{trailing}"), true)
+                exp_body.extend(&lex(trailing));
+                (exp_body, true)
             } else {
-                (stmt_text.to_string(), false)
+                (Tokens::default(), false)
             }
         };
 
         if changed {
-            push_generated(&mut out, &mut chunks, &expanded, span);
+            push_generated(&mut out, &mut chunks, &expanded.text(), span);
+            generated.insert(span.start, expanded);
         } else {
             push_copied(&mut out, &mut chunks, stmt_text, s as u32, span.file);
         }
@@ -903,8 +945,47 @@ pub(super) fn expand_macros(
         );
     }
 
+    // Reuse the original green subtrees, including Core declarations and
+    // trivia. Only generated statements need a new grammar interpretation.
+    let replacements: BTreeMap<_, _> = chunks
+        .iter()
+        .filter(|c| c.copied_from.is_none())
+        .map(|c| (c.origin.start, c))
+        .collect();
+    let mut children = Vec::new();
+    let mut offset = 0;
+    for child in &root.green().children {
+        let start = offset;
+        offset += child.text_len();
+        let Some(chunk) = replacements.get(&start) else {
+            children.push(child.clone());
+            continue;
+        };
+        if chunk.origin.end != offset {
+            state.diagnostics.push(
+                Diagnostic::error(DiagCode::E0101, "macro crosses a statement boundary")
+                    .with_primary_label(chunk.origin, "invalid macro range"),
+            );
+            children.push(child.clone());
+            continue;
+        }
+        let fragment = weyl_syntax::parser::parse_tokens(generated[&start].view(), file);
+        children.extend(fragment.syntax().green().children.iter().cloned());
+        for mut d in fragment.diagnostics {
+            for label in &mut d.labels {
+                label.span = chunk.origin;
+            }
+            for step in &mut d.reasoning {
+                if step.span.is_some() {
+                    step.span = Some(chunk.origin);
+                }
+            }
+            state.diagnostics.push(d);
+        }
+    }
+    let green = weyl_syntax::cst::GreenNode::new(root.kind(), children);
     Some(MacroExpansion {
-        parsed: weyl_syntax::parse(&out, file),
+        root: weyl_syntax::SyntaxNode::new_root(green),
         source: out,
         chunks,
         constructs,

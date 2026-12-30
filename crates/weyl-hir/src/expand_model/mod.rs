@@ -466,26 +466,24 @@ fn remap_span_through(chunks: &[Chunk], span: Span) -> Span {
     }
 }
 
-/// Expand declarations into a plan. Only the independent macro stage uses source substitution.
+/// Expand declarations into a plan after hygienic token substitution.
 pub fn expand(
-    source: &str,
+    root: &weyl_syntax::SyntaxNode,
     file: FileId,
     declared: &HirModule,
     without_pcut: &BTreeSet<SmolStr>,
 ) -> Expansion {
-    let macro_stage = macros::expand_macros(source, file, declared);
+    let source = root.text();
+    let macro_stage = macros::expand_macros(root, &source, file, declared);
     let (active_source, active_declared_owned);
     let mut macro_root = None;
-    let mut macro_parse_diags = Vec::new();
     let active_declared = if let Some(ref stage) = macro_stage {
         active_source = stage.source.as_str();
-        let parsed = &stage.parsed;
-        macro_root = Some(parsed.syntax());
-        macro_parse_diags = parsed.diagnostics.clone();
-        active_declared_owned = crate::elaborate::declarations(&parsed.syntax(), file).module;
+        macro_root = Some(stage.root.clone());
+        active_declared_owned = crate::elaborate::declarations(&stage.root, file).module;
         &active_declared_owned
     } else {
-        active_source = source;
+        active_source = &source;
         declared
     };
     let mut expansion = Expander {
@@ -545,7 +543,6 @@ pub fn expand(
         }
         let mut diagnostics = stage.diagnostics;
         expansion.macro_root = macro_root;
-        expansion.diagnostics.extend(macro_parse_diags);
         diagnostics.extend(expansion.diagnostics.into_iter().map(|mut d| {
             for l in &mut d.labels {
                 l.span = remap_span_through(&stage.chunks, l.span);
