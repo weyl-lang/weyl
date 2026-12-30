@@ -6,7 +6,6 @@
 //! $$\frac{dF(l; m)}{dl} = -|M(m)|\,F(l; m) + \sum_{m = (m_1, m_2)} \big[\operatorname{sgn} M(m_1) - \operatorname{sgn} M(m_2)\big]\,F(l; m_1)\,F(l; m_2)$$
 //! with $F(0; (m_1)) = 1$ for $|m| = 1$ and $F(0; m) = 0$ for $|m| > 1$.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use weyl_num::Rational;
@@ -363,56 +362,19 @@ pub(crate) fn sgn_i64(x: i64) -> i64 {
     x.signum()
 }
 
-/// Unpruned reference solver for a single sequence $m = (m_1, \dots, m_k)$ using [`FlowFunc`] directly.
+/// The integral-energy specialization of the unpruned epCUT solver.
 ///
 /// Useful for independent verification against symmetry-canonicalized / pruned tables.
 pub fn solve_flow_sequence(seq: &[i32]) -> FlowFunc {
-    if seq.is_empty() {
-        return FlowFunc::unit_exp(0);
-    }
-    let mut memo: HashMap<Vec<i32>, FlowFunc> = HashMap::new();
-    solve_flow_rec(seq, &mut memo)
-}
-
-fn solve_flow_rec(seq: &[i32], memo: &mut HashMap<Vec<i32>, FlowFunc>) -> FlowFunc {
-    if let Some(existing) = memo.get(seq) {
-        return existing.clone();
-    }
-    if seq.len() == 1 {
-        let f = FlowFunc::from_single(seq[0]);
-        memo.insert(seq.to_vec(), f.clone());
-        return f;
-    }
-    let mut rhs = FlowFunc::zero();
-    for split in 1..seq.len() {
-        let left = &seq[..split];
-        let right = &seq[split..];
-        let m_left: i64 = left.iter().map(|&x| x as i64).sum();
-        let m_right: i64 = right.iter().map(|&x| x as i64).sum();
-        let sgn_diff = sgn_i64(m_left) - sgn_i64(m_right);
-        if sgn_diff == 0 {
-            continue;
-        }
-        let f_left = solve_flow_rec(left, memo);
-        if f_left.is_zero() {
-            continue;
-        }
-        let f_right = solve_flow_rec(right, memo);
-        if f_right.is_zero() {
-            continue;
-        }
-        let prod = f_left.mul(&f_right).scale(&Rational::from_i64(sgn_diff));
-        rhs = rhs.add(&prod);
-    }
-    let res = if rhs.is_zero() {
-        FlowFunc::zero()
-    } else {
-        let total_m: i64 = seq.iter().map(|&x| x as i64).sum();
-        let mu = u32::try_from(total_m.unsigned_abs()).expect("flow decay rate overflow");
-        integrate_flow_ode(mu, &rhs)
-    };
-    memo.insert(seq.to_vec(), res.clone());
-    res
+    let energies: Vec<_> = seq.iter().map(|&m| Rational::from_i64(m.into())).collect();
+    let flow = crate::epcut::Solver::new(())
+        .flow(&energies)
+        .expect("rational energy transfers have a total order");
+    FlowFunc::from_terms(flow.terms().iter().map(|t| FlowTerm {
+        p: t.p,
+        q: t.mu.as_u32().expect("flow decay rate overflow"),
+        coeff: t.coeff.clone(),
+    }))
 }
 
 #[cfg(test)]
