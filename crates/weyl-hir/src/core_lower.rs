@@ -151,6 +151,21 @@ pub fn elaborate_core_items(
 
         for base_name in &raw.extends {
             if let Some(base) = core.theories.get(base_name) {
+                if raw.carrier.is_none()
+                    && let Some(carrier) = &base.carrier
+                {
+                    if theory.carrier.as_ref().is_some_and(|c| c != carrier) {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                DiagCode::E0201,
+                                format!("conflicting inherited carriers in theory `{}`", raw.name),
+                            )
+                            .with_primary_label(raw.span, "declare the carrier explicitly"),
+                        );
+                    } else {
+                        theory.carrier = Some(carrier.clone());
+                    }
+                }
                 for obj in &base.objects {
                     if !theory.objects.contains(obj) {
                         theory.objects.push(obj.clone());
@@ -1260,7 +1275,11 @@ fn synthesize_surface_theory(module: &HirModule, host: &Host) -> Option<CoreTheo
                     || module.hamiltonian.as_ref().is_some_and(|h| h == &d.name);
                 GenDecl {
                     name: d.name.clone(),
-                    index_params: vec![],
+                    index_params: if d.index_param.is_some() {
+                        on_site()
+                    } else {
+                        vec![]
+                    },
                     dom: hilbert_obj.clone(),
                     cod: hilbert_obj.clone(),
                     hermitian: is_herm,

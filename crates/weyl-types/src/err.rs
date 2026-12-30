@@ -1397,13 +1397,20 @@ pub fn div_err(a: &ValueInfo, b: &ValueInfo) -> Err {
         };
     }
     let term1 = a.err.trunc.div_by_valuation(&b.valuation);
-    let b_rel = b
+    // Form the numerator before either downward shift. Saturating a negative
+    // intermediate exponent would incorrectly increase the quotient precision.
+    let term2 = b
         .err
         .trunc
+        .mul_ideal(&a.valuation.support_ideal)
         .div_by_valuation(&b.valuation)
         .div_by_valuation(&b.valuation);
-    let term2 = b_rel.mul_ideal(&a.valuation.support_ideal);
-    let term3 = term1.mul_ideal(&b_rel);
+    let term3 = a
+        .err
+        .trunc
+        .mul_ideal(&b.err.trunc)
+        .div_by_valuation(&b.valuation)
+        .div_by_valuation(&b.valuation);
     let trunc = term1.join(&term2).join(&term3);
     Err { trunc, epi }
 }
@@ -1411,6 +1418,20 @@ pub fn div_err(a: &ValueInfo, b: &ValueInfo) -> Err {
 #[cfg(test)]
 mod order_of_tests {
     use super::*;
+
+    #[test]
+    fn division_shifts_the_whole_error_numerator() {
+        for v in 1..8 {
+            for extra in 1..=v + 1 {
+                let a = ValueInfo::with_err(Err::exact(), Valuation::of_var("x", v));
+                let b = ValueInfo::with_err(
+                    Err::perturbative(Trunc::box_trunc(&[("x", v + extra)])),
+                    Valuation::of_var("x", v),
+                );
+                assert_eq!(div_err(&a, &b).trunc.order_of("x"), Some(extra));
+            }
+        }
+    }
 
     #[test]
     fn order_of_isolates_the_requested_variable() {
