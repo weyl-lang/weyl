@@ -59,7 +59,7 @@ def entry (t : Tables) (x : Matrix) (i j : Path) : Q :=
 def same (t : Tables) (x y : Matrix) : Bool :=
   (x ++ y).all fun m => (entry t x m.src m.dst).same (entry t y m.src m.dst)
 
-def Tables.valid (t : Tables) : Bool :=
+def Tables.shape (t : Tables) : Bool :=
   let ids := List.range t.rank
   t.rank > 0 && t.n > 0 && !t.p.isEmpty && ids.all fun a =>
     t.product 0 a == [a] && t.product a 0 == [a] && ids.all fun b =>
@@ -85,6 +85,41 @@ def braidValid (t : Tables) (a b : Nat) : Bool :=
     (t.product b a).contains c && match t.braid a b c with
     | none => false
     | some (r,s) => r.valid t && s.valid t && (r.mul s t).same (unit t)
+
+def pentagon (t : Tables) (a b c d : Nat) : Bool :=
+  let short : Matrix := (t.product a b).flatMap fun p =>
+    (t.moves p c d).flatMap fun m =>
+      (t.moves a b m.c).filterMap fun n =>
+        if n.e == p && n.d == m.d then
+          some ⟨[p,m.e,m.d],[m.c,n.c],m.f.mul n.f t⟩ else none
+  let long : Matrix := (t.moves a b c).flatMap fun m =>
+    (t.moves a m.c d).flatMap fun n =>
+      if n.e != m.d then [] else
+      (t.moves b c d).filterMap fun o =>
+        if o.e == m.c && o.d == n.c then
+          some ⟨[m.e,m.d,n.d],[o.c,n.c],(m.f.mul n.f t).mul o.f t⟩ else none
+  same t short long
+
+def hexagon (t : Tables) (a b c : Nat) (inv : Bool) : Bool :=
+  let r := fun i j k =>
+    if inv then ((t.braid j i k).map Prod.snd).getD (unit t)
+    else ((t.braid i j k).map Prod.fst).getD (unit t)
+  let short : Matrix := (t.moves b a c).map fun m =>
+    ⟨[m.e,m.d],[m.c,m.d],((r a b m.e).mul m.f t).mul (r a c m.c) t⟩
+  let long : Matrix := (t.moves a b c).flatMap fun m =>
+    (t.moves b c a).filterMap fun n =>
+      if n.e == m.c && n.d == m.d then
+        some ⟨[m.e,m.d],[n.c,n.d],(m.f.mul (r a m.c m.d) t).mul n.f t⟩ else none
+  same t short long
+
+def Tables.valid (t : Tables) : Bool :=
+  let ids := List.range t.rank
+  let braided := ids.any fun a => ids.any fun b =>
+    (t.product a b).any fun c => (t.braid a b c).isSome
+  t.shape && ids.all fun a => ids.all fun b =>
+    movesValid t a b && (!braided || braidValid t a b) && ids.all fun c =>
+      (!braided || (hexagon t a b c false && hexagon t a b c true)) &&
+      ids.all fun d => pentagon t a b c d
 
 def wire (c : Nat) := if c == 0 then [] else [c]
 def vertex (t : Tables) (l a b c : Nat) (split : Bool) : Matrix :=

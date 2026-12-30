@@ -149,7 +149,19 @@ pub(crate) fn eval(
             morphism_add(&ma, &mb)
         }
         CoreTerm::Adj(inner) => match inner.as_ref() {
+            CoreTerm::Var(name) => eval(
+                theory,
+                &CoreTerm::adj(CoreTerm::Gen {
+                    name: name.clone(),
+                    indices: Vec::new(),
+                }),
+                data,
+                depth + 1,
+            ),
             CoreTerm::Gen { name, indices } if indices.is_empty() => {
+                if let Some(def) = theory.defs.get(name) {
+                    return eval(theory, &CoreTerm::adj(def.clone()), data, depth + 1);
+                }
                 let decl = theory.generators.get(name)?;
                 let dom = resolve_fusion_wires(data, &decl.dom)?;
                 let cod = resolve_fusion_wires(data, &decl.cod)?;

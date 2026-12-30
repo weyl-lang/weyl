@@ -72,6 +72,9 @@ impl Symbols {
                             ));
                         }
                     };
+                if data.multiplicity(a, b, c) != 1 {
+                    return Err(format!("no unique fusion channel for {name}"));
+                }
                 self.vertices.insert((a, b));
                 format!("(.vertex {a} {b} {c} {split})")
             }
@@ -83,6 +86,9 @@ impl Symbols {
                 let (&[a], &[b]) = (wires(left)?.as_slice(), wires(right)?.as_slice()) else {
                     return Err("braiding requires simple objects".into());
                 };
+                if !data.is_braided() {
+                    return Err("category has no braiding".into());
+                }
                 self.vertices.extend([(a, b), (b, a)]);
                 self.braids.extend([(a, b), (b, a)]);
                 format!("(.cross {a} {b} {inverse})")
@@ -109,6 +115,11 @@ impl Symbols {
         for a in 0..r {
             for b in 0..r {
                 writeln!(product, "  | {a}, {b} => {:?}", data.product(a, b)).unwrap();
+                // Coherence also constrains channels absent from the input expression.
+                self.vertices.insert((a, b));
+                if data.is_braided() {
+                    self.braids.insert((a, b));
+                }
             }
         }
         let mut moves =

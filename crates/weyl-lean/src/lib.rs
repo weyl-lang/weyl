@@ -211,6 +211,8 @@ pub fn prove_sir_rewrite(
 fn verify_products_and_sums(goals: weyl_egraph::proof::LeanObligations) -> Result<(), String> {
     let mut source = String::from(
         r#"import Mathlib.Tactic.NormNum
+import WeylLib.SchriefferWolff.PauliString
+open WeylLib.SchriefferWolff
 
 def weylAxis : Nat → Nat × Nat × Nat
   | 1 => (1, 0, 0)
@@ -222,6 +224,35 @@ def weylMul (a : Nat × Nat × Nat) (axis : Nat) : Nat × Nat × Nat :=
   let (x,z,k) := a
   let (u,v,l) := weylAxis axis
   ((x + u) % 2, (z + v) % 2, (k + l + 2*z*u) % 4)
+
+variable {K : Type} [Field K]
+
+noncomputable def singlePauli (i : K) (a : Nat × Nat × Nat) :=
+  i ^ a.2.2 • pauliString K (ι := Fin 1) (fun _ => a.1, fun _ => a.2.1)
+
+theorem weylMul_sound (i : K) (hi : i^2 = -1) (a : Nat × Nat × Nat) (b : Nat) :
+    singlePauli i (weylMul a b) = singlePauli i a * singlePauli i (weylAxis b) := by
+  have mod4 (n : Nat) : i ^ (n % 4) = i ^ n := by
+    have four : i^4 = 1 := by rw [show 4 = 2*2 by rfl, pow_mul, hi]; ring
+    conv => rhs; rw [← Nat.mod_add_div n 4, pow_add, pow_mul, four, one_pow, mul_one]
+  rcases a with ⟨x,z,k⟩
+  unfold weylMul
+  generalize weylAxis b = v
+  rcases v with ⟨u,w,l⟩
+  simp only [singlePauli, smul_mul_smul_comm, pauliString_mul, smul_smul, dotProduct,
+    Fin.sum_univ_one, mod4, ZMod.natCast_mod, Nat.cast_add, ← Nat.cast_mul, bitSign_natCast]
+  rw [pow_add, pow_add, Nat.mul_assoc, pow_mul, hi]
+  rfl
+
+theorem weylFold_sound (i : K) (hi : i^2 = -1) (w : List Nat) (a : Nat × Nat × Nat) :
+    singlePauli i (w.foldl weylMul a) =
+      singlePauli i a * (w.map fun b => singlePauli i (weylAxis b)).prod := by
+  induction w generalizing a with
+  | nil => simp
+  | cons b w ih => simp only [List.foldl_cons, ih, weylMul_sound i hi, List.map_cons, List.prod_cons, mul_assoc]
+
+noncomputable def weylMatrix (i : K) (n : Nat) (p : List (Nat × Nat) × Nat) :=
+  i ^ p.2 • pauliString K (ι := Fin n) (fun j => p.1[j.val]!.1, fun j => p.1[j.val]!.2)
 
 def weylProduct (hadamard : Bool) (sites : List (List Nat)) : List (Nat × Nat) × Nat :=
   let words := sites.map fun w =>
@@ -236,9 +267,15 @@ def weylExpected (axes : List Nat) (phase : Nat) : List (Nat × Nat) × Nat :=
 "#,
     );
     let mut names = Vec::new();
+    if !goals.products.is_empty() {
+        source.push_str("#print axioms weylFold_sound\n");
+        names.push("weylFold_sound".into());
+    }
     for (i, p) in goals.products.iter().enumerate() {
         let name = format!("weyl_product_{i}");
         source.push_str(&format!("theorem {name} : weylProduct {} {:?} = weylExpected {:?} {} := by decide\n#print axioms {name}\n",p.hadamard,p.sites,p.axes,p.phase));
+        source.push_str(&format!("theorem {name}_matrix (i : K) : weylMatrix i {n} (weylProduct {} {:?}) = weylMatrix i {n} (weylExpected {:?} {}) := congrArg (weylMatrix i {n}) {name}\n#print axioms {name}_matrix\n",p.hadamard,p.sites,p.axes,p.phase,n=p.sites.len()));
+        names.push(format!("{name}_matrix"));
         names.push(name);
     }
     for (i, row) in goals.sums.iter().enumerate() {

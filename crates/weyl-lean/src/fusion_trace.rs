@@ -70,7 +70,8 @@ theorem distinctVacuum : (FusionCheck.regular table).one ≠ (FusionCheck.regula
         Ok(match t {
             Id(_) => ".one".into(),
             Zero { .. } => ".zero".into(),
-            Gen { name, indices } if indices.is_empty() => {
+            Gen { indices, .. } if !indices.is_empty() => return Err("indexed MPO loop".into()),
+            Gen { name, .. } | Var(name) => {
                 let Some(GenAlgebra::MpoLoop {
                     category,
                     simple_index,

@@ -317,12 +317,14 @@ pub(crate) fn loop_combination(
         Some(GenAlgebra::MpoLoop {
             category,
             simple_index,
-        }) => (*simple_index == 0 || category == kind).then(|| vec![(Coeff::one(), *simple_index)]),
+        }) => (*simple_index < data.simples() && (*simple_index == 0 || category == kind))
+            .then(|| vec![(Coeff::one(), *simple_index)]),
         Some(_) => None,
         None => of(theory.defs.get(name)?),
     };
     match term {
         CoreTerm::Id(_) => Some(vec![(Coeff::one(), 0)]),
+        CoreTerm::Scalar(c) => Some(vec![(c.clone(), 0)]),
         CoreTerm::Zero { .. } => Some(Vec::new()),
         CoreTerm::Var(name) => named(name),
         CoreTerm::Gen { name, indices } if indices.is_empty() => named(name),
