@@ -44,7 +44,8 @@ jobs:
               | ($ws_pkgs | map({(.name): true}) | add) as $ws_names
               | ($paths | split("\n") | map(select(length > 0))) as $changed
               | (
-                  if any($changed[]; . == "Cargo.toml" or . == "Cargo.lock") then
+                  if any($changed[]; . == "Cargo.toml" or . == "Cargo.lock" or . == "DESIGN.md"
+                    or startswith("examples/") or startswith("lean/") or startswith(".github/workflows/")) then
                     $ws_pkgs | map(.name)
                   else
                     [
