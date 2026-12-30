@@ -202,6 +202,12 @@ impl Kernels {
                 | TirKernel::OperatorSeries {
                     vars, terms, err, ..
                 } => {
+                    if let TirKernel::OperatorSeries { operator, .. } = kernel {
+                        file.text(
+                            &format!("{group}/operator"),
+                            &serde_json::to_string(operator).map_err(|e| failure(e.to_string()))?,
+                        )?;
+                    }
                     file.attribute(&group, "variables", &vars.join(","))?;
                     file.attribute(&group, "error", &err.to_string())?;
                     let exponents: Vec<u32> =
@@ -217,6 +223,26 @@ impl Kernels {
                 TirKernel::AffineMap(map) => {
                     file.attribute(&group, "error", &map.err.to_string())?;
                     file.attribute(&group, "inputs", &map.inputs.join(","))?;
+                    file.attribute(&group, "outputs", &map.outputs.join(","))?;
+                    let offset: Vec<_> = map.offset.iter().map(|x| x.to_f64()).collect();
+                    let mut pointers = vec![0u64];
+                    let mut columns = Vec::new();
+                    let mut values = Vec::new();
+                    for row in &map.rows {
+                        for (&col, coefficient) in row {
+                            columns.push(col as u64);
+                            values.push(coefficient.to_f64());
+                        }
+                        pointers.push(values.len() as u64);
+                    }
+                    file.dataset(&format!("{group}/row_ptr"), &[pointers.len()], &pointers)?;
+                    file.dataset(
+                        &format!("{group}/column_indices"),
+                        &[columns.len()],
+                        &columns,
+                    )?;
+                    file.dataset(&format!("{group}/values"), &[values.len()], &values)?;
+                    file.dataset(&format!("{group}/offset"), &[offset.len()], &offset)?;
                 }
             }
         }

@@ -126,8 +126,31 @@ pub unsafe extern "C" fn weyl_kernel_kind(kernels: *const WeylKernels, index: us
         Ok(TirKernel::MatVec { .. }) => 0,
         Ok(TirKernel::AffineMap(_)) => 3,
         Ok(TirKernel::SeriesTable { .. }) => 1,
-        Ok(TirKernel::MultiSeriesTable { .. } | TirKernel::OperatorSeries { .. }) => 2,
+        Ok(TirKernel::MultiSeriesTable { .. }) => 2,
+        Ok(TirKernel::OperatorSeries { .. }) => 4,
         Err(code) => code,
+    }
+}
+
+/// # Safety
+/// `kernels` must be null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weyl_kernel_input_size(
+    kernels: *const WeylKernels,
+    index: usize,
+) -> usize {
+    // SAFETY: forwarded promise.
+    match unsafe { handle(kernels) }
+        .ok()
+        .and_then(|k| k.get(index).ok())
+    {
+        Some(TirKernel::AffineMap(map)) => map.inputs.len(),
+        Some(TirKernel::MatVec { basis, .. }) => basis.dim(),
+        Some(TirKernel::SeriesTable { .. }) => 1,
+        Some(TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. }) => {
+            vars.len()
+        }
+        None => 0,
     }
 }
 
@@ -207,6 +230,45 @@ pub unsafe extern "C" fn weyl_kernel_eval_at(
         let result = kernels.eval_at(index, point).map_err(|e| code(&e))?;
         // SAFETY: non-null and writable by the caller's promise.
         unsafe { *value = result };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Same handle and point requirements as `weyl_kernel_eval_at`. Output
+/// pointers must be writable and disjoint. Free the JSON with `weyl_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn weyl_kernel_eval_operator_at(
+    kernels: *const WeylKernels,
+    index: usize,
+    point: *const f64,
+    len: usize,
+    coefficient: *mut f64,
+    operator: *mut *mut c_char,
+) -> c_int {
+    guarded(|| {
+        // SAFETY: forwarded handle and buffer promises.
+        let kernels = unsafe { handle(kernels) }?;
+        if coefficient.is_null() || operator.is_null() || (point.is_null() && len > 0) {
+            return Err(WEYL_E_NULL);
+        }
+        let args = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(point, len) }
+        };
+        let (value, json) = kernels
+            .eval_operator_at(index, args)
+            .map_err(|e| code(&e))?;
+        let text = to_c(&json);
+        if text.is_null() {
+            return Err(WEYL_E_NULL);
+        }
+        // SAFETY: both output pointers are writable by the caller's promise.
+        unsafe {
+            *coefficient = value;
+            *operator = text;
+        }
         Ok(())
     })
 }

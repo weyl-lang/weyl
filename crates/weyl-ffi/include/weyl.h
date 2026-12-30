@@ -32,6 +32,7 @@ extern "C" {
 #define WEYL_KIND_SERIES 1
 #define WEYL_KIND_MULTI_SERIES 2
 #define WEYL_KIND_AFFINE_MAP 3
+#define WEYL_KIND_OPERATOR_SERIES 4
 
 /* An opaque list of kernels. */
 typedef struct weyl_kernels weyl_kernels;
@@ -49,13 +50,16 @@ int weyl_kernel_kind(const weyl_kernels *kernels, size_t index);
 /* The dimension of a matvec kernel, the number of coefficients of a series, the number
  * of variables of a multivariate series, or outputs of an affine map; 0 on error. */
 size_t weyl_kernel_size(const weyl_kernels *kernels, size_t index);
+size_t weyl_kernel_input_size(const weyl_kernels *kernels, size_t index);
 /* A description of the kernel including its error grade; NULL on error. */
 char *weyl_kernel_describe(const weyl_kernels *kernels, size_t index);
 
 /* A univariate series at x. */
 int weyl_kernel_eval(const weyl_kernels *kernels, size_t index, double x, double *value);
-/* A multivariate series at a point with one coordinate per variable. */
+/* A scalar series. Operator series require the paired API below. */
 int weyl_kernel_eval_at(const weyl_kernels *kernels, size_t index, const double *point, size_t len, double *value);
+/* On success, free *operator_json with weyl_string_free. */
+int weyl_kernel_eval_operator_at(const weyl_kernels *kernels, size_t index, const double *point, size_t len, double *coefficient, char **operator_json);
 /* Apply a matvec or affine map. Output has weyl_kernel_size entries;
  * input and output lengths must match the kernel's coordinate dimensions. */
 int weyl_kernel_apply(const weyl_kernels *kernels, size_t index, const double *input, size_t input_len, double *output, size_t output_len);

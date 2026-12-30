@@ -591,6 +591,7 @@ pub struct EdEnergyCache {
 
 #[derive(Debug)]
 struct ReducedSpectrum<R> {
+    seed: u64,
     size: (u32, u32),
     red: Reduced,
     blocks: Vec<BlockSpectrum<R>>,
@@ -964,6 +965,7 @@ fn external_energies(
 fn reference_ground_level<R: Real>(
     h: &impl LinOp<R>,
     reference: &[R],
+    seed: u64,
     opts: &LanczosOpts,
     timing: &mut LanczosTiming,
 ) -> Result<Eigenvalue<R>, String> {
@@ -978,7 +980,7 @@ fn reference_ground_level<R: Real>(
             ))
         }
     };
-    let mut rng = weyl_num::DetRng::from_u64(0x4544);
+    let mut rng = weyl_num::DetRng::from_u64(seed);
     let independent = (0..h.dim())
         .map(|_| R::from_f64(rng.next_f64() - 0.5))
         .collect();
@@ -1082,6 +1084,15 @@ fn run<R: Real>(
     if claim.observables.is_empty() {
         return inconclusive("no series to compare");
     }
+    if claim
+        .observables
+        .iter()
+        .any(|obs| matches!(obs.series, TirKernel::OperatorSeries { .. }))
+    {
+        return inconclusive(
+            "scalar ED requires a projected observable, not a bare operator coefficient",
+        );
+    }
     if claim.rays.is_empty() || claim.t_values.len() < 3 {
         return inconclusive("the protocol needs at least one ray and three values of t");
     }
@@ -1171,9 +1182,10 @@ fn run<R: Real>(
         let size = (claim.size_l, claim.height_w);
         let index = cache
             .iter()
-            .position(|entry| entry.size == size && entry.red == *red)
+            .position(|entry| entry.seed == budget.seed && entry.size == size && entry.red == *red)
             .unwrap_or_else(|| {
                 cache.push(ReducedSpectrum {
+                    seed: budget.seed,
                     size,
                     red: red.clone(),
                     blocks: Vec::new(),
@@ -1340,7 +1352,7 @@ fn run<R: Real>(
                     let tick = Instant::now();
                     let mut timing = LanczosTiming::default();
                     work.solves += 1;
-                    let result = reference_ground_level(&h, start, &opts, &mut timing);
+                    let result = reference_ground_level(&h, start, budget.seed, &opts, &mut timing);
                     work.matvec_us += timing.matvec.as_micros() as u64;
                     work.reorthogonalization_us += timing.reorthogonalize.as_micros() as u64;
                     work.lanczos_us += tick.elapsed().as_micros() as u64;
@@ -1373,8 +1385,7 @@ fn run<R: Real>(
             // Reorder the ray direction by variable name to match `obs.series`'s own variable
             // order, rejecting missing, duplicate, or extra variables.
             let series_vars = match &obs.series {
-                TirKernel::MultiSeriesTable { vars, .. }
-                | TirKernel::OperatorSeries { vars, .. } => Some(vars.as_slice()),
+                TirKernel::MultiSeriesTable { vars, .. } => Some(vars.as_slice()),
                 _ => None,
             };
             let aligned_ray: Option<Vec<Rational>> = series_vars.and_then(|sv| {
@@ -1564,6 +1575,7 @@ mod tests {
             reference_ground_level(
                 &Doublet,
                 reference,
+                Budget::default().seed,
                 &LanczosOpts::default(),
                 &mut LanczosTiming::default(),
             )

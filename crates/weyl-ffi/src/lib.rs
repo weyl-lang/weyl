@@ -76,9 +76,8 @@ pub(crate) fn kind(kernel: &TirKernel) -> &'static str {
         TirKernel::AffineMap(_) => "affine map",
         TirKernel::MatVec { .. } => "matvec kernel",
         TirKernel::SeriesTable { .. } => "series",
-        TirKernel::MultiSeriesTable { .. } | TirKernel::OperatorSeries { .. } => {
-            "multivariate series"
-        }
+        TirKernel::MultiSeriesTable { .. } => "multivariate series",
+        TirKernel::OperatorSeries { .. } => "operator series",
     }
 }
 
@@ -190,6 +189,34 @@ impl Kernels {
     /// A multivariate series at a point.
     pub fn eval_at(&self, index: usize, point: &[f64]) -> Result<f64, FfiError> {
         let kernel = self.get(index)?;
+        if matches!(kernel, TirKernel::OperatorSeries { .. }) {
+            return Err(FfiError::Kind {
+                expected: "scalar series",
+                found: kind(kernel),
+            });
+        }
+        Self::coefficient(kernel, point)
+    }
+
+    /// The evaluated coefficient and the exact operator it multiplies.
+    pub fn eval_operator_at(&self, index: usize, point: &[f64]) -> Result<(f64, String), FfiError> {
+        let kernel = self.get(index)?;
+        let TirKernel::OperatorSeries { operator, .. } = kernel else {
+            return Err(FfiError::Kind {
+                expected: "operator series",
+                found: kind(kernel),
+            });
+        };
+        Ok((
+            Self::coefficient(kernel, point)?,
+            serde_json::to_string(operator).map_err(|e| FfiError::Backend {
+                backend: "TIR",
+                message: e.to_string(),
+            })?,
+        ))
+    }
+
+    fn coefficient(kernel: &TirKernel, point: &[f64]) -> Result<f64, FfiError> {
         let expected = match kernel {
             TirKernel::MultiSeriesTable { vars, .. } | TirKernel::OperatorSeries { vars, .. } => {
                 vars.len()

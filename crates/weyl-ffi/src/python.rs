@@ -208,6 +208,16 @@ impl Kernels {
         with_elements(py, &point, |point| self.0.eval_at(index, point)).map_err(raise)
     }
 
+    /// Return (coefficient, operator_json) together.
+    fn eval_operator_at(
+        &self,
+        py: Python<'_>,
+        index: usize,
+        point: Vector<'_>,
+    ) -> PyResult<(f64, String)> {
+        with_elements(py, &point, |point| self.0.eval_operator_at(index, point)).map_err(raise)
+    }
+
     /// `H · vector` for a matvec kernel (the map of a tensor or affine kernel).
     fn apply<'py>(
         &self,

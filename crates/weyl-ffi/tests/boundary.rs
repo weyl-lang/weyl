@@ -51,6 +51,38 @@ fn fixture() -> Kernels {
 }
 
 #[test]
+fn operator_evaluation_retains_the_exact_basis_element() {
+    let operator = weyl_tir::FermionOperator {
+        source: "H_eff".into(),
+        label: "c†".into(),
+        modes: vec!["a".into()],
+        bose_modes: vec![],
+        spins: vec![],
+        terms: vec![weyl_tir::FermionMonomial {
+            create: vec![0],
+            annihilate: vec![],
+            bose: vec![],
+            spin: vec![],
+            re: Rational::one(),
+            im: Rational::zero(),
+        }],
+    };
+    let ks = Kernels::new(vec![TirKernel::OperatorSeries {
+        operator: operator.clone(),
+        vars: vec!["x".into()],
+        terms: vec![(vec![2], Rational::one())],
+        err: Default::default(),
+    }]);
+    assert!(matches!(ks.eval_at(0, &[3.]), Err(FfiError::Kind { .. })));
+    let (value, encoded) = ks.eval_operator_at(0, &[3.]).unwrap();
+    assert_eq!(value, 9.);
+    assert_eq!(
+        serde_json::from_str::<weyl_tir::FermionOperator>(&encoded).unwrap(),
+        operator
+    );
+}
+
+#[test]
 fn kernels_round_trip_and_evaluate() {
     let kernels = fixture();
     let again = Kernels::from_json(&kernels.to_json()).unwrap();
